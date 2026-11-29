@@ -11,46 +11,46 @@ typedef struct {
     const char *ident;
     const char *ext;
     const char *mime;
-    const char *parent;
+    const char *parents[2];
 } kut_spec_t;
 
 static const kut_spec_t kBuiltinTypes[] = {
-    { "public.item",                NULL,   NULL,                        NULL },
-    { "public.content",             NULL,   NULL,                        NULL },
-    { "public.composite-content",   NULL,   NULL,                        "public.content" },
-    { "public.data",                NULL,   "application/octet-stream",  "public.item" },
-    { "public.directory",           NULL,   NULL,                        "public.item" },
-    { "public.folder",              NULL,   NULL,                        "public.directory" },
-    { "public.symlink",             NULL,   NULL,                        "public.item" },
-    { "public.url",                 NULL,   NULL,                        "public.data" },
-    { "public.file-url",            NULL,   NULL,                        "public.url" },
-    { "public.text",                NULL,   "text/plain",                "public.data" },
-    { "public.plain-text",          "txt",  "text/plain",                "public.text" },
-    { "public.utf8-plain-text",     "txt",  "text/plain",                "public.plain-text" },
-    { "public.utf16-plain-text",    "txt",  "text/plain",                "public.plain-text" },
-    { "public.source-code",         NULL,   "text/plain",                "public.plain-text" },
-    { "public.json",                "json", "application/json",          "public.text" },
-    { "public.xml",                 "xml",  "application/xml",           "public.text" },
-    { "public.html",                "html", "text/html",                 "public.text" },
-    { "public.image",               NULL,   "image/*",                   "public.data" },
-    { "public.png",                 "png",  "image/png",                 "public.image" },
-    { "public.jpeg",                "jpeg", "image/jpeg",                "public.image" },
-    { "com.compuserve.gif",         "gif",  "image/gif",                 "public.image" },
-    { "public.tiff",                "tiff", "image/tiff",                "public.image" },
-    { "public.heif",                "heif", "image/heif",                "public.image" },
-    { "public.heic",                "heic", "image/heic",                "public.heif" },
-    { "org.webmproject.webp",       "webp", "image/webp",                "public.image" },
-    { "public.svg-image",           "svg",  "image/svg+xml",             "public.image" },
-    { "com.adobe.pdf",              "pdf",  "application/pdf",           "public.data" },
-    { "public.archive",             NULL,   NULL,                        "public.data" },
-    { "public.zip-archive",         "zip",  "application/zip",           "public.archive" },
-    { "org.gnu.gnu-zip-archive",    "gz",   "application/gzip",          "public.archive" },
-    { "public.executable",          NULL,   NULL,                        "public.item" },
-    { "public.unix-executable",     NULL,   NULL,                        "public.executable" },
-    { "com.apple.application",      NULL,   NULL,                        "public.executable" },
-    { "com.apple.application-bundle","app", NULL,                        "com.apple.application" },
-    { "public.shell-script",        "sh",   "text/x-shellscript",        "public.source-code" },
-    { "public.log",                 "log",  "text/plain",                "public.plain-text" },
+    { "public.item",                NULL,   NULL,                        { NULL, NULL } },
+    { "public.content",             NULL,   NULL,                        { NULL, NULL } },
+    { "public.composite-content",   NULL,   NULL,                        { "public.content", NULL } },
+    { "public.data",                NULL,   "application/octet-stream",  { "public.item", NULL } },
+    { "public.directory",           NULL,   NULL,                        { "public.item", NULL } },
+    { "public.folder",              NULL,   NULL,                        { "public.directory", NULL } },
+    { "public.symlink",             NULL,   NULL,                        { "public.item", NULL } },
+    { "public.url",                 NULL,   NULL,                        { "public.data", NULL } },
+    { "public.file-url",            NULL,   NULL,                        { "public.url", NULL } },
+    { "public.text",                NULL,   "text/plain",                { "public.data", "public.content" } },
+    { "public.plain-text",          "txt",  "text/plain",                { "public.text", NULL } },
+    { "public.utf8-plain-text",     "txt",  "text/plain",                { "public.plain-text", NULL } },
+    { "public.utf16-plain-text",    "txt",  "text/plain",                { "public.plain-text", NULL } },
+    { "public.source-code",         NULL,   "text/plain",                { "public.plain-text", NULL } },
+    { "public.json",                "json", "application/json",          { "public.text", NULL } },
+    { "public.xml",                 "xml",  "application/xml",           { "public.text", NULL } },
+    { "public.html",                "html", "text/html",                 { "public.text", NULL } },
+    { "public.image",               NULL,   "image/*",                   { "public.data", "public.content" } },
+    { "public.png",                 "png",  "image/png",                 { "public.image", NULL } },
+    { "public.jpeg",                "jpeg", "image/jpeg",                { "public.image", NULL } },
+    { "com.compuserve.gif",         "gif",  "image/gif",                 { "public.image", NULL } },
+    { "public.tiff",                "tiff", "image/tiff",                { "public.image", NULL } },
+    { "public.heif",                "heif", "image/heif",                { "public.image", NULL } },
+    { "public.heic",                "heic", "image/heic",                { "public.heif", NULL } },
+    { "org.webmproject.webp",       "webp", "image/webp",                { "public.image", NULL } },
+    { "public.svg-image",           "svg",  "image/svg+xml",             { "public.image", "public.xml" } },
+    { "com.adobe.pdf",              "pdf",  "application/pdf",           { "public.data", "public.composite-content" } },
+    { "public.archive",             NULL,   NULL,                        { "public.data", NULL } },
+    { "public.zip-archive",         "zip",  "application/zip",           { "public.archive", NULL } },
+    { "org.gnu.gnu-zip-archive",    "gz",   "application/gzip",          { "public.archive", NULL } },
+    { "public.executable",          NULL,   NULL,                        { "public.item", NULL } },
+    { "public.unix-executable",     NULL,   NULL,                        { "public.executable", NULL } },
+    { "com.apple.application",      NULL,   NULL,                        { "public.executable", NULL } },
+    { "com.apple.application-bundle","app", NULL,                        { "com.apple.application", "public.directory" } },
+    { "public.shell-script",        "sh",   "text/x-shellscript",        { "public.source-code", NULL } },
+    { "public.log",                 "log",  "text/plain",                { "public.plain-text", NULL } },
 };
 
 static const kut_spec_t *
@@ -135,7 +135,14 @@ kutIdentForExtension(const char *ext)
     if (sp) {
         NSString *ext = sp->ext ? [NSString stringWithUTF8String:sp->ext] : nil;
         NSString *mime = sp->mime ? [NSString stringWithUTF8String:sp->mime] : nil;
-        NSArray *parents = sp->parent ? [NSArray arrayWithObject:[NSString stringWithUTF8String:sp->parent]] : nil;
+        NSMutableArray *parents = nil;
+        for (size_t i = 0; i < 2; i++) {
+            if (sp->parents[i]) {
+                if (!parents)
+                    parents = [NSMutableArray arrayWithCapacity:2];
+                [parents addObject:[NSString stringWithUTF8String:sp->parents[i]]];
+            }
+        }
         return [[[self alloc] initWithIdentifier:identifier ext:ext mime:mime supertypes:parents dynamic:NO] autorelease];
     }
     BOOL dyn = [identifier hasPrefix:@"dyn."];
@@ -182,6 +189,23 @@ kutIdentForExtension(const char *ext)
 - (BOOL)isDynamic { return _dynamic; }
 - (BOOL)isDeclared { return !_dynamic; }
 
+static BOOL
+kutBuiltinConforms(const char *ident, const char *target, int depth)
+{
+    if (!ident || !target || depth > 16)
+        return NO;
+    if (strcmp(ident, target) == 0)
+        return YES;
+    const kut_spec_t *sp = kutFindByIdent(ident);
+    if (!sp)
+        return NO;
+    for (size_t i = 0; i < 2; i++) {
+        if (sp->parents[i] && kutBuiltinConforms(sp->parents[i], target, depth + 1))
+            return YES;
+    }
+    return NO;
+}
+
 - (BOOL)conformsToType:(UTType *)type depth:(int)depth
 {
     if (!type || !type->_identifier || depth > 16)
@@ -189,7 +213,6 @@ kutIdentForExtension(const char *ext)
     if ([_identifier isEqualToString:type->_identifier])
         return YES;
 
-    NSString *cur = _identifier;
     if (_supertypes && [_supertypes count] > 0) {
         for (NSUInteger i = 0; i < [_supertypes count]; i++) {
             NSString *p = (NSString *)[_supertypes objectAtIndex:i];
@@ -200,16 +223,7 @@ kutIdentForExtension(const char *ext)
                 return YES;
         }
     }
-    for (int hop = 0; hop < 16 && cur != NULL; hop++) {
-        const kut_spec_t *sp = kutFindByIdent([cur UTF8String]);
-        if (!sp || !sp->parent)
-            break;
-        NSString *parent = [NSString stringWithUTF8String:sp->parent];
-        if ([parent isEqualToString:type->_identifier])
-            return YES;
-        cur = parent;
-    }
-    return NO;
+    return kutBuiltinConforms([_identifier UTF8String], [type->_identifier UTF8String], depth);
 }
 
 - (BOOL)conformsToType:(UTType *)type

@@ -37,8 +37,6 @@ extern OS_os_log *kido_os_log_create(const char *subsystem, const char *category
 extern bool kido_os_log_is_enabled(OS_os_log *log, os_log_type_t type);
 extern void kido_os_log_emit_str(const void *dso, OS_os_log *log, os_log_type_t type, const char *message);
 
-extern void *kido_unfair_lock_alloc(void);
-extern void kido_unfair_lock_free(void *lock);
 extern void kido_unfair_lock_lock(void *lock);
 extern void kido_unfair_lock_unlock(void *lock);
 extern bool kido_unfair_lock_trylock(void *lock);

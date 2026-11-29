@@ -565,25 +565,39 @@ extension URLQueryItem: _ObjectiveCBridgeable {
   }
 }
 
+private final class _URLComponentsBox {
+  var obj: NSURLComponents
+  init(_ obj: NSURLComponents) { self.obj = obj }
+}
+
 public struct URLComponents: Equatable, Hashable {
-  internal var _wrapped: NSURLComponents
+  private var _box: _URLComponentsBox
+
+  private var _wrapped: NSURLComponents { return _box.obj }
+
+  private mutating func _ensureUnique() -> NSURLComponents {
+    if !isKnownUniquelyReferenced(&_box) {
+      _box = _URLComponentsBox(_box.obj.copy())
+    }
+    return _box.obj
+  }
 
   public init() {
-    self._wrapped = NSURLComponents()
+    self._box = _URLComponentsBox(NSURLComponents())
   }
 
   public init?(string: __shared String) {
     guard let c = NSURLComponents(string: string._bridgeToObjectiveC()) else {
       return nil
     }
-    self._wrapped = c
+    self._box = _URLComponentsBox(c)
   }
 
   public init?(url: __shared URL, resolvingAgainstBaseURL resolve: Bool) {
     guard let c = NSURLComponents(url: url._wrapped, resolvingAgainstBaseURL: resolve) else {
       return nil
     }
-    self._wrapped = c
+    self._box = _URLComponentsBox(c)
   }
 
   public var url: URL? {
@@ -592,42 +606,42 @@ public struct URLComponents: Equatable, Hashable {
 
   public var scheme: String? {
     get { return _wrapped.scheme.map { String._unconditionallyBridgeFromObjectiveC($0) } }
-    set { _wrapped.scheme = newValue?._bridgeToObjectiveC() }
+    set { _ensureUnique().scheme = newValue?._bridgeToObjectiveC() }
   }
 
   public var user: String? {
     get { return _wrapped.user.map { String._unconditionallyBridgeFromObjectiveC($0) } }
-    set { _wrapped.user = newValue?._bridgeToObjectiveC() }
+    set { _ensureUnique().user = newValue?._bridgeToObjectiveC() }
   }
 
   public var password: String? {
     get { return _wrapped.password.map { String._unconditionallyBridgeFromObjectiveC($0) } }
-    set { _wrapped.password = newValue?._bridgeToObjectiveC() }
+    set { _ensureUnique().password = newValue?._bridgeToObjectiveC() }
   }
 
   public var host: String? {
     get { return _wrapped.host.map { String._unconditionallyBridgeFromObjectiveC($0) } }
-    set { _wrapped.host = newValue?._bridgeToObjectiveC() }
+    set { _ensureUnique().host = newValue?._bridgeToObjectiveC() }
   }
 
   public var port: Int? {
     get { return _wrapped.port.map { Int($0.longLongValue) } }
-    set { _wrapped.port = newValue.map { NSNumber(longLong: Int64($0)) } }
+    set { _ensureUnique().port = newValue.map { NSNumber(longLong: Int64($0)) } }
   }
 
   public var path: String {
     get { return String._unconditionallyBridgeFromObjectiveC(_wrapped.path) }
-    set { _wrapped.path = newValue._bridgeToObjectiveC() }
+    set { _ensureUnique().path = newValue._bridgeToObjectiveC() }
   }
 
   public var query: String? {
     get { return _wrapped.query.map { String._unconditionallyBridgeFromObjectiveC($0) } }
-    set { _wrapped.query = newValue?._bridgeToObjectiveC() }
+    set { _ensureUnique().query = newValue?._bridgeToObjectiveC() }
   }
 
   public var fragment: String? {
     get { return _wrapped.fragment.map { String._unconditionallyBridgeFromObjectiveC($0) } }
-    set { _wrapped.fragment = newValue?._bridgeToObjectiveC() }
+    set { _ensureUnique().fragment = newValue?._bridgeToObjectiveC() }
   }
 
   public var queryItems: [URLQueryItem]? {
@@ -649,9 +663,9 @@ public struct URLComponents: Equatable, Hashable {
         for item in items {
           mut.add(item._bridgeToObjectiveC())
         }
-        _wrapped.queryItems = mut
+        _ensureUnique().queryItems = mut
       } else {
-        _wrapped.queryItems = nil
+        _ensureUnique().queryItems = nil
       }
     }
   }
@@ -665,31 +679,52 @@ public struct URLComponents: Equatable, Hashable {
   }
 }
 
+private final class _URLRequestBox {
+  var obj: NSMutableURLRequest
+  init(_ obj: NSMutableURLRequest) { self.obj = obj }
+}
+
 public struct URLRequest {
-  internal var _wrapped: NSMutableURLRequest
+  private var _box: _URLRequestBox
+
+  private mutating func _ensureUnique() -> NSMutableURLRequest {
+    if !isKnownUniquelyReferenced(&_box) {
+      let copied = _box.obj.mutableCopy() as! NSMutableURLRequest
+      _box = _URLRequestBox(copied)
+    }
+    return _box.obj
+  }
 
   public init(
     url: URL,
     cachePolicy: NSURLRequestCachePolicy = .useProtocolCachePolicy,
     timeoutInterval: Double = 60.0
   ) {
-    self._wrapped = NSMutableURLRequest(
-      url: url._wrapped,
-      cachePolicy: cachePolicy,
-      timeoutInterval: timeoutInterval
+    self._box = _URLRequestBox(
+      NSMutableURLRequest(
+        url: url._wrapped,
+        cachePolicy: cachePolicy,
+        timeoutInterval: timeoutInterval
+      )
     )
   }
 
   public var url: URL? {
-    return _wrapped.url.map { URL(_wrapped: $0) }
+    return _box.obj.url.map { URL(_wrapped: $0) }
+  }
+
+  public func value(forHTTPHeaderField field: String) -> String? {
+    return _box.obj.value(forHTTPHeaderField: field._bridgeToObjectiveC()).map {
+      String._unconditionallyBridgeFromObjectiveC($0)
+    }
   }
 
   public mutating func setValue(_ value: String?, forHTTPHeaderField field: String) {
-    _wrapped.setValue(value?._bridgeToObjectiveC(), forHTTPHeaderField: field._bridgeToObjectiveC())
+    _ensureUnique().setValue(value?._bridgeToObjectiveC(), forHTTPHeaderField: field._bridgeToObjectiveC())
   }
 
   public func _bridgeToObjectiveC() -> NSURLRequest {
-    return _wrapped
+    return _box.obj.copy()
   }
 }
 
@@ -1125,27 +1160,39 @@ public struct NSKeyValueObservedChange<Value> {
   }
 }
 
-open class NSKeyValueObservation: NSObject {
-  internal weak var _object: NSObject?
-  internal let _path: String
-  internal var _callback: ((NSObject, NSDictionary?) -> Void)?
-  internal var _active: Bool = false
+/* Separate KVO observer proxy so NSKeyValueObservation.deinit can never be
+ * resurrected by a concurrent KVO notification, and all state transitions are
+ * serialized under a pthread mutex unlocked prior to invoking callbacks or
+ * removeObserver: (preventing re-entrant deadlocks). */
+internal final class _KidoKVOProxy: NSObject {
+  private let _mutex: UnsafeMutableRawPointer
+  private weak var _object: NSObject?
+  private let _path: String
+  private var _callback: ((NSObject, NSDictionary?) -> Void)?
+  private var _active: Bool = false
 
   internal init(object: NSObject, keyPath: String, callback: @escaping (NSObject, NSDictionary?) -> Void) {
+    self._mutex = kido_fnd_mutex_create()
     self._object = object
     self._path = keyPath
     self._callback = callback
     super.init()
   }
 
-  internal func _start(options: NSKeyValueObservingOptions) {
-    guard let obj = _object, !_active else { return }
+  internal func start(options: NSKeyValueObservingOptions) {
+    kido_fnd_mutex_lock(_mutex)
+    guard !_active, let obj = _object else {
+      kido_fnd_mutex_unlock(_mutex)
+      return
+    }
     _active = true
-    obj.addObserver(self, forKeyPath: _path._bridgeToObjectiveC(), options: options, context: nil)
+    let pathNS = _path._bridgeToObjectiveC()
+    kido_fnd_mutex_unlock(_mutex)
+    obj.addObserver(self, forKeyPath: pathNS, options: options, context: nil)
   }
 
   @objc
-  open override func observeValue(
+  internal override func observeValue(
     forKeyPath keyPath: NSString?,
     of object: Any?,
     change: NSDictionary?,
@@ -1153,24 +1200,61 @@ open class NSKeyValueObservation: NSObject {
   ) {
     _ = keyPath
     _ = context
-    guard _active, let cb = _callback else { return }
-    if let obj = (object as? NSObject) ?? _object {
-      cb(obj, change)
+    kido_fnd_mutex_lock(_mutex)
+    guard _active, let cb = _callback else {
+      kido_fnd_mutex_unlock(_mutex)
+      return
+    }
+    let target = (object as? NSObject) ?? _object
+    kido_fnd_mutex_unlock(_mutex)
+    if let t = target {
+      cb(t, change)
     }
   }
 
-  open func invalidate() {
-    guard _active else { return }
-    _active = false
-    if let obj = _object {
-      obj.removeObserver(self, forKeyPath: _path._bridgeToObjectiveC(), context: nil)
+  internal func invalidate() {
+    kido_fnd_mutex_lock(_mutex)
+    guard _active else {
+      _object = nil
+      _callback = nil
+      kido_fnd_mutex_unlock(_mutex)
+      return
     }
+    _active = false
+    let obj = _object
+    let pathNS = _path._bridgeToObjectiveC()
     _object = nil
     _callback = nil
+    kido_fnd_mutex_unlock(_mutex)
+    if let o = obj {
+      o.removeObserver(self, forKeyPath: pathNS, context: nil)
+    }
   }
 
   deinit {
     invalidate()
+    kido_fnd_mutex_destroy(_mutex)
+  }
+}
+
+open class NSKeyValueObservation: NSObject {
+  internal let _proxy: _KidoKVOProxy
+
+  internal init(object: NSObject, keyPath: String, callback: @escaping (NSObject, NSDictionary?) -> Void) {
+    self._proxy = _KidoKVOProxy(object: object, keyPath: keyPath, callback: callback)
+    super.init()
+  }
+
+  internal func _start(options: NSKeyValueObservingOptions) {
+    _proxy.start(options: options)
+  }
+
+  open func invalidate() {
+    _proxy.invalidate()
+  }
+
+  deinit {
+    _proxy.invalidate()
   }
 }
 
@@ -1189,8 +1273,18 @@ extension _KeyValueCodingAndObserving {
       guard let strongSelf = self else { return }
       let isPriorNum = change?.object(forKey: "notificationIsPrior"._bridgeToObjectiveC()) as? NSNumber
       let isPrior = isPriorNum?.boolValue ?? false
-      let oldVal = change?.object(forKey: "old"._bridgeToObjectiveC()) as? Value
-      let newVal = (change?.object(forKey: "new"._bridgeToObjectiveC()) as? Value) ?? strongSelf[keyPath: keyPath]
+      let rawOld = change?.object(forKey: "old"._bridgeToObjectiveC())
+      let oldVal: Value? = (rawOld is NSNull) ? nil : (rawOld as? Value)
+      let newVal: Value?
+      if isPrior {
+        newVal = nil
+      } else if let rawNew = change?.object(forKey: "new"._bridgeToObjectiveC()) {
+        newVal = (rawNew is NSNull) ? nil : (rawNew as? Value)
+      } else if options.contains(.new) || options.contains(.initial) {
+        newVal = strongSelf[keyPath: keyPath]
+      } else {
+        newVal = nil
+      }
       changeHandler(strongSelf, NSKeyValueObservedChange(oldValue: oldVal, newValue: newVal, isPrior: isPrior))
     }
     if !pathStr.isEmpty {
@@ -1368,25 +1462,43 @@ public struct FloatingPointFormatStyle<Value: BinaryFloatingPoint>: FormatStyle 
 
     public func format(_ value: Value) -> String {
       let pct = Double(value) * 100.0
+      if !pct.isFinite {
+        return String(pct) + "%"
+      }
       if let p = _precision {
         return _kidoFormatFixed(pct, decimals: max(0, min(12, p._maxFrac))) + "%"
       }
-      return "\(Int(pct.rounded()))%"
+      let r = pct.rounded()
+      if r >= Double(Int.max) || r <= Double(Int.min) {
+        return String(r) + "%"
+      }
+      return "\(Int(r))%"
     }
   }
 }
 
 private func _kidoFormatFixed(_ value: Double, decimals: Int) -> String {
   if !value.isFinite { return String(value) }
-  if decimals == 0 { return String(Int64(value.rounded())) }
+  let d = max(0, min(12, decimals))
+  if d == 0 {
+    let r = value.rounded()
+    if !r.isFinite || r >= 9.0e18 || r <= -9.0e18 {
+      return String(value)
+    }
+    return String(Int64(r))
+  }
   var scale = 1.0
-  for _ in 0..<decimals { scale *= 10.0 }
+  for _ in 0..<d { scale *= 10.0 }
   let neg = value < 0
-  let scaled = Int64((abs(value) * scale).rounded())
+  let mag = (abs(value) * scale).rounded()
+  if !mag.isFinite || mag >= 9.0e18 {
+    return String(value)
+  }
+  let scaled = Int64(mag)
   let intScale = Int64(scale)
   let whole = scaled / intScale
   var frac = String(scaled % intScale)
-  while frac.count < decimals { frac = "0" + frac }
+  while frac.count < d { frac = "0" + frac }
   return (neg ? "-" : "") + "\(whole).\(frac)"
 }
 
@@ -1461,6 +1573,42 @@ private func _kidoSimpleFormat(_ format: String, _ args: [CVarArg]) -> String {
   return out
 }
 
+private func _kidoValidateStrictUTF8(_ bytes: UnsafeBufferPointer<UInt8>) -> String? {
+  var i = 0
+  let n = bytes.count
+  while i < n {
+    let b0 = bytes[i]
+    if b0 < 0x80 {
+      i += 1
+    } else if b0 >= 0xc2 && b0 <= 0xdf {
+      guard i + 1 < n else { return nil }
+      let b1 = bytes[i + 1]
+      guard (b1 & 0xc0) == 0x80 else { return nil }
+      i += 2
+    } else if b0 >= 0xe0 && b0 <= 0xef {
+      guard i + 2 < n else { return nil }
+      let b1 = bytes[i + 1]
+      let b2 = bytes[i + 2]
+      guard (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 else { return nil }
+      if b0 == 0xe0 && b1 < 0xa0 { return nil }
+      if b0 == 0xed && b1 >= 0xa0 { return nil }
+      i += 3
+    } else if b0 >= 0xf0 && b0 <= 0xf4 {
+      guard i + 3 < n else { return nil }
+      let b1 = bytes[i + 1]
+      let b2 = bytes[i + 2]
+      let b3 = bytes[i + 3]
+      guard (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 && (b3 & 0xc0) == 0x80 else { return nil }
+      if b0 == 0xf0 && b1 < 0x90 { return nil }
+      if b0 == 0xf4 && b1 > 0x8f { return nil }
+      i += 4
+    } else {
+      return nil
+    }
+  }
+  return String(decoding: bytes, as: UTF8.self)
+}
+
 extension String {
   public struct Encoding: RawRepresentable, Equatable, Hashable {
     public let rawValue: UInt
@@ -1525,13 +1673,29 @@ extension String {
   }
 
   public init?(data: __shared Data, encoding: Encoding) {
-    if encoding == .utf8 || encoding == .ascii {
-      self = data.withUnsafeBytes { raw in
+    if encoding == .ascii {
+      let decoded: String? = data.withUnsafeBytes { raw in
         if raw.count == 0 { return "" }
         guard let base = raw.baseAddress else { return "" }
         let buf = UnsafeBufferPointer<UInt8>(start: base.assumingMemoryBound(to: UInt8.self), count: raw.count)
+        for b in buf {
+          if b >= 0x80 { return nil }
+        }
         return String(decoding: buf, as: UTF8.self)
       }
+      guard let s = decoded else { return nil }
+      self = s
+      return
+    }
+    if encoding == .utf8 {
+      let decoded: String? = data.withUnsafeBytes { raw in
+        if raw.count == 0 { return "" }
+        guard let base = raw.baseAddress else { return "" }
+        let buf = UnsafeBufferPointer<UInt8>(start: base.assumingMemoryBound(to: UInt8.self), count: raw.count)
+        return _kidoValidateStrictUTF8(buf)
+      }
+      guard let s = decoded else { return nil }
+      self = s
       return
     }
     guard let ns = data.withUnsafeBytes({ raw -> NSString? in
@@ -1571,7 +1735,10 @@ extension String {
 
 extension String: CVarArg {
   public var _cVarArgEncoding: [Int] {
-    return [Int(bitPattern: Unmanaged.passUnretained(self._bridgeToObjectiveC()).toOpaque())]
+    /* Retain and autorelease so the bridged NSString remains alive across the
+     * C varargs call instead of being immediately deallocated before use. */
+    let ptr = Unmanaged.passRetained(self._bridgeToObjectiveC()).autorelease().toOpaque()
+    return [Int(bitPattern: ptr)]
   }
 }
 
@@ -1653,7 +1820,9 @@ extension StringProtocol {
         i += 1
       }
     }
-    return String(decoding: out, as: UTF8.self)
+    return out.withUnsafeBufferPointer { buf in
+      return _kidoValidateStrictUTF8(buf)
+    }
   }
 
   public func range<T: StringProtocol>(
@@ -1663,35 +1832,77 @@ extension StringProtocol {
     locale: Locale? = nil
   ) -> Range<String.Index>? {
     _ = locale
-    let haystack = String(self)
     let needle = String(aString)
     if needle.isEmpty { return nil }
-    let subRange = searchRange ?? (haystack.startIndex..<haystack.endIndex)
+    let subRange = searchRange ?? (self.startIndex..<self.endIndex)
+    guard subRange.lowerBound >= self.startIndex && subRange.upperBound <= self.endIndex else {
+      return nil
+    }
     let ci = mask.contains(.caseInsensitive)
     let back = mask.contains(.backwards)
-    let nCmp = ci ? needle.lowercased() : needle
-    let nChars = Array(nCmp)
-    let hSlice = haystack[subRange]
-    let hIndices = Array(hSlice.indices)
-    let hChars: [Character] = ci ? Array(String(hSlice).lowercased()) : Array(hSlice)
-    if hChars.count < nChars.count { return nil }
-    let limit = hChars.count - nChars.count
+    let hSlice = self[subRange]
+
+    if !ci {
+      let nChars = Array(needle)
+      let hIndices = Array(hSlice.indices)
+      let hChars = Array(hSlice)
+      if hChars.count < nChars.count { return nil }
+      let limit = hChars.count - nChars.count
+      if back {
+        var i = limit
+        while i >= 0 {
+          if hChars[i..<(i + nChars.count)].elementsEqual(nChars) {
+            let lo = hIndices[i]
+            let hi = (i + nChars.count < hIndices.count) ? hIndices[i + nChars.count] : subRange.upperBound
+            return lo..<hi
+          }
+          i -= 1
+        }
+      } else {
+        for i in 0...limit {
+          if hChars[i..<(i + nChars.count)].elementsEqual(nChars) {
+            let lo = hIndices[i]
+            let hi = (i + nChars.count < hIndices.count) ? hIndices[i + nChars.count] : subRange.upperBound
+            return lo..<hi
+          }
+        }
+      }
+      return nil
+    }
+
+    /* Case-insensitive path: track original (start, end) index per folded character so
+     * 1-to-many Unicode case-folding expansions never index past original character boundaries. */
+    let nChars = Array(needle.lowercased())
+    if nChars.isEmpty { return nil }
+    var folded: [(Character, String.Index, String.Index)] = []
+    var idx = hSlice.startIndex
+    while idx < hSlice.endIndex {
+      let nextIdx = hSlice.index(after: idx)
+      for fc in String(hSlice[idx]).lowercased() {
+        folded.append((fc, idx, nextIdx))
+      }
+      idx = nextIdx
+    }
+    if folded.count < nChars.count { return nil }
+    let limit = folded.count - nChars.count
+    func matchesAt(_ start: Int) -> Bool {
+      for k in 0..<nChars.count {
+        if folded[start + k].0 != nChars[k] { return false }
+      }
+      return true
+    }
     if back {
       var i = limit
       while i >= 0 {
-        if hChars[i..<(i + nChars.count)].elementsEqual(nChars) {
-          let lo = hIndices[i]
-          let hi = (i + nChars.count < hIndices.count) ? hIndices[i + nChars.count] : subRange.upperBound
-          return lo..<hi
+        if matchesAt(i) {
+          return folded[i].1..<folded[i + nChars.count - 1].2
         }
         i -= 1
       }
     } else {
       for i in 0...limit {
-        if hChars[i..<(i + nChars.count)].elementsEqual(nChars) {
-          let lo = hIndices[i]
-          let hi = (i + nChars.count < hIndices.count) ? hIndices[i + nChars.count] : subRange.upperBound
-          return lo..<hi
+        if matchesAt(i) {
+          return folded[i].1..<folded[i + nChars.count - 1].2
         }
       }
     }
@@ -1759,6 +1970,7 @@ extension StringProtocol {
   }
 
   public func padding<T: StringProtocol>(toLength newLength: Int, withPad padString: T, startingAt padIndex: Int) -> String {
+    precondition(padIndex >= 0, "padding startingAt index must be non-negative")
     let src = String(self)
     if newLength <= src.count {
       return String(src.prefix(Swift.max(0, newLength)))
@@ -2235,26 +2447,73 @@ extension NSRunLoop {
   }
 }
 
+private final class _KidoSessionTaskBox: @unchecked Sendable {
+  private let _mutex: UnsafeMutableRawPointer
+  private var _task: NSURLSessionDataTask?
+  private var _cancelled: Bool = false
+
+  init() {
+    self._mutex = kido_fnd_mutex_create()
+  }
+
+  deinit {
+    kido_fnd_mutex_destroy(_mutex)
+  }
+
+  func setTask(_ task: NSURLSessionDataTask) -> Bool {
+    kido_fnd_mutex_lock(_mutex)
+    _task = task
+    let wasCancelled = _cancelled
+    kido_fnd_mutex_unlock(_mutex)
+    return wasCancelled
+  }
+
+  func clearTask() {
+    kido_fnd_mutex_lock(_mutex)
+    _task = nil
+    kido_fnd_mutex_unlock(_mutex)
+  }
+
+  func cancel() {
+    kido_fnd_mutex_lock(_mutex)
+    _cancelled = true
+    let t = _task
+    _task = nil
+    kido_fnd_mutex_unlock(_mutex)
+    t?.cancel()
+  }
+}
+
 extension NSURLSession {
   public func data(
     for request: URLRequest,
     delegate: NSURLSessionTaskDelegate? = nil
   ) async throws -> (Data, NSURLResponse) {
     _ = delegate
-    return try await withCheckedThrowingContinuation { continuation in
-      let task = self.dataTask(with: request._bridgeToObjectiveC()) { nsData, nsResp, nsErr in
-        if let err = nsErr {
-          continuation.resume(throwing: _convertNSErrorToError(err))
-          return
+    let box = _KidoSessionTaskBox()
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        let task = self.dataTask(with: request._bridgeToObjectiveC()) { nsData, nsResp, nsErr in
+          box.clearTask()
+          if let err = nsErr {
+            continuation.resume(throwing: _convertNSErrorToError(err))
+            return
+          }
+          guard let resp = nsResp else {
+            continuation.resume(throwing: URLError(.unknown))
+            return
+          }
+          let swiftData = nsData.map { Data._unconditionallyBridgeFromObjectiveC($0) } ?? Data()
+          continuation.resume(returning: (swiftData, resp))
         }
-        guard let resp = nsResp else {
-          continuation.resume(throwing: URLError(.unknown))
-          return
+        if box.setTask(task) {
+          task.cancel()
+        } else {
+          task.resume()
         }
-        let swiftData = nsData.map { Data._unconditionallyBridgeFromObjectiveC($0) } ?? Data()
-        continuation.resume(returning: (swiftData, resp))
       }
-      task.resume()
+    } onCancel: {
+      box.cancel()
     }
   }
 }

@@ -13,8 +13,8 @@ private enum _JSONValue {
   case uint(UInt64)
   case double(Double)
   case string(String)
-  case array([_JSONValue])
-  case object([String: _JSONValue])
+  case array([_JSONBox])
+  case object([String: _JSONBox])
 }
 
 private final class _JSONBox {
@@ -22,9 +22,78 @@ private final class _JSONBox {
   init(_ value: _JSONValue) { self.value = value }
 }
 
+private struct _JSONCodingKey: CodingKey {
+  var stringValue: String
+  var intValue: Int?
+
+  init?(stringValue: String) {
+    self.stringValue = stringValue
+    self.intValue = nil
+  }
+
+  init?(intValue: Int) {
+    self.stringValue = "Index \(intValue)"
+    self.intValue = intValue
+  }
+
+  static let `super` = _JSONCodingKey(stringValue: "super")!
+}
+
+/* --- Strict RFC 3629 UTF-8 Validator --- */
+
+private func _decodeStrictUTF8(_ bytes: [UInt8]) -> String? {
+  var i = 0
+  let n = bytes.count
+  while i < n {
+    let b0 = bytes[i]
+    if b0 < 0x80 {
+      i += 1
+    } else if b0 >= 0xc2 && b0 <= 0xdf {
+      guard i + 1 < n else { return nil }
+      let b1 = bytes[i + 1]
+      guard (b1 & 0xc0) == 0x80 else { return nil }
+      i += 2
+    } else if b0 >= 0xe0 && b0 <= 0xef {
+      guard i + 2 < n else { return nil }
+      let b1 = bytes[i + 1]
+      let b2 = bytes[i + 2]
+      guard (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 else { return nil }
+      if b0 == 0xe0 && b1 < 0xa0 { return nil } /* overlong */
+      if b0 == 0xed && b1 >= 0xa0 { return nil } /* UTF-16 surrogate U+D800..U+DFFF */
+      i += 3
+    } else if b0 >= 0xf0 && b0 <= 0xf4 {
+      guard i + 3 < n else { return nil }
+      let b1 = bytes[i + 1]
+      let b2 = bytes[i + 2]
+      let b3 = bytes[i + 3]
+      guard (b1 & 0xc0) == 0x80 && (b2 & 0xc0) == 0x80 && (b3 & 0xc0) == 0x80 else { return nil }
+      if b0 == 0xf0 && b1 < 0x90 { return nil } /* overlong */
+      if b0 == 0xf4 && b1 > 0x8f { return nil } /* > U+10FFFF */
+      i += 4
+    } else {
+      return nil
+    }
+  }
+  return String(decoding: bytes, as: UTF8.self)
+}
+
 /* --- RFC 8259 JSON Serializer --- */
 
-private func _serializeJSON(_ val: _JSONValue, sortedKeys: Bool, out: inout [UInt8]) {
+private let _jsonMaxDepth = 128
+
+private func _serializeJSON(
+  _ val: _JSONValue,
+  sortedKeys: Bool,
+  floatStrategy: JSONEncoder.NonConformingFloatEncodingStrategy,
+  depth: Int,
+  out: inout [UInt8]
+) throws {
+  guard depth <= _jsonMaxDepth else {
+    throw EncodingError.invalidValue(
+      depth,
+      EncodingError.Context(codingPath: [], debugDescription: "JSON encoding nesting depth exceeded")
+    )
+  }
   switch val {
   case .null:
     out.append(contentsOf: [0x6e, 0x75, 0x6c, 0x6c]) /* null */
@@ -42,7 +111,21 @@ private func _serializeJSON(_ val: _JSONValue, sortedKeys: Bool, out: inout [UIn
     if d.isFinite {
       out.append(contentsOf: String(d).utf8)
     } else {
-      out.append(contentsOf: [0x6e, 0x75, 0x6c, 0x6c])
+      switch floatStrategy {
+      case .throw:
+        throw EncodingError.invalidValue(
+          d,
+          EncodingError.Context(codingPath: [], debugDescription: "Unable to encode non-conforming float \(d)")
+        )
+      case .convertToString(let posInf, let negInf, let nan):
+        if d.isNaN {
+          _serializeJSONString(nan, out: &out)
+        } else if d > 0 {
+          _serializeJSONString(posInf, out: &out)
+        } else {
+          _serializeJSONString(negInf, out: &out)
+        }
+      }
     }
   case .string(let s):
     _serializeJSONString(s, out: &out)
@@ -50,7 +133,13 @@ private func _serializeJSON(_ val: _JSONValue, sortedKeys: Bool, out: inout [UIn
     out.append(0x5b) /* [ */
     for (idx, elem) in arr.enumerated() {
       if idx > 0 { out.append(0x2c) /* , */ }
-      _serializeJSON(elem, sortedKeys: sortedKeys, out: &out)
+      try _serializeJSON(
+        elem.value,
+        sortedKeys: sortedKeys,
+        floatStrategy: floatStrategy,
+        depth: depth + 1,
+        out: &out
+      )
     }
     out.append(0x5d) /* ] */
   case .object(let dict):
@@ -60,7 +149,13 @@ private func _serializeJSON(_ val: _JSONValue, sortedKeys: Bool, out: inout [UIn
       if idx > 0 { out.append(0x2c) }
       _serializeJSONString(k, out: &out)
       out.append(0x3a) /* : */
-      _serializeJSON(dict[k] ?? .null, sortedKeys: sortedKeys, out: &out)
+      try _serializeJSON(
+        dict[k]?.value ?? .null,
+        sortedKeys: sortedKeys,
+        floatStrategy: floatStrategy,
+        depth: depth + 1,
+        out: &out
+      )
     }
     out.append(0x7d) /* } */
   }
@@ -98,7 +193,7 @@ private struct _JSONParser {
   let bytes: [UInt8]
   var pos: Int = 0
   var depth: Int = 0
-  static let maxDepth = 128
+  static let maxDepth = _jsonMaxDepth
 
   mutating func skipWS() {
     while pos < bytes.count {
@@ -164,7 +259,7 @@ private struct _JSONParser {
     depth += 1
     defer { depth -= 1 }
     skipWS()
-    var dict: [String: _JSONValue] = [:]
+    var dict: [String: _JSONBox] = [:]
     if pos < bytes.count && bytes[pos] == 0x7d {
       pos += 1
       return .object(dict)
@@ -181,7 +276,7 @@ private struct _JSONParser {
       }
       pos += 1
       let val = try parseValue()
-      dict[key] = val
+      dict[key] = _JSONBox(val)
       skipWS()
       guard pos < bytes.count else {
         throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Unterminated JSON object"))
@@ -202,13 +297,13 @@ private struct _JSONParser {
     depth += 1
     defer { depth -= 1 }
     skipWS()
-    var arr: [_JSONValue] = []
+    var arr: [_JSONBox] = []
     if pos < bytes.count && bytes[pos] == 0x5d {
       pos += 1
       return .array(arr)
     }
     while true {
-      arr.append(try parseValue())
+      arr.append(_JSONBox(try parseValue()))
       skipWS()
       guard pos < bytes.count else {
         throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Unterminated JSON array"))
@@ -251,7 +346,10 @@ private struct _JSONParser {
       let b = bytes[pos]
       pos += 1
       if b == 0x22 {
-        return String(decoding: out, as: UTF8.self)
+        guard let decoded = _decodeStrictUTF8(out) else {
+          throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid UTF-8 in JSON string"))
+        }
+        return decoded
       }
       if b < 0x20 {
         throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Unescaped control char in JSON string"))
@@ -304,13 +402,21 @@ private struct _JSONParser {
   mutating func parseNumber() throws -> _JSONValue {
     let start = pos
     if pos < bytes.count && bytes[pos] == 0x2d { pos += 1 }
-    var isFloat = false
-    var hasDigit = false
-    while pos < bytes.count && bytes[pos] >= 0x30 && bytes[pos] <= 0x39 {
-      hasDigit = true
-      pos += 1
+    guard pos < bytes.count else {
+      throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid JSON number"))
     }
-    guard hasDigit else {
+    var isFloat = false
+    if bytes[pos] == 0x30 {
+      pos += 1
+      /* RFC 8259 section 6: leading zeros are forbidden. */
+      if pos < bytes.count && bytes[pos] >= 0x30 && bytes[pos] <= 0x39 {
+        throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Leading zero in JSON number"))
+      }
+    } else if bytes[pos] >= 0x31 && bytes[pos] <= 0x39 {
+      while pos < bytes.count && bytes[pos] >= 0x30 && bytes[pos] <= 0x39 {
+        pos += 1
+      }
+    } else {
       throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid JSON number"))
     }
     if pos < bytes.count && bytes[pos] == 0x2e {
@@ -343,8 +449,8 @@ private struct _JSONParser {
       if let i = Int64(s) { return .int(i) }
       if let u = UInt64(s) { return .uint(u) }
     }
-    guard let d = Double(s) else {
-      throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Unparseable JSON number"))
+    guard let d = Double(s), d.isFinite else {
+      throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Unparseable or out-of-range JSON number"))
     }
     return .double(d)
   }
@@ -356,44 +462,65 @@ private final class _JSONEncoderImpl: Encoder {
   var codingPath: [CodingKey]
   var userInfo: [CodingUserInfoKey: Any]
   var root: _JSONBox
+  let floatStrategy: JSONEncoder.NonConformingFloatEncodingStrategy
 
-  init(codingPath: [CodingKey] = [], userInfo: [CodingUserInfoKey: Any] = [:], root: _JSONBox = _JSONBox(.null)) {
+  init(
+    codingPath: [CodingKey] = [],
+    userInfo: [CodingUserInfoKey: Any] = [:],
+    root: _JSONBox = _JSONBox(.null),
+    floatStrategy: JSONEncoder.NonConformingFloatEncodingStrategy = .throw
+  ) {
     self.codingPath = codingPath
     self.userInfo = userInfo
     self.root = root
+    self.floatStrategy = floatStrategy
   }
 
   func container<Key: CodingKey>(keyedBy type: Key.Type) -> KeyedEncodingContainer<Key> {
     if case .object = root.value {} else {
       root.value = .object([:])
     }
-    return KeyedEncodingContainer(_JSONKeyedEncodingContainer<Key>(encoder: self, box: root))
+    return KeyedEncodingContainer(_JSONKeyedEncodingContainer<Key>(encoder: self, box: root, codingPath: codingPath))
   }
 
   func unkeyedContainer() -> UnkeyedEncodingContainer {
     if case .array = root.value {} else {
       root.value = .array([])
     }
-    return _JSONUnkeyedEncodingContainer(encoder: self, box: root)
+    return _JSONUnkeyedEncodingContainer(encoder: self, box: root, codingPath: codingPath)
   }
 
   func singleValueContainer() -> SingleValueEncodingContainer {
-    return _JSONSingleValueEncodingContainer(encoder: self, box: root)
+    return _JSONSingleValueEncodingContainer(encoder: self, box: root, codingPath: codingPath)
   }
 
-  func boxValue<T: Encodable>(_ value: T, path: [CodingKey]) throws -> _JSONValue {
+  func validateFloat(_ value: Double, path: [CodingKey]) throws {
+    if !value.isFinite {
+      if case .throw = floatStrategy {
+        throw EncodingError.invalidValue(
+          value,
+          EncodingError.Context(codingPath: path, debugDescription: "Unable to encode non-conforming float \(value)")
+        )
+      }
+    }
+  }
+
+  func boxValue<T: Encodable>(_ value: T, path: [CodingKey]) throws -> _JSONBox {
     if let d = value as? Date {
-      return .double(d.timeIntervalSinceReferenceDate)
+      let t = d.timeIntervalSinceReferenceDate
+      try validateFloat(t, path: path)
+      return _JSONBox(.double(t))
     }
     if let data = value as? Data {
-      return .string(data.base64EncodedString())
+      return _JSONBox(.string(data.base64EncodedString()))
     }
     if let url = value as? URL {
-      return .string(url.absoluteString)
+      return _JSONBox(.string(url.absoluteString))
     }
-    let sub = _JSONEncoderImpl(codingPath: path, userInfo: userInfo)
+    let child = _JSONBox(.null)
+    let sub = _JSONEncoderImpl(codingPath: path, userInfo: userInfo, root: child, floatStrategy: floatStrategy)
     try value.encode(to: sub)
-    return sub.root.value
+    return child
   }
 }
 
@@ -401,22 +528,34 @@ private struct _JSONKeyedEncodingContainer<K: CodingKey>: KeyedEncodingContainer
   typealias Key = K
   let encoder: _JSONEncoderImpl
   let box: _JSONBox
-  var codingPath: [CodingKey] { return encoder.codingPath }
+  let codingPath: [CodingKey]
 
-  private func set(_ key: K, _ val: _JSONValue) {
+  private func setBox(_ keyName: String, _ child: _JSONBox) {
     if case .object(var dict) = box.value {
-      dict[key.stringValue] = val
+      box.value = .null
+      dict[keyName] = child
       box.value = .object(dict)
     } else {
-      box.value = .object([key.stringValue: val])
+      box.value = .object([keyName: child])
     }
+  }
+
+  private func set(_ key: K, _ val: _JSONValue) {
+    setBox(key.stringValue, _JSONBox(val))
   }
 
   mutating func encodeNil(forKey key: K) throws { set(key, .null) }
   mutating func encode(_ value: Bool, forKey key: K) throws { set(key, .bool(value)) }
   mutating func encode(_ value: String, forKey key: K) throws { set(key, .string(value)) }
-  mutating func encode(_ value: Double, forKey key: K) throws { set(key, .double(value)) }
-  mutating func encode(_ value: Float, forKey key: K) throws { set(key, .double(Double(value))) }
+  mutating func encode(_ value: Double, forKey key: K) throws {
+    try encoder.validateFloat(value, path: codingPath + [key])
+    set(key, .double(value))
+  }
+  mutating func encode(_ value: Float, forKey key: K) throws {
+    let d = Double(value)
+    try encoder.validateFloat(d, path: codingPath + [key])
+    set(key, .double(d))
+  }
   mutating func encode(_ value: Int, forKey key: K) throws { set(key, .int(Int64(value))) }
   mutating func encode(_ value: Int8, forKey key: K) throws { set(key, .int(Int64(value))) }
   mutating func encode(_ value: Int16, forKey key: K) throws { set(key, .int(Int64(value))) }
@@ -428,163 +567,85 @@ private struct _JSONKeyedEncodingContainer<K: CodingKey>: KeyedEncodingContainer
   mutating func encode(_ value: UInt32, forKey key: K) throws { set(key, .uint(UInt64(value))) }
   mutating func encode(_ value: UInt64, forKey key: K) throws { set(key, .uint(value)) }
   mutating func encode<T: Encodable>(_ value: T, forKey key: K) throws {
-    set(key, try encoder.boxValue(value, path: codingPath + [key]))
+    setBox(key.stringValue, try encoder.boxValue(value, path: codingPath + [key]))
   }
 
   mutating func nestedContainer<NestedKey: CodingKey>(
     keyedBy keyType: NestedKey.Type,
     forKey key: K
   ) -> KeyedEncodingContainer<NestedKey> {
-    let nested = _JSONBox(.object([:]))
-    let proxy = _JSONNestedKeyedProxy<NestedKey>(parent: box, key: key.stringValue, encoder: encoder, nested: nested)
-    set(key, .object([:]))
-    return KeyedEncodingContainer(proxy)
+    let child = _JSONBox(.object([:]))
+    setBox(key.stringValue, child)
+    return KeyedEncodingContainer(
+      _JSONKeyedEncodingContainer<NestedKey>(encoder: encoder, box: child, codingPath: codingPath + [key])
+    )
   }
 
   mutating func nestedUnkeyedContainer(forKey key: K) -> UnkeyedEncodingContainer {
-    let nested = _JSONBox(.array([]))
-    set(key, .array([]))
-    return _JSONNestedUnkeyedProxy(parent: box, key: key.stringValue, encoder: encoder, nested: nested)
+    let child = _JSONBox(.array([]))
+    setBox(key.stringValue, child)
+    return _JSONUnkeyedEncodingContainer(encoder: encoder, box: child, codingPath: codingPath + [key])
   }
 
-  mutating func superEncoder() -> Encoder { return encoder }
-  mutating func superEncoder(forKey key: K) -> Encoder { return encoder }
-}
-
-private struct _JSONNestedKeyedProxy<K: CodingKey>: KeyedEncodingContainerProtocol {
-  typealias Key = K
-  let parent: _JSONBox
-  let key: String
-  let encoder: _JSONEncoderImpl
-  let nested: _JSONBox
-  var codingPath: [CodingKey] { return encoder.codingPath }
-
-  private func sync() {
-    if case .object(var d) = parent.value {
-      d[key] = nested.value
-      parent.value = .object(d)
-    }
+  mutating func superEncoder() -> Encoder {
+    let child = _JSONBox(.null)
+    setBox("super", child)
+    return _JSONEncoderImpl(
+      codingPath: codingPath + [_JSONCodingKey.super],
+      userInfo: encoder.userInfo,
+      root: child,
+      floatStrategy: encoder.floatStrategy
+    )
   }
 
-  private func set(_ k: K, _ v: _JSONValue) {
-    if case .object(var d) = nested.value {
-      d[k.stringValue] = v
-      nested.value = .object(d)
-    } else {
-      nested.value = .object([k.stringValue: v])
-    }
-    sync()
+  mutating func superEncoder(forKey key: K) -> Encoder {
+    let child = _JSONBox(.null)
+    setBox(key.stringValue, child)
+    return _JSONEncoderImpl(
+      codingPath: codingPath + [key],
+      userInfo: encoder.userInfo,
+      root: child,
+      floatStrategy: encoder.floatStrategy
+    )
   }
-
-  mutating func encodeNil(forKey key: K) throws { set(key, .null) }
-  mutating func encode(_ value: Bool, forKey key: K) throws { set(key, .bool(value)) }
-  mutating func encode(_ value: String, forKey key: K) throws { set(key, .string(value)) }
-  mutating func encode(_ value: Double, forKey key: K) throws { set(key, .double(value)) }
-  mutating func encode(_ value: Float, forKey key: K) throws { set(key, .double(Double(value))) }
-  mutating func encode(_ value: Int, forKey key: K) throws { set(key, .int(Int64(value))) }
-  mutating func encode(_ value: Int8, forKey key: K) throws { set(key, .int(Int64(value))) }
-  mutating func encode(_ value: Int16, forKey key: K) throws { set(key, .int(Int64(value))) }
-  mutating func encode(_ value: Int32, forKey key: K) throws { set(key, .int(Int64(value))) }
-  mutating func encode(_ value: Int64, forKey key: K) throws { set(key, .int(value)) }
-  mutating func encode(_ value: UInt, forKey key: K) throws { set(key, .uint(UInt64(value))) }
-  mutating func encode(_ value: UInt8, forKey key: K) throws { set(key, .uint(UInt64(value))) }
-  mutating func encode(_ value: UInt16, forKey key: K) throws { set(key, .uint(UInt64(value))) }
-  mutating func encode(_ value: UInt32, forKey key: K) throws { set(key, .uint(UInt64(value))) }
-  mutating func encode(_ value: UInt64, forKey key: K) throws { set(key, .uint(value)) }
-  mutating func encode<T: Encodable>(_ value: T, forKey key: K) throws {
-    set(key, try encoder.boxValue(value, path: codingPath + [key]))
-  }
-  mutating func nestedContainer<NK: CodingKey>(keyedBy t: NK.Type, forKey k: K) -> KeyedEncodingContainer<NK> {
-    var inner = _JSONKeyedEncodingContainer<K>(encoder: encoder, box: nested)
-    let r = inner.nestedContainer(keyedBy: t, forKey: k)
-    sync()
-    return r
-  }
-  mutating func nestedUnkeyedContainer(forKey k: K) -> UnkeyedEncodingContainer {
-    var inner = _JSONKeyedEncodingContainer<K>(encoder: encoder, box: nested)
-    let r = inner.nestedUnkeyedContainer(forKey: k)
-    sync()
-    return r
-  }
-  mutating func superEncoder() -> Encoder { return encoder }
-  mutating func superEncoder(forKey key: K) -> Encoder { return encoder }
-}
-
-private struct _JSONNestedUnkeyedProxy: UnkeyedEncodingContainer {
-  let parent: _JSONBox
-  let key: String
-  let encoder: _JSONEncoderImpl
-  let nested: _JSONBox
-  var codingPath: [CodingKey] { return encoder.codingPath }
-  var count: Int {
-    if case .array(let a) = nested.value { return a.count }
-    return 0
-  }
-
-  private func append(_ v: _JSONValue) {
-    if case .array(var a) = nested.value {
-      a.append(v)
-      nested.value = .array(a)
-    } else {
-      nested.value = .array([v])
-    }
-    if case .object(var d) = parent.value {
-      d[key] = nested.value
-      parent.value = .object(d)
-    }
-  }
-
-  mutating func encodeNil() throws { append(.null) }
-  mutating func encode(_ value: Bool) throws { append(.bool(value)) }
-  mutating func encode(_ value: String) throws { append(.string(value)) }
-  mutating func encode(_ value: Double) throws { append(.double(value)) }
-  mutating func encode(_ value: Float) throws { append(.double(Double(value))) }
-  mutating func encode(_ value: Int) throws { append(.int(Int64(value))) }
-  mutating func encode(_ value: Int8) throws { append(.int(Int64(value))) }
-  mutating func encode(_ value: Int16) throws { append(.int(Int64(value))) }
-  mutating func encode(_ value: Int32) throws { append(.int(Int64(value))) }
-  mutating func encode(_ value: Int64) throws { append(.int(value)) }
-  mutating func encode(_ value: UInt) throws { append(.uint(UInt64(value))) }
-  mutating func encode(_ value: UInt8) throws { append(.uint(UInt64(value))) }
-  mutating func encode(_ value: UInt16) throws { append(.uint(UInt64(value))) }
-  mutating func encode(_ value: UInt32) throws { append(.uint(UInt64(value))) }
-  mutating func encode(_ value: UInt64) throws { append(.uint(value)) }
-  mutating func encode<T: Encodable>(_ value: T) throws {
-    append(try encoder.boxValue(value, path: codingPath))
-  }
-  mutating func nestedContainer<NK: CodingKey>(keyedBy t: NK.Type) -> KeyedEncodingContainer<NK> {
-    let b = _JSONBox(.object([:]))
-    return KeyedEncodingContainer(_JSONKeyedEncodingContainer<NK>(encoder: encoder, box: b))
-  }
-  mutating func nestedUnkeyedContainer() -> UnkeyedEncodingContainer {
-    return _JSONUnkeyedEncodingContainer(encoder: encoder, box: _JSONBox(.array([])))
-  }
-  mutating func superEncoder() -> Encoder { return encoder }
 }
 
 private struct _JSONUnkeyedEncodingContainer: UnkeyedEncodingContainer {
   let encoder: _JSONEncoderImpl
   let box: _JSONBox
-  var codingPath: [CodingKey] { return encoder.codingPath }
+  let codingPath: [CodingKey]
+
   var count: Int {
     if case .array(let a) = box.value { return a.count }
     return 0
   }
 
-  private func append(_ v: _JSONValue) {
+  private func appendBox(_ child: _JSONBox) {
     if case .array(var a) = box.value {
-      a.append(v)
+      box.value = .null
+      a.append(child)
       box.value = .array(a)
     } else {
-      box.value = .array([v])
+      box.value = .array([child])
     }
+  }
+
+  private func append(_ v: _JSONValue) {
+    appendBox(_JSONBox(v))
   }
 
   mutating func encodeNil() throws { append(.null) }
   mutating func encode(_ value: Bool) throws { append(.bool(value)) }
   mutating func encode(_ value: String) throws { append(.string(value)) }
-  mutating func encode(_ value: Double) throws { append(.double(value)) }
-  mutating func encode(_ value: Float) throws { append(.double(Double(value))) }
+  mutating func encode(_ value: Double) throws {
+    try encoder.validateFloat(value, path: codingPath)
+    append(.double(value))
+  }
+  mutating func encode(_ value: Float) throws {
+    let d = Double(value)
+    try encoder.validateFloat(d, path: codingPath)
+    append(.double(d))
+  }
   mutating func encode(_ value: Int) throws { append(.int(Int64(value))) }
   mutating func encode(_ value: Int8) throws { append(.int(Int64(value))) }
   mutating func encode(_ value: Int16) throws { append(.int(Int64(value))) }
@@ -596,27 +657,56 @@ private struct _JSONUnkeyedEncodingContainer: UnkeyedEncodingContainer {
   mutating func encode(_ value: UInt32) throws { append(.uint(UInt64(value))) }
   mutating func encode(_ value: UInt64) throws { append(.uint(value)) }
   mutating func encode<T: Encodable>(_ value: T) throws {
-    append(try encoder.boxValue(value, path: codingPath))
+    let idxKey = _JSONCodingKey(intValue: count)!
+    appendBox(try encoder.boxValue(value, path: codingPath + [idxKey]))
   }
+
   mutating func nestedContainer<NK: CodingKey>(keyedBy t: NK.Type) -> KeyedEncodingContainer<NK> {
-    return KeyedEncodingContainer(_JSONKeyedEncodingContainer<NK>(encoder: encoder, box: _JSONBox(.object([:]))))
+    let idxKey = _JSONCodingKey(intValue: count)!
+    let child = _JSONBox(.object([:]))
+    appendBox(child)
+    return KeyedEncodingContainer(
+      _JSONKeyedEncodingContainer<NK>(encoder: encoder, box: child, codingPath: codingPath + [idxKey])
+    )
   }
+
   mutating func nestedUnkeyedContainer() -> UnkeyedEncodingContainer {
-    return _JSONUnkeyedEncodingContainer(encoder: encoder, box: _JSONBox(.array([])))
+    let idxKey = _JSONCodingKey(intValue: count)!
+    let child = _JSONBox(.array([]))
+    appendBox(child)
+    return _JSONUnkeyedEncodingContainer(encoder: encoder, box: child, codingPath: codingPath + [idxKey])
   }
-  mutating func superEncoder() -> Encoder { return encoder }
+
+  mutating func superEncoder() -> Encoder {
+    let idxKey = _JSONCodingKey(intValue: count)!
+    let child = _JSONBox(.null)
+    appendBox(child)
+    return _JSONEncoderImpl(
+      codingPath: codingPath + [idxKey],
+      userInfo: encoder.userInfo,
+      root: child,
+      floatStrategy: encoder.floatStrategy
+    )
+  }
 }
 
 private struct _JSONSingleValueEncodingContainer: SingleValueEncodingContainer {
   let encoder: _JSONEncoderImpl
   let box: _JSONBox
-  var codingPath: [CodingKey] { return encoder.codingPath }
+  let codingPath: [CodingKey]
 
   mutating func encodeNil() throws { box.value = .null }
   mutating func encode(_ value: Bool) throws { box.value = .bool(value) }
   mutating func encode(_ value: String) throws { box.value = .string(value) }
-  mutating func encode(_ value: Double) throws { box.value = .double(value) }
-  mutating func encode(_ value: Float) throws { box.value = .double(Double(value)) }
+  mutating func encode(_ value: Double) throws {
+    try encoder.validateFloat(value, path: codingPath)
+    box.value = .double(value)
+  }
+  mutating func encode(_ value: Float) throws {
+    let d = Double(value)
+    try encoder.validateFloat(d, path: codingPath)
+    box.value = .double(d)
+  }
   mutating func encode(_ value: Int) throws { box.value = .int(Int64(value)) }
   mutating func encode(_ value: Int8) throws { box.value = .int(Int64(value)) }
   mutating func encode(_ value: Int16) throws { box.value = .int(Int64(value)) }
@@ -628,7 +718,7 @@ private struct _JSONSingleValueEncodingContainer: SingleValueEncodingContainer {
   mutating func encode(_ value: UInt32) throws { box.value = .uint(UInt64(value)) }
   mutating func encode(_ value: UInt64) throws { box.value = .uint(value) }
   mutating func encode<T: Encodable>(_ value: T) throws {
-    box.value = try encoder.boxValue(value, path: codingPath)
+    box.value = try encoder.boxValue(value, path: codingPath).value
   }
 }
 
@@ -676,7 +766,7 @@ private final class _JSONDecoderImpl: Decoder {
         var bytes: [UInt8] = []
         bytes.reserveCapacity(arr.count)
         for elem in arr {
-          bytes.append(try unboxInteger(elem, as: UInt8.self, path: path))
+          bytes.append(try unboxInteger(elem.value, as: UInt8.self, path: path))
         }
         return Data(bytes) as! T
       }
@@ -708,12 +798,25 @@ private final class _JSONDecoderImpl: Decoder {
 
   func unboxDouble(_ val: _JSONValue, path: [CodingKey]) throws -> Double {
     switch val {
-    case .double(let d): return d
+    case .double(let d):
+      guard d.isFinite else {
+        throw DecodingError.dataCorrupted(.init(codingPath: path, debugDescription: "Non-finite Double"))
+      }
+      return d
     case .int(let i): return Double(i)
     case .uint(let u): return Double(u)
     default:
       throw DecodingError.typeMismatch(Double.self, .init(codingPath: path, debugDescription: "Expected Double"))
     }
+  }
+
+  func unboxFloat(_ val: _JSONValue, path: [CodingKey]) throws -> Float {
+    let d = try unboxDouble(val, path: path)
+    let f = Float(d)
+    guard f.isFinite else {
+      throw DecodingError.dataCorrupted(.init(codingPath: path, debugDescription: "Float overflow"))
+    }
+    return f
   }
 
   func unboxInteger<I: FixedWidthInteger>(_ val: _JSONValue, as type: I.Type, path: [CodingKey]) throws -> I {
@@ -742,7 +845,7 @@ private final class _JSONDecoderImpl: Decoder {
 private struct _JSONKeyedDecodingContainer<K: CodingKey>: KeyedDecodingContainerProtocol {
   typealias Key = K
   let decoder: _JSONDecoderImpl
-  let dict: [String: _JSONValue]
+  let dict: [String: _JSONBox]
   var codingPath: [CodingKey] { return decoder.codingPath }
   var allKeys: [K] { return dict.keys.compactMap { K(stringValue: $0) } }
 
@@ -752,19 +855,19 @@ private struct _JSONKeyedDecodingContainer<K: CodingKey>: KeyedDecodingContainer
     guard let v = dict[key.stringValue] else {
       throw DecodingError.keyNotFound(key, .init(codingPath: codingPath, debugDescription: "Missing key \(key.stringValue)"))
     }
-    return v
+    return v.value
   }
 
   func decodeNil(forKey key: K) throws -> Bool {
     guard let v = dict[key.stringValue] else { return true }
-    if case .null = v { return true }
+    if case .null = v.value { return true }
     return false
   }
 
   func decode(_ type: Bool.Type, forKey key: K) throws -> Bool { try decoder.unboxBool(try get(key), path: codingPath + [key]) }
   func decode(_ type: String.Type, forKey key: K) throws -> String { try decoder.unboxString(try get(key), path: codingPath + [key]) }
   func decode(_ type: Double.Type, forKey key: K) throws -> Double { try decoder.unboxDouble(try get(key), path: codingPath + [key]) }
-  func decode(_ type: Float.Type, forKey key: K) throws -> Float { Float(try decoder.unboxDouble(try get(key), path: codingPath + [key])) }
+  func decode(_ type: Float.Type, forKey key: K) throws -> Float { try decoder.unboxFloat(try get(key), path: codingPath + [key]) }
   func decode(_ type: Int.Type, forKey key: K) throws -> Int { try decoder.unboxInteger(try get(key), as: Int.self, path: codingPath + [key]) }
   func decode(_ type: Int8.Type, forKey key: K) throws -> Int8 { try decoder.unboxInteger(try get(key), as: Int8.self, path: codingPath + [key]) }
   func decode(_ type: Int16.Type, forKey key: K) throws -> Int16 { try decoder.unboxInteger(try get(key), as: Int16.self, path: codingPath + [key]) }
@@ -789,7 +892,11 @@ private struct _JSONKeyedDecodingContainer<K: CodingKey>: KeyedDecodingContainer
     return try sub.unkeyedContainer()
   }
 
-  func superDecoder() throws -> Decoder { return decoder }
+  func superDecoder() throws -> Decoder {
+    let val = dict["super"]?.value ?? .null
+    return _JSONDecoderImpl(value: val, codingPath: codingPath + [_JSONCodingKey.super], userInfo: decoder.userInfo)
+  }
+
   func superDecoder(forKey key: K) throws -> Decoder {
     return _JSONDecoderImpl(value: (try? get(key)) ?? .null, codingPath: codingPath + [key], userInfo: decoder.userInfo)
   }
@@ -797,7 +904,7 @@ private struct _JSONKeyedDecodingContainer<K: CodingKey>: KeyedDecodingContainer
 
 private struct _JSONUnkeyedDecodingContainer: UnkeyedDecodingContainer {
   let decoder: _JSONDecoderImpl
-  let array: [_JSONValue]
+  let array: [_JSONBox]
   var currentIndex: Int = 0
   var codingPath: [CodingKey] { return decoder.codingPath }
   var count: Int? { return array.count }
@@ -807,14 +914,14 @@ private struct _JSONUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     guard currentIndex < array.count else {
       throw DecodingError.valueNotFound(Any.self, .init(codingPath: codingPath, debugDescription: "Unkeyed container at end"))
     }
-    let v = array[currentIndex]
+    let v = array[currentIndex].value
     currentIndex += 1
     return v
   }
 
   mutating func decodeNil() throws -> Bool {
     guard currentIndex < array.count else { return false }
-    if case .null = array[currentIndex] {
+    if case .null = array[currentIndex].value {
       currentIndex += 1
       return true
     }
@@ -824,7 +931,7 @@ private struct _JSONUnkeyedDecodingContainer: UnkeyedDecodingContainer {
   mutating func decode(_ type: Bool.Type) throws -> Bool { try decoder.unboxBool(try nextVal(), path: codingPath) }
   mutating func decode(_ type: String.Type) throws -> String { try decoder.unboxString(try nextVal(), path: codingPath) }
   mutating func decode(_ type: Double.Type) throws -> Double { try decoder.unboxDouble(try nextVal(), path: codingPath) }
-  mutating func decode(_ type: Float.Type) throws -> Float { Float(try decoder.unboxDouble(try nextVal(), path: codingPath)) }
+  mutating func decode(_ type: Float.Type) throws -> Float { try decoder.unboxFloat(try nextVal(), path: codingPath) }
   mutating func decode(_ type: Int.Type) throws -> Int { try decoder.unboxInteger(try nextVal(), as: Int.self, path: codingPath) }
   mutating func decode(_ type: Int8.Type) throws -> Int8 { try decoder.unboxInteger(try nextVal(), as: Int8.self, path: codingPath) }
   mutating func decode(_ type: Int16.Type) throws -> Int16 { try decoder.unboxInteger(try nextVal(), as: Int16.self, path: codingPath) }
@@ -867,7 +974,7 @@ private struct _JSONSingleValueDecodingContainer: SingleValueDecodingContainer {
   func decode(_ type: Bool.Type) throws -> Bool { try decoder.unboxBool(value, path: codingPath) }
   func decode(_ type: String.Type) throws -> String { try decoder.unboxString(value, path: codingPath) }
   func decode(_ type: Double.Type) throws -> Double { try decoder.unboxDouble(value, path: codingPath) }
-  func decode(_ type: Float.Type) throws -> Float { Float(try decoder.unboxDouble(value, path: codingPath)) }
+  func decode(_ type: Float.Type) throws -> Float { try decoder.unboxFloat(value, path: codingPath) }
   func decode(_ type: Int.Type) throws -> Int { try decoder.unboxInteger(value, as: Int.self, path: codingPath) }
   func decode(_ type: Int8.Type) throws -> Int8 { try decoder.unboxInteger(value, as: Int8.self, path: codingPath) }
   func decode(_ type: Int16.Type) throws -> Int16 { try decoder.unboxInteger(value, as: Int16.self, path: codingPath) }
@@ -894,16 +1001,28 @@ open class JSONEncoder {
     public static let withoutEscapingSlashes = OutputFormatting(rawValue: 1 << 3)
   }
 
+  public enum NonConformingFloatEncodingStrategy {
+    case `throw`
+    case convertToString(positiveInfinity: String, negativeInfinity: String, nan: String)
+  }
+
   open var outputFormatting: OutputFormatting = []
+  open var nonConformingFloatEncodingStrategy: NonConformingFloatEncodingStrategy = .throw
   open var userInfo: [CodingUserInfoKey: Any] = [:]
 
   public init() {}
 
   open func encode<T: Encodable>(_ value: T) throws -> Data {
-    let impl = _JSONEncoderImpl(userInfo: userInfo)
+    let impl = _JSONEncoderImpl(userInfo: userInfo, floatStrategy: nonConformingFloatEncodingStrategy)
     let boxed = try impl.boxValue(value, path: [])
     var bytes: [UInt8] = []
-    _serializeJSON(boxed, sortedKeys: outputFormatting.contains(.sortedKeys), out: &bytes)
+    try _serializeJSON(
+      boxed.value,
+      sortedKeys: outputFormatting.contains(.sortedKeys),
+      floatStrategy: nonConformingFloatEncodingStrategy,
+      depth: 0,
+      out: &bytes
+    )
     return Data(bytes)
   }
 }

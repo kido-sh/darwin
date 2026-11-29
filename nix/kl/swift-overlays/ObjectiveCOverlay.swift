@@ -77,9 +77,11 @@ extension NSObject: Equatable, Hashable {
   }
 
   public func _rawHashValue(seed: Int) -> Int {
-    var hasher = Hasher()
-    hasher.combine(seed)
-    hasher.combine(self.hash)
-    return hasher.finalize()
+    /* Deterministic seeded splitmix64 mixing of (seed, self.hash). */
+    var x = UInt64(bitPattern: Int64(seed)) ^ (UInt64(self.hash) &+ 0x9e3779b97f4a7c15)
+    x = (x ^ (x >> 30)) &* 0xbf58476d1ce4e5b9
+    x = (x ^ (x >> 27)) &* 0x94d049bb133111eb
+    x ^= (x >> 31)
+    return Int(bitPattern: UInt(truncatingIfNeeded: x))
   }
 }

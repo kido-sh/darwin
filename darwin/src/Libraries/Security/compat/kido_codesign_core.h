@@ -25,6 +25,7 @@ extern "C" {
 #define KIDO_CS_SLOT_CODEDIRECTORY   0x00000U
 #define KIDO_CS_SLOT_REQUIREMENTS    0x00002U
 #define KIDO_CS_SLOT_ENTITLEMENTS    0x00005U
+#define KIDO_CS_SLOT_DER_ENTITLEMENTS 0x00007U
 #define KIDO_CS_SLOT_ALT_CD_BASE     0x01000U
 #define KIDO_CS_SLOT_ALT_CD_COUNT    5U
 #define KIDO_CS_SLOT_SIGNATURE       0x10000U
@@ -81,6 +82,12 @@ typedef struct {
     size_t cdhash_len;
 } kido_cs_cd_t;
 
+typedef enum {
+    KIDO_CS_SLOT_ABSENT = 0,
+    KIDO_CS_SLOT_SEALED_OK,
+    KIDO_CS_SLOT_INVALID,
+} kido_cs_slot_state_t;
+
 typedef struct {
     const uint8_t *der;
     size_t der_len;
@@ -96,6 +103,14 @@ typedef struct {
     uint8_t sha1[KIDO_CS_SHA1_LEN];
     uint8_t sha256[KIDO_CS_SHA256_LEN];
     bool is_self_issued;
+    bool has_basic_constraints;
+    bool is_ca;
+    bool has_pathlen;
+    uint32_t pathlen;
+    bool has_key_usage;
+    bool ku_key_cert_sign;
+    bool has_eku;
+    bool eku_code_sign;
 } kido_cs_cert_t;
 
 typedef struct {
@@ -170,6 +185,45 @@ KIDO_CS_VIS bool kido_cs_parse_cms_certs(
     size_t cms_len,
     kido_cs_hash_fn hash_fn,
     kido_cs_cert_chain_t *out_chain);
+
+/* Validate X.509 chain CA constraints, keyCertSign, pathlen, leaf EKU, and self-issued root. */
+KIDO_CS_VIS bool kido_cs_validate_cert_chain_constraints(const kido_cs_cert_chain_t *chain);
+
+/* Tri-state verification of an embedded SuperBlob special slot against a CodeDirectory. */
+KIDO_CS_VIS kido_cs_slot_state_t kido_cs_verify_embedded_slot(
+    const uint8_t *sig,
+    size_t sig_len,
+    const kido_cs_cd_t *cd,
+    uint32_t slot,
+    kido_cs_hash_fn hash_fn);
+
+/* Check whether a DER CDHashes2 attribute value (SEQUENCE { OID, OCTET STRING }) matches cdhash. */
+KIDO_CS_VIS bool kido_cs_der_cdhash2_matches(
+    const uint8_t *der,
+    size_t der_len,
+    const uint8_t *cdhash,
+    size_t cdhash_len);
+
+/* Check whether a CDHashes XML plist attribute contains the 20-byte cdhash prefix. */
+KIDO_CS_VIS bool kido_cs_plist_cdhash_matches(
+    const uint8_t *xml,
+    size_t xml_len,
+    const uint8_t cdhash20[KIDO_CS_CDHASH_LEN]);
+
+/* Format an injection-safe designated requirement string from verified code signing state. */
+KIDO_CS_VIS bool kido_cs_format_designated_requirement(
+    const kido_cs_cd_t *cd,
+    const kido_cs_cert_chain_t *chain,
+    bool is_adhoc,
+    char *out_buf,
+    size_t out_cap);
+
+/* Decompile a sealed embedded CSSLOT_REQUIREMENTS designated requirement blob if present. */
+KIDO_CS_VIS bool kido_cs_extract_embedded_designated_requirement(
+    const uint8_t *sig,
+    size_t sig_len,
+    char *out_buf,
+    size_t out_cap);
 
 /* Check whether a 32-byte SHA-256 digest matches an official Apple Root CA. */
 KIDO_CS_VIS bool kido_cs_is_apple_root_sha256(const uint8_t sha256[KIDO_CS_SHA256_LEN]);

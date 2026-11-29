@@ -60,13 +60,13 @@ public enum DispatchTimeInterval: Equatable {
     switch self {
     case .seconds(let n):
       let (res, overflow) = Int64(n).multipliedReportingOverflow(by: kNsPerSecInt64)
-      return overflow ? Int64.max : res
+      return overflow ? (n < 0 ? Int64.min : Int64.max) : res
     case .milliseconds(let n):
       let (res, overflow) = Int64(n).multipliedReportingOverflow(by: kNsPerMsInt64)
-      return overflow ? Int64.max : res
+      return overflow ? (n < 0 ? Int64.min : Int64.max) : res
     case .microseconds(let n):
       let (res, overflow) = Int64(n).multipliedReportingOverflow(by: kNsPerUsInt64)
-      return overflow ? Int64.max : res
+      return overflow ? (n < 0 ? Int64.min : Int64.max) : res
     case .nanoseconds(let n):
       return Int64(n)
     case .never:
@@ -91,7 +91,13 @@ public func - (time: DispatchTime, interval: DispatchTimeInterval) -> DispatchTi
 }
 
 public func + (time: DispatchTime, seconds: Double) -> DispatchTime {
+  if seconds.isNaN {
+    return .distantFuture
+  }
   let ns = seconds * kNsPerSecDouble
+  if !ns.isFinite {
+    return seconds > 0 ? .distantFuture : DispatchTime(uptimeNanoseconds: kido_dispatch_time_add(time.rawValue, Int64.min))
+  }
   if ns >= Double(Int64.max) {
     return .distantFuture
   }
@@ -424,11 +430,19 @@ extension DispatchQueue {
       }
 
       public init(integerLiteral value: Int) {
-        self._nanoseconds = value * Int(kNsPerSecInt64)
+        let (res, overflow) = value.multipliedReportingOverflow(by: Int(kNsPerSecInt64))
+        self._nanoseconds = overflow ? (value < 0 ? Int.min : Int.max) : res
       }
 
       public init(floatLiteral value: Double) {
-        self._nanoseconds = Int(value * kNsPerSecDouble)
+        let ns = value * kNsPerSecDouble
+        if ns.isNaN || ns >= Double(Int.max) {
+          self._nanoseconds = Int.max
+        } else if ns <= Double(Int.min) {
+          self._nanoseconds = Int.min
+        } else {
+          self._nanoseconds = Int(ns)
+        }
       }
 
       public init?<T>(exactly source: T) where T: BinaryInteger {

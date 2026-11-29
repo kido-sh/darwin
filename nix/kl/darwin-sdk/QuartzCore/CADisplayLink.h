@@ -17,10 +17,9 @@ typedef struct CAFrameRateRange {
 
 CA_EXTERN const CAFrameRateRange CAFrameRateRangeDefault;
 CA_EXTERN CAFrameRateRange CAFrameRateRangeMake(float minimum, float maximum, float preferred);
-CA_EXTERN BOOL CAFrameRateRangeIsEqualToRange(CAFrameRateRange range, CAFrameRateRange other);
-
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
+CA_EXTERN BOOL CAFrameRateRangeIsEqualToRange(CAFrameRateRange range, CAFrameRateRange other);
 
 @interface CADisplayLink : NSObject
 + (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel;
@@ -34,7 +33,8 @@ CA_EXTERN BOOL CAFrameRateRangeIsEqualToRange(CAFrameRateRange range, CAFrameRat
 @property (nonatomic) NSInteger preferredFramesPerSecond;
 @property (nonatomic) CAFrameRateRange preferredFrameRateRange;
 @end
-
+#else
+CA_EXTERN bool CAFrameRateRangeIsEqualToRange(CAFrameRateRange range, CAFrameRateRange other);
 #endif /* __OBJC__ */
 
 #endif /* _KIDO_QUARTZCORE_CADISPLAYLINK_H_ */

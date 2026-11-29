@@ -7,7 +7,19 @@
 #ifndef _KIDO_QUARTZCORE_CABASE_H_
 #define _KIDO_QUARTZCORE_CABASE_H_
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 #include <CoreFoundation/CoreFoundation.h>
+
+#if !defined(CGFLOAT_DEFINED)
+#if defined(__LP64__) && __LP64__
+typedef double CGFloat;
+#else
+typedef float CGFloat;
+#endif
+#define CGFLOAT_DEFINED 1
+#endif
 
 #ifdef __cplusplus
 #define CA_EXTERN extern "C"

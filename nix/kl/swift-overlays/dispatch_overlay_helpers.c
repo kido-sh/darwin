@@ -455,7 +455,7 @@ void kido_dispatch_data_copy_bytes(dispatch_data_t data, void *dst, size_t maxBy
         if (offset >= maxBytes)
             return false;
         size_t n = size;
-        if (offset + n > maxBytes)
+        if (n > maxBytes - offset)
             n = maxBytes - offset;
         memcpy(out + offset, buf, n);
         return true;

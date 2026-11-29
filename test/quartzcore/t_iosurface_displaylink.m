@@ -139,12 +139,84 @@ test_iosurface_layer_zero_copy(void)
         layer.contents = nil;
         assert(layer.surface == NULL);
         assert(atomic_load(&s2->refcount) == 1);
+
+        /* Tagged pointers (@(42), short NSString @"abc") must NEVER crash kcaIsKidoIOSurface! */
+        CALayer *plain = [CALayer layer];
+        plain.contents = @(42);
+        assert([plain.contents isEqual:@(42)]);
+        plain.contents = @"abc";
+        assert([plain.contents isEqual:@"abc"]);
+        layer.contents = @(42);
+        assert(layer.surface == NULL);
+        assert([layer.contents isEqual:@(42)]);
+        layer.contents = @"abc";
+        assert(layer.surface == NULL);
+        assert([layer.contents isEqual:@"abc"]);
+
+        /* Reading id c = layer.contents when holding a KidoIOSurfaceRef returns an ARC-safe
+         * boxed ObjC object that survives concurrent swaps and passes cleanly to otherLayer.contents! */
+        layer.surface = (void *)s1;
+        assert(atomic_load(&s1->refcount) == 2);
+        id c = layer.contents;
+        assert(c != nil);
+        assert([c isKindOfClass:[NSObject class]]);
+        assert(atomic_load(&s1->refcount) == 3); /* caller + layer + boxed c */
+
+        IOSurfaceLayer *layer2 = [IOSurfaceLayer layer];
+        layer2.contents = c;
+        assert(layer2.surface == (void *)s1);
+        assert(atomic_load(&s1->refcount) == 4);
+
+        /* Clearing layer1 while c and layer2 exist must not UAF */
+        layer.contents = nil;
+        assert(layer.surface == NULL);
+        assert(layer2.surface == (void *)s1);
+
+        /* Plain CALayer.contents round-trip via boxed ObjC wrapper */
+        plain.contents = c;
+        id plainBox = plain.contents;
+        assert(plainBox != nil && [plainBox isEqual:c]);
+        KidoCAIOSurfaceState plainSt;
+        assert([plain kidoCopyContentsIOSurfaceState:&plainSt] == YES);
+        assert(plainSt.surface == (void *)s1);
+        KidoCAIOSurfaceStateRelease(&plainSt);
+
+        /* Swapping surface <-> non-surface ObjC object keeps _surface and super.contents exclusive */
+        NSObject *markerObj = [[NSObject alloc] init];
+        layer2.contents = markerObj;
+        assert(layer2.surface == NULL);
+        assert(layer2.contents == markerObj);
+        layer2.contents = (__bridge id)(void *)s2;
+        assert(layer2.surface == (void *)s2);
+        assert(layer2.contents != markerObj);
+        layer2.contents = nil;
+        plain.contents = nil;
+#if !__has_feature(objc_arc)
+        [markerObj release];
+#endif
     }
 
     KidoIOSurfaceRelease(s1);
     KidoIOSurfaceRelease(s2);
     assert(atomic_load(&gLiveSurfaces) == 0);
 }
+
+static _Atomic int32_t gProbeDeallocs = 0;
+
+@interface DeallocCountingTarget : NSObject
+- (void)onTick:(CADisplayLink *)link;
+@end
+
+@implementation DeallocCountingTarget
+- (void)onTick:(CADisplayLink *)link { (void)link; }
+- (void)dealloc
+{
+    atomic_fetch_add(&gProbeDeallocs, 1);
+#if !__has_feature(objc_arc)
+    [super dealloc];
+#endif
+}
+@end
 
 @interface DisplayLinkProbe : NSObject {
 @public
@@ -224,6 +296,27 @@ test_display_link(void)
         assert(pausedProbe->_ticks == 0);
         [dl2 invalidate];
 
+        /* setPreferredFramesPerSecond updates duration immediately before scheduling */
+        CADisplayLink *dlRate = [CADisplayLink displayLinkWithTarget:pausedProbe selector:@selector(onFrame:)];
+        dlRate.preferredFramesPerSecond = 120;
+        assert(fabs(dlRate.duration - (1.0 / 120.0)) < 1e-6);
+        dlRate.preferredFrameRateRange = CAFrameRateRangeMake(30.0f, 60.0f, 30.0f);
+        assert(fabs(dlRate.duration - (1.0 / 30.0)) < 1e-6);
+        [dlRate invalidate];
+
+        /* removeFromRunLoop:forMode: stops timer and releases target when last registration removed */
+        atomic_store(&gProbeDeallocs, 0);
+        @autoreleasepool {
+            DeallocCountingTarget *t = [[DeallocCountingTarget alloc] init];
+            CADisplayLink *dlRem = [CADisplayLink displayLinkWithTarget:t selector:@selector(onTick:)];
+            [dlRem addToRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
+            [dlRem removeFromRunLoop:[NSRunLoop currentRunLoop] forMode:NSRunLoopCommonModes];
+#if !__has_feature(objc_arc)
+            [t release];
+#endif
+        }
+        assert(atomic_load(&gProbeDeallocs) == 1);
+
 #if !__has_feature(objc_arc)
         [probe release];
         [pausedProbe release];
@@ -272,6 +365,30 @@ test_animations_transactions_and_transforms(void)
         assert([[layer animationKeys] count] == 1);
         [layer removeAnimationForKey:@"fade"];
         assert([layer animationForKey:@"fade"] == nil);
+
+        /* CALayer setBounds: and setAnchorPoint: recompute frame.origin from position & anchorPoint */
+        CALayer *geom = [CALayer layer];
+        geom.position = CGPointMake(100.0, 200.0);
+        geom.bounds = CGRectMake(0.0, 0.0, 40.0, 60.0);
+        assert(fabs(geom.frame.origin.x - 80.0) < 1e-9);
+        assert(fabs(geom.frame.origin.y - 170.0) < 1e-9);
+        assert(fabs(geom.frame.size.width - 40.0) < 1e-9);
+        assert(fabs(geom.frame.size.height - 60.0) < 1e-9);
+        geom.anchorPoint = CGPointMake(0.0, 1.0);
+        assert(fabs(geom.frame.origin.x - 100.0) < 1e-9);
+        assert(fabs(geom.frame.origin.y - 140.0) < 1e-9);
+
+        /* CATransaction standard kCATransaction* keys in valueForKey:/setValue:forKey: */
+        [CATransaction begin];
+        [CATransaction setValue:@(0.75) forKey:kCATransactionAnimationDuration];
+        assert(fabs([CATransaction animationDuration] - 0.75) < 1e-9);
+        assert(fabs([[CATransaction valueForKey:kCATransactionAnimationDuration] doubleValue] - 0.75) < 1e-9);
+        [CATransaction setValue:@(YES) forKey:kCATransactionDisableActions];
+        assert([CATransaction disableActions] == YES);
+        assert([[CATransaction valueForKey:kCATransactionDisableActions] boolValue] == YES);
+        [CATransaction setValue:tf forKey:kCATransactionAnimationTimingFunction];
+        assert([CATransaction valueForKey:kCATransactionAnimationTimingFunction] == tf);
+        [CATransaction commit];
 
         /* Nested CATransaction stack + re-entrant completion block */
         __block int order = 0;

@@ -22,8 +22,13 @@ typedef struct CATransform3D {
 
 CA_EXTERN const CATransform3D CATransform3DIdentity;
 
+#ifdef __OBJC__
 CA_EXTERN BOOL CATransform3DIsIdentity(CATransform3D t);
 CA_EXTERN BOOL CATransform3DEqualToTransform(CATransform3D a, CATransform3D b);
+#else
+CA_EXTERN bool CATransform3DIsIdentity(CATransform3D t);
+CA_EXTERN bool CATransform3DEqualToTransform(CATransform3D a, CATransform3D b);
+#endif
 CA_EXTERN CATransform3D CATransform3DMakeTranslation(CGFloat tx, CGFloat ty, CGFloat tz);
 CA_EXTERN CATransform3D CATransform3DMakeScale(CGFloat sx, CGFloat sy, CGFloat sz);
 CA_EXTERN CATransform3D CATransform3DMakeRotation(CGFloat angle, CGFloat x, CGFloat y, CGFloat z);

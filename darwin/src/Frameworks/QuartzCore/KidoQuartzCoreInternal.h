@@ -94,6 +94,11 @@ KCA_EXPORT extern CAMediaTimingFillMode const kCAFillModeBackwards;
 KCA_EXPORT extern CAMediaTimingFillMode const kCAFillModeBoth;
 KCA_EXPORT extern CAMediaTimingFillMode const kCAFillModeRemoved;
 
+KCA_EXPORT extern NSString *const kCATransactionAnimationDuration;
+KCA_EXPORT extern NSString *const kCATransactionDisableActions;
+KCA_EXPORT extern NSString *const kCATransactionAnimationTimingFunction;
+KCA_EXPORT extern NSString *const kCATransactionCompletionBlock;
+
 enum {
     kKidoFillNonZero  = 0,
     kKidoFillEvenOdd  = 1,
@@ -394,12 +399,19 @@ KCA_EXPORT
 @interface IOSurfaceLayer : CAIOSurfaceLayer
 @end
 
+typedef struct {
+    CFRunLoopRef rl;
+    CFStringRef mode;
+} kca_dl_reg_t;
+
 KCA_EXPORT
 @interface CADisplayLink : NSObject {
     pthread_mutex_t _lock;
     id _target;
     SEL _selector;
-    CFRunLoopRef _runLoop;
+    kca_dl_reg_t *_regs;
+    size_t _regCount;
+    size_t _regCap;
     CFRunLoopSourceRef _rlSource;
     void *_timerSource; /* dispatch_source_t retained while active */
     CFTimeInterval _timestamp;

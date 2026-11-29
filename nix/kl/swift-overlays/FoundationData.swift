@@ -435,10 +435,12 @@ public struct Data: ContiguousBytes, DataProtocol, RandomAccessCollection, Mutab
         }
         self = .slice(InlineSlice(slice: 0..<Int32(c), storage: st))
       case .slice(var s):
+        self = .empty
         s.ensureUniqueReference()
         s.storage.ensureCapacity(minimumCapacity)
         self = .slice(s)
       case .large(var l):
+        self = .empty
         l.ensureUniqueReference()
         l.storage.ensureCapacity(minimumCapacity)
         self = .large(l)
@@ -449,8 +451,151 @@ public struct Data: ContiguousBytes, DataProtocol, RandomAccessCollection, Mutab
     internal mutating func append(contentsOf buffer: UnsafeRawBufferPointer) {
       let addCount = buffer.count
       if addCount == 0 { return }
-      let curEnd = endIndex
-      replaceSubrange(curEnd..<curEnd, with: buffer.baseAddress, count: addCount)
+      guard let srcBase = buffer.baseAddress else { return }
+
+      switch self {
+      case .empty:
+        if addCount <= InlineData.maxCapacity {
+          self = .inline(InlineData(bytes: srcBase, count: addCount))
+        } else if addCount <= Int(Int32.max) {
+          let st = __DataStorage(bytes: srcBase, length: addCount)
+          self = .slice(InlineSlice(slice: 0..<Int32(addCount), storage: st))
+        } else {
+          let st = __DataStorage(bytes: srcBase, length: addCount)
+          self = .large(LargeSlice(slice: RangeReference(0..<addCount), storage: st))
+        }
+      case .inline(var inline):
+        let oldCount = inline.count
+        let newCount = oldCount + addCount
+        if newCount <= InlineData.maxCapacity {
+          withUnsafeMutableBytes(of: &inline.bytes) { dst in
+            if let dstBase = dst.baseAddress {
+              dstBase.advanced(by: oldCount).copyMemory(from: srcBase, byteCount: addCount)
+            }
+          }
+          inline.length = UInt8(newCount)
+          self = .inline(inline)
+        } else {
+          let st = __DataStorage(length: 0)
+          st.ensureCapacity(newCount)
+          if let dstBase = st._bytes {
+            if oldCount > 0 {
+              inline.withUnsafeBytes { oldRaw in
+                if let oldBase = oldRaw.baseAddress {
+                  dstBase.copyMemory(from: oldBase, byteCount: oldCount)
+                }
+              }
+            }
+            dstBase.advanced(by: oldCount).copyMemory(from: srcBase, byteCount: addCount)
+          }
+          st._length = newCount
+          if newCount <= Int(Int32.max) {
+            self = .slice(InlineSlice(slice: 0..<Int32(newCount), storage: st))
+          } else {
+            self = .large(LargeSlice(slice: RangeReference(0..<newCount), storage: st))
+          }
+        }
+      case .slice(var s):
+        self = .empty
+        var tempCopy: [UInt8]? = nil
+        if let oldPtr = s.storage._bytes {
+          let srcAddr = UInt(bitPattern: srcBase)
+          let bufStart = UInt(bitPattern: oldPtr)
+          let bufEnd = bufStart &+ UInt(s.storage._capacity)
+          if srcAddr >= bufStart && srcAddr < bufEnd {
+            tempCopy = Array(buffer)
+          }
+        }
+        s.ensureUniqueReference()
+        let endOff = s.upperBound - s.storage._offset
+        let newEndOff = endOff + addCount
+        s.storage.ensureCapacity(newEndOff)
+        withExtendedLifetime(s.storage) {
+          if let dst = s.storage._bytes?.advanced(by: endOff) {
+            if let copy = tempCopy {
+              copy.withUnsafeBytes { cRaw in
+                if let cBase = cRaw.baseAddress {
+                  dst.copyMemory(from: cBase, byteCount: addCount)
+                }
+              }
+            } else {
+              dst.copyMemory(from: srcBase, byteCount: addCount)
+            }
+          }
+        }
+        if newEndOff > s.storage._length {
+          s.storage._length = newEndOff
+        }
+        let newUpper = s.upperBound + addCount
+        if newUpper <= Int(Int32.max) {
+          s.slice = Int32(s.lowerBound)..<Int32(newUpper)
+          self = .slice(s)
+        } else {
+          self = .large(LargeSlice(slice: RangeReference(s.lowerBound..<newUpper), storage: s.storage))
+        }
+      case .large(var l):
+        self = .empty
+        var tempCopy: [UInt8]? = nil
+        if let oldPtr = l.storage._bytes {
+          let srcAddr = UInt(bitPattern: srcBase)
+          let bufStart = UInt(bitPattern: oldPtr)
+          let bufEnd = bufStart &+ UInt(l.storage._capacity)
+          if srcAddr >= bufStart && srcAddr < bufEnd {
+            tempCopy = Array(buffer)
+          }
+        }
+        l.ensureUniqueReference()
+        let endOff = l.upperBound - l.storage._offset
+        let newEndOff = endOff + addCount
+        l.storage.ensureCapacity(newEndOff)
+        withExtendedLifetime(l.storage) {
+          if let dst = l.storage._bytes?.advanced(by: endOff) {
+            if let copy = tempCopy {
+              copy.withUnsafeBytes { cRaw in
+                if let cBase = cRaw.baseAddress {
+                  dst.copyMemory(from: cBase, byteCount: addCount)
+                }
+              }
+            } else {
+              dst.copyMemory(from: srcBase, byteCount: addCount)
+            }
+          }
+        }
+        if newEndOff > l.storage._length {
+          l.storage._length = newEndOff
+        }
+        l.slice.range = l.lowerBound..<(l.upperBound + addCount)
+        self = .large(l)
+      }
+    }
+
+    @usableFromInline
+    internal mutating func setByte(_ newValue: UInt8, at index: Int) {
+      switch self {
+      case .empty:
+        preconditionFailure("Data index out of range")
+      case .inline(var inline):
+        inline.setByte(newValue, at: index)
+        self = .inline(inline)
+      case .slice(var s):
+        self = .empty
+        let rel = index - s.lowerBound
+        s.ensureUniqueReference()
+        let off = (s.lowerBound + rel) - s.storage._offset
+        withExtendedLifetime(s.storage) {
+          s.storage._bytes!.storeBytes(of: newValue, toByteOffset: off, as: UInt8.self)
+        }
+        self = .slice(s)
+      case .large(var l):
+        self = .empty
+        let rel = index - l.lowerBound
+        l.ensureUniqueReference()
+        let off = (l.lowerBound + rel) - l.storage._offset
+        withExtendedLifetime(l.storage) {
+          l.storage._bytes!.storeBytes(of: newValue, toByteOffset: off, as: UInt8.self)
+        }
+        self = .large(l)
+      }
     }
 
     @usableFromInline
@@ -581,6 +726,7 @@ public struct Data: ContiguousBytes, DataProtocol, RandomAccessCollection, Mutab
 
   public subscript(index: Int) -> UInt8 {
     get {
+      precondition(index >= startIndex && index < endIndex, "Data index out of range")
       switch _representation {
       case .empty:
         preconditionFailure("Data index out of range")
@@ -599,10 +745,8 @@ public struct Data: ContiguousBytes, DataProtocol, RandomAccessCollection, Mutab
       }
     }
     set {
-      var byte = newValue
-      Swift.withUnsafeBytes(of: &byte) { raw in
-        _representation.replaceSubrange(index..<(index + 1), with: raw.baseAddress, count: 1)
-      }
+      precondition(index >= startIndex && index < endIndex, "Data index out of range")
+      _representation.setByte(newValue, at: index)
     }
   }
 

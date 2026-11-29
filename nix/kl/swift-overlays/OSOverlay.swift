@@ -144,68 +144,89 @@ public struct Logger: @unchecked Sendable {
   public func critical(_ message: String) { log(level: .fault, message) }
 }
 
+@frozen
 public struct OSAllocatedUnfairLock<State>: @unchecked Sendable {
-  internal final class _Box {
-    internal let lockPtr: UnsafeMutableRawPointer
-    internal var state: State
-
-    internal init(_ initialState: State) {
-      self.lockPtr = kido_unfair_lock_alloc()
-      self.state = initialState
-    }
-
-    deinit {
-      kido_unfair_lock_free(lockPtr)
-    }
-  }
-
-  internal let _box: _Box
-
-  public init(initialState: State) {
-    self._box = _Box(initialState)
-  }
+  @usableFromInline
+  internal let __lock: ManagedBuffer<State, UInt32>
 
   public init(uncheckedState initialState: State) {
-    self._box = _Box(initialState)
-  }
-
-  public func withLock<R>(_ body: (inout State) throws -> R) rethrows -> R {
-    return try withExtendedLifetime(_box) {
-      kido_unfair_lock_lock(_box.lockPtr)
-      defer { kido_unfair_lock_unlock(_box.lockPtr) }
-      return try body(&_box.state)
+    self.__lock = ManagedBuffer<State, UInt32>.create(minimumCapacity: 1) { buffer in
+      buffer.withUnsafeMutablePointerToElements { lockPtr in
+        lockPtr.initialize(to: 0)
+      }
+      return initialState
     }
   }
 
   public func withLockUnchecked<R>(_ body: (inout State) throws -> R) rethrows -> R {
-    return try withLock(body)
-  }
-
-  public func withLockIfAvailable<R>(_ body: (inout State) throws -> R) rethrows -> R? {
-    return try withExtendedLifetime(_box) {
-      guard kido_unfair_lock_trylock(_box.lockPtr) else {
-        return nil
-      }
-      defer { kido_unfair_lock_unlock(_box.lockPtr) }
-      return try body(&_box.state)
+    return try self.__lock.withUnsafeMutablePointers { header, lockPtr in
+      kido_unfair_lock_lock(UnsafeMutableRawPointer(lockPtr))
+      defer { kido_unfair_lock_unlock(UnsafeMutableRawPointer(lockPtr)) }
+      return try body(&header.pointee)
     }
   }
 
-  public func lock() {
-    kido_unfair_lock_lock(_box.lockPtr)
+  public func withLock<R>(_ body: @Sendable (inout State) throws -> R) rethrows -> R where R: Sendable {
+    return try self.withLockUnchecked(body)
   }
 
-  public func unlock() {
-    kido_unfair_lock_unlock(_box.lockPtr)
+  public func withLockIfAvailableUnchecked<R>(_ body: (inout State) throws -> R) rethrows -> R? {
+    return try self.__lock.withUnsafeMutablePointers { header, lockPtr in
+      guard kido_unfair_lock_trylock(UnsafeMutableRawPointer(lockPtr)) else {
+        return nil
+      }
+      defer { kido_unfair_lock_unlock(UnsafeMutableRawPointer(lockPtr)) }
+      return try body(&header.pointee)
+    }
   }
 
-  public func lockIfAvailable() -> Bool {
-    return kido_unfair_lock_trylock(_box.lockPtr)
+  public func withLockIfAvailable<R>(_ body: @Sendable (inout State) throws -> R) rethrows -> R? where R: Sendable {
+    return try self.withLockIfAvailableUnchecked(body)
+  }
+}
+
+extension OSAllocatedUnfairLock where State: Sendable {
+  public init(initialState: State) {
+    self.init(uncheckedState: initialState)
   }
 }
 
 extension OSAllocatedUnfairLock where State == () {
   public init() {
-    self._box = _Box(())
+    self.init(uncheckedState: ())
+  }
+
+  public func withLockUnchecked<R>(_ body: () throws -> R) rethrows -> R {
+    return try withLockUnchecked { _ in try body() }
+  }
+
+  public func withLock<R>(_ body: @Sendable () throws -> R) rethrows -> R where R: Sendable {
+    return try withLock { _ in try body() }
+  }
+
+  public func withLockIfAvailableUnchecked<R>(_ body: () throws -> R) rethrows -> R? {
+    return try withLockIfAvailableUnchecked { _ in try body() }
+  }
+
+  public func withLockIfAvailable<R>(_ body: @Sendable () throws -> R) rethrows -> R? where R: Sendable {
+    return try withLockIfAvailable { _ in try body() }
+  }
+
+  public func lock() {
+    self.__lock.withUnsafeMutablePointerToElements { lockPtr in
+      kido_unfair_lock_lock(UnsafeMutableRawPointer(lockPtr))
+    }
+  }
+
+  public func unlock() {
+    self.__lock.withUnsafeMutablePointerToElements { lockPtr in
+      kido_unfair_lock_unlock(UnsafeMutableRawPointer(lockPtr))
+    }
+  }
+
+  public func lockIfAvailable() -> Bool {
+    return self.__lock.withUnsafeMutablePointerToElements { lockPtr in
+      return kido_unfair_lock_trylock(UnsafeMutableRawPointer(lockPtr))
+    }
   }
 }

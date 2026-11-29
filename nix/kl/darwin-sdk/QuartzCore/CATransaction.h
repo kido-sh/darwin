@@ -13,6 +13,11 @@
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 
+CA_EXTERN NSString *const kCATransactionAnimationDuration;
+CA_EXTERN NSString *const kCATransactionDisableActions;
+CA_EXTERN NSString *const kCATransactionAnimationTimingFunction;
+CA_EXTERN NSString *const kCATransactionCompletionBlock;
+
 @interface CATransaction : NSObject
 + (void)begin;
 + (void)commit;

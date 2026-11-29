@@ -8,10 +8,15 @@
  * SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause
  */
 /* OpenSSL first: libDER, under Security's headers, defines ASN1_* macros that clash with OpenSSL. */
+#include <openssl/asn1.h>
 #include <openssl/bio.h>
 #include <openssl/cms.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
+#include <openssl/objects.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
+typedef ASN1_BIT_STRING ossl_bit_string_t;
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreFoundation/CFRuntime.h>
@@ -25,6 +30,8 @@
 
 #include <CommonCrypto/CommonDigest.h>
 #include <bsm/libbsm.h>
+#include <dlfcn.h>
+#include <errno.h>
 #include <libproc.h>
 #include <mach/mach.h>
 #include <mach/machine.h>
@@ -59,6 +66,8 @@ const CFStringRef kSecGuestAttributeSubarchitecture = CFSTR("subarchitecture");
 
 #define kSecCSSigningInformationFlag   (1U << 1)
 #define kSecCSDoNotValidateResFlag     (1U << 2)
+#define kSecCSCheckExpirationFlag      (1U << 21)
+#define KIDO_CS_OPS_CDHASH             5U
 
 /* --- Proper CFRuntime types (leak-free finalize) --- */
 
@@ -257,7 +266,7 @@ readFileBounded(CFURLRef url, size_t *outLen)
 
     if (!CFURLGetFileSystemRepresentation(url, true, (UInt8 *)p, sizeof(p)))
         return NULL;
-    fd = open(p, O_RDONLY);
+    fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return NULL;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
@@ -297,7 +306,7 @@ hashFileURL(uint8_t hash_type, CFURLRef url, uint8_t *out)
         return false;
     if (!CFURLGetFileSystemRepresentation(url, true, (UInt8 *)p, sizeof(p)))
         return false;
-    fd = open(p, O_RDONLY);
+    fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0)
         return false;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
@@ -373,27 +382,134 @@ createStaticCodeFromExecPath(const char *execPath)
 /* --- Cryptographic CMS detached signature and X.509 chain verification --- */
 
 static bool
+cmsSignedAttrsBindAltCDHash(CMS_ContentInfo *cms, const kido_cs_cd_t *altCD)
+{
+    if (!cms || !altCD || altCD->cdhash_len < KIDO_CS_CDHASH_LEN)
+        return false;
+
+    STACK_OF(CMS_SignerInfo) *sis = CMS_get0_SignerInfos(cms);
+    if (!sis || sk_CMS_SignerInfo_num(sis) != 1)
+        return false;
+    CMS_SignerInfo *si = sk_CMS_SignerInfo_value(sis, 0);
+    if (!si)
+        return false;
+
+    /* 1.2.840.113635.100.9.2 (Apple CDHashes2): DER SEQUENCE { OID, OCTET STRING } */
+    ASN1_OBJECT *oid2 = OBJ_txt2obj("1.2.840.113635.100.9.2", 1);
+    if (oid2) {
+        int loc = -1;
+        while ((loc = CMS_signed_get_attr_by_OBJ(si, oid2, loc)) >= 0) {
+            X509_ATTRIBUTE *attr = CMS_signed_get_attr(si, loc);
+            if (!attr)
+                continue;
+            int cnt = X509_ATTRIBUTE_count(attr);
+            for (int j = 0; j < cnt; j++) {
+                ASN1_TYPE *at = X509_ATTRIBUTE_get0_type(attr, j);
+                if (at && at->type == V_ASN1_SEQUENCE && at->value.sequence) {
+                    const uint8_t *d = ASN1_STRING_get0_data(at->value.sequence);
+                    int dl = ASN1_STRING_length(at->value.sequence);
+                    if (d && dl > 0 &&
+                        kido_cs_der_cdhash2_matches(d, (size_t)dl, altCD->cdhash, altCD->cdhash_len)) {
+                        ASN1_OBJECT_free(oid2);
+                        return true;
+                    }
+                }
+            }
+        }
+        ASN1_OBJECT_free(oid2);
+    }
+
+    /* 1.2.840.113635.100.9.1 (Apple CDHashes): XML plist OCTET STRING with 20-byte <data> entries */
+    ASN1_OBJECT *oid1 = OBJ_txt2obj("1.2.840.113635.100.9.1", 1);
+    if (oid1) {
+        int loc = -1;
+        while ((loc = CMS_signed_get_attr_by_OBJ(si, oid1, loc)) >= 0) {
+            X509_ATTRIBUTE *attr = CMS_signed_get_attr(si, loc);
+            if (!attr)
+                continue;
+            int cnt = X509_ATTRIBUTE_count(attr);
+            for (int j = 0; j < cnt; j++) {
+                ASN1_TYPE *at = X509_ATTRIBUTE_get0_type(attr, j);
+                if (at && at->type == V_ASN1_OCTET_STRING && at->value.octet_string) {
+                    const uint8_t *d = ASN1_STRING_get0_data(at->value.octet_string);
+                    int dl = ASN1_STRING_length(at->value.octet_string);
+                    if (d && dl > 0 &&
+                        kido_cs_plist_cdhash_matches(d, (size_t)dl, altCD->cdhash)) {
+                        ASN1_OBJECT_free(oid1);
+                        return true;
+                    }
+                }
+            }
+        }
+        ASN1_OBJECT_free(oid1);
+    }
+
+    return false;
+}
+
+static bool
+verifyLeafEKU(X509 *leaf)
+{
+    EXTENDED_KEY_USAGE *eku = (EXTENDED_KEY_USAGE *)X509_get_ext_d2i(
+        leaf, NID_ext_key_usage, NULL, NULL);
+    if (!eku)
+        return true;
+
+    bool allowed = false;
+    int n = sk_ASN1_OBJECT_num(eku);
+    for (int i = 0; i < n; i++) {
+        ASN1_OBJECT *obj = sk_ASN1_OBJECT_value(eku, i);
+        if (!obj)
+            continue;
+        if (OBJ_obj2nid(obj) == NID_code_sign) {
+            allowed = true;
+            break;
+        }
+        char oidBuf[64];
+        int len = OBJ_obj2txt(oidBuf, (int)sizeof(oidBuf), obj, 1);
+        if (len > 0 && strncmp(oidBuf, "1.2.840.113635.100.4.", 21) == 0) {
+            allowed = true;
+            break;
+        }
+    }
+    EXTENDED_KEY_USAGE_free(eku);
+    return allowed;
+}
+
+static bool
 verifyCMSDetachedAndChain(
     const uint8_t *cmsDer,
     size_t cmsLen,
-    const uint8_t *slot0CD,
-    size_t slot0CDLen,
+    const kido_cs_cd_t *slot0CD,
+    const kido_cs_cd_t *bestCD,
+    SecCSFlags flags,
     const kido_cs_cert_chain_t *chain,
     bool *outChainValid)
 {
     if (outChainValid)
         *outChainValid = false;
-    if (!cmsDer || cmsLen == 0 || !slot0CD || slot0CDLen == 0 || !chain || chain->count == 0)
+    if (!cmsDer || cmsLen == 0 || !slot0CD || !slot0CD->cd || slot0CD->cd_len == 0 ||
+        !bestCD || !bestCD->cd || !chain || chain->count == 0)
         return false;
 
     const unsigned char *p = cmsDer;
     CMS_ContentInfo *cms = d2i_CMS_ContentInfo(NULL, &p, (long)cmsLen);
-    if (!cms)
+    if (!cms) {
+        ERR_clear_error();
         return false;
+    }
 
-    BIO *contentBio = BIO_new_mem_buf((const void *)slot0CD, (int)slot0CDLen);
+    /* Reject encapsulated CMS payloads; code signatures MUST be detached over slot 0 CD. */
+    if (CMS_is_detached(cms) != 1) {
+        CMS_ContentInfo_free(cms);
+        ERR_clear_error();
+        return false;
+    }
+
+    BIO *contentBio = BIO_new_mem_buf((const void *)slot0CD->cd, (int)slot0CD->cd_len);
     if (!contentBio) {
         CMS_ContentInfo_free(cms);
+        ERR_clear_error();
         return false;
     }
 
@@ -403,34 +519,53 @@ verifyCMSDetachedAndChain(
     BIO_free(contentBio);
     if (ok != 1) {
         CMS_ContentInfo_free(cms);
+        ERR_clear_error();
         return false;
     }
 
-    /* Confirm the actual CMS signer certificate matches ordered leaf chain->certs[0]. */
+    /* Require exactly one signer matching ordered leaf chain->certs[0]. */
     bool signerMatchesLeaf = false;
     STACK_OF(X509) *signers = CMS_get0_signers(cms);
-    if (signers && sk_X509_num(signers) > 0) {
-        X509 *signer = sk_X509_value(signers, 0);
-        if (signer) {
-            unsigned char *sder = NULL;
-            int slen = i2d_X509(signer, &sder);
-            if (slen > 0 && (size_t)slen == chain->certs[0].der_len &&
-                memcmp(sder, chain->certs[0].der, (size_t)slen) == 0) {
-                signerMatchesLeaf = true;
+    if (signers) {
+        if (sk_X509_num(signers) == 1) {
+            X509 *signer = sk_X509_value(signers, 0);
+            if (signer) {
+                unsigned char *sder = NULL;
+                int slen = i2d_X509(signer, &sder);
+                if (slen > 0 && (size_t)slen == chain->certs[0].der_len &&
+                    memcmp(sder, chain->certs[0].der, (size_t)slen) == 0) {
+                    signerMatchesLeaf = true;
+                }
+                OPENSSL_free(sder);
             }
-            OPENSSL_free(sder);
         }
         sk_X509_free(signers);
     }
+
+    /* If an alternate CodeDirectory was selected as bestCD, it MUST be bound by CMS signed attrs. */
+    bool altBound = true;
+    if (signerMatchesLeaf && bestCD->cd != slot0CD->cd) {
+        altBound = cmsSignedAttrsBindAltCDHash(cms, bestCD);
+    }
+
     CMS_ContentInfo_free(cms);
 
-    if (!signerMatchesLeaf)
+    if (!signerMatchesLeaf || !altBound) {
+        ERR_clear_error();
         return false;
+    }
 
-    /* Cryptographically verify every signature link cert[i] <- cert[i+1] in the chain. */
+    /* Validate DER-level RFC 5280 CA constraints, keyCertSign, pathlen, leaf EKU, and self-issued root. */
+    if (!kido_cs_validate_cert_chain_constraints(chain)) {
+        ERR_clear_error();
+        return true;
+    }
+
+    /* Cryptographically verify every signature link cert[i] <- cert[i+1] and LibreSSL X.509 constraints. */
     X509 *x509s[KIDO_CS_MAX_CERTS];
     memset(x509s, 0, sizeof(x509s));
     bool chainOk = true;
+    bool checkExp = (flags & kSecCSCheckExpirationFlag) != 0;
 
     for (size_t i = 0; i < chain->count; i++) {
         const unsigned char *cp = chain->certs[i].der;
@@ -439,21 +574,94 @@ verifyCMSDetachedAndChain(
             chainOk = false;
             break;
         }
+        if (checkExp) {
+            const ASN1_TIME *nb = X509_get0_notBefore(x509s[i]);
+            const ASN1_TIME *na = X509_get0_notAfter(x509s[i]);
+            if (!nb || !na || X509_cmp_current_time(nb) >= 0 || X509_cmp_current_time(na) <= 0) {
+                chainOk = false;
+                break;
+            }
+        }
     }
+
+    if (chainOk && chain->count > 1U && !verifyLeafEKU(x509s[0]))
+        chainOk = false;
 
     for (size_t i = 0; chainOk && i + 1U < chain->count; i++) {
-        EVP_PKEY *issuerKey = X509_get0_pubkey(x509s[i + 1U]);
-        if (!issuerKey || X509_verify(x509s[i], issuerKey) != 1) {
+        X509 *child = x509s[i];
+        X509 *issuer = x509s[i + 1U];
+
+        if (X509_check_ca(issuer) <= 0 || X509_check_issued(issuer, child) != X509_V_OK) {
             chainOk = false;
+            break;
+        }
+
+        BASIC_CONSTRAINTS *bc = (BASIC_CONSTRAINTS *)X509_get_ext_d2i(
+            issuer, NID_basic_constraints, NULL, NULL);
+        if (!bc || !bc->ca || (bc->pathlen && ASN1_INTEGER_get(bc->pathlen) < (long)i)) {
+            chainOk = false;
+        }
+        if (bc)
+            BASIC_CONSTRAINTS_free(bc);
+        if (!chainOk)
+            break;
+
+        ossl_bit_string_t *ku = (ossl_bit_string_t *)X509_get_ext_d2i(
+            issuer, NID_key_usage, NULL, NULL);
+        if (ku) {
+            if (ASN1_BIT_STRING_get_bit(ku, 5) != 1)
+                chainOk = false;
+            ASN1_BIT_STRING_free(ku);
+        }
+        if (!chainOk)
+            break;
+
+        EVP_PKEY *issuerKey = X509_get0_pubkey(issuer);
+        if (!issuerKey || X509_verify(child, issuerKey) != 1) {
+            chainOk = false;
+            break;
         }
     }
 
-    /* Self-issued root must also verify its own signature. */
-    if (chainOk && chain->certs[chain->count - 1U].is_self_issued) {
-        EVP_PKEY *rootKey = X509_get0_pubkey(x509s[chain->count - 1U]);
-        if (!rootKey || X509_verify(x509s[chain->count - 1U], rootKey) != 1) {
+    /* Chain MUST terminate at a self-issued root whose self-signature verifies. */
+    if (chainOk) {
+        if (!chain->certs[chain->count - 1U].is_self_issued) {
             chainOk = false;
+        } else {
+            EVP_PKEY *rootKey = X509_get0_pubkey(x509s[chain->count - 1U]);
+            if (!rootKey || X509_verify(x509s[chain->count - 1U], rootKey) != 1)
+                chainOk = false;
         }
+    }
+
+    /* Run full LibreSSL X509_STORE_CTX strict path validation for multi-cert chains. */
+    if (chainOk && chain->count >= 2U) {
+        X509_STORE *store = X509_STORE_new();
+        STACK_OF(X509) *untrusted = sk_X509_new_null();
+        X509_STORE_CTX *sctx = X509_STORE_CTX_new();
+        if (!store || !untrusted || !sctx ||
+            X509_STORE_add_cert(store, x509s[chain->count - 1U]) != 1) {
+            chainOk = false;
+        } else {
+            for (size_t i = 1; i + 1U < chain->count; i++)
+                sk_X509_push(untrusted, x509s[i]);
+            if (X509_STORE_CTX_init(sctx, store, x509s[0], untrusted) != 1) {
+                chainOk = false;
+            } else {
+                unsigned long vflags = X509_V_FLAG_X509_STRICT | X509_V_FLAG_IGNORE_CRITICAL;
+                if (!checkExp)
+                    vflags |= X509_V_FLAG_NO_CHECK_TIME;
+                X509_STORE_CTX_set_flags(sctx, vflags);
+                if (X509_verify_cert(sctx) != 1)
+                    chainOk = false;
+            }
+        }
+        if (sctx)
+            X509_STORE_CTX_free(sctx);
+        if (untrusted)
+            sk_X509_free(untrusted);
+        if (store)
+            X509_STORE_free(store);
     }
 
     for (size_t i = 0; i < chain->count; i++) {
@@ -461,6 +669,8 @@ verifyCMSDetachedAndChain(
             X509_free(x509s[i]);
     }
 
+    if (!chainOk)
+        ERR_clear_error();
     if (outChainValid)
         *outChainValid = chainOk;
     return true;
@@ -468,7 +678,7 @@ verifyCMSDetachedAndChain(
 
 /* --- Special slots and bundle Info.plist helpers --- */
 
-static bool
+static kido_cs_slot_state_t
 checkSpecialSlot(
     const struct __PDSecStaticCode *code,
     const kido_cs_cd_t *cd,
@@ -478,50 +688,24 @@ checkSpecialSlot(
     static const uint8_t zero[KIDO_CS_SHA256_LEN];
     uint8_t actual[KIDO_CS_SHA256_LEN];
 
-    if (slot == 0 || slot > cd->n_special)
-        return true;
+    if (!code || !cd || slot == 0)
+        return KIDO_CS_SLOT_INVALID;
+    if (slot > cd->n_special)
+        return KIDO_CS_SLOT_ABSENT;
     size_t off = (size_t)cd->hash_offset - (size_t)slot * (size_t)cd->hash_size;
     const uint8_t *expected = cd->cd + off;
     if (memcmp(expected, zero, cd->hash_size) == 0)
-        return true;
+        return KIDO_CS_SLOT_ABSENT;
 
     CFURLRef url = CFURLCreateCopyAppendingPathComponent(kCFAllocatorDefault, code->bundle, relative, false);
     if (!url)
-        return false;
+        return KIDO_CS_SLOT_INVALID;
     uint8_t htype = (cd->hash_type == KIDO_CS_HASHTYPE_SHA1)
                         ? KIDO_CS_HASHTYPE_SHA1
                         : KIDO_CS_HASHTYPE_SHA256;
     bool ok = hashFileURL(htype, url, actual) && memcmp(actual, expected, cd->hash_size) == 0;
     CFRelease(url);
-    return ok;
-}
-
-static bool
-checkEmbeddedSpecialSlot(
-    const uint8_t *sig,
-    size_t sigLen,
-    const kido_cs_cd_t *cd,
-    uint32_t slot)
-{
-    static const uint8_t zero[KIDO_CS_SHA256_LEN];
-    uint8_t actual[KIDO_CS_SHA256_LEN];
-
-    if (slot == 0 || slot > cd->n_special)
-        return true;
-    size_t off = (size_t)cd->hash_offset - (size_t)slot * (size_t)cd->hash_size;
-    const uint8_t *expected = cd->cd + off;
-    if (memcmp(expected, zero, cd->hash_size) == 0)
-        return true;
-
-    size_t blobLen = 0;
-    const uint8_t *blob = kido_cs_find_blob(sig, sigLen, slot, &blobLen);
-    if (!blob)
-        return false;
-    uint8_t htype = (cd->hash_type == KIDO_CS_HASHTYPE_SHA1)
-                        ? KIDO_CS_HASHTYPE_SHA1
-                        : KIDO_CS_HASHTYPE_SHA256;
-    ccHashCallback(htype, blob, blobLen, actual);
-    return memcmp(actual, expected, cd->hash_size) == 0;
+    return ok ? KIDO_CS_SLOT_SEALED_OK : KIDO_CS_SLOT_INVALID;
 }
 
 static bool
@@ -672,11 +856,12 @@ SecStaticCodeCreateWithPath(CFURLRef path, SecCSFlags flags, SecStaticCodeRef *s
     return (*staticCode != NULL) ? errSecSuccess : errSecAllocate;
 }
 
-OSStatus
-SecStaticCodeCheckValidityWithErrors(
+static OSStatus
+checkStaticCodeValidityInternal(
     SecStaticCodeRef staticCode,
     SecCSFlags flags,
     SecRequirementRef requirement,
+    const uint8_t *expectedCdhash20,
     CFErrorRef *errors)
 {
     const struct __PDSecStaticCode *code = resolveStaticCode(staticCode);
@@ -728,33 +913,92 @@ SecStaticCodeCheckValidityWithErrors(
         goto out;
     }
 
+    /* Cross-check dynamic kernel-reported CDHash against parsed on-disk binary when provided. */
+    if (expectedCdhash20 != NULL) {
+        bool matchesBest = (bestCD.cdhash_len >= KIDO_CS_CDHASH_LEN &&
+                            memcmp(bestCD.cdhash, expectedCdhash20, KIDO_CS_CDHASH_LEN) == 0);
+        bool matchesSlot0 = (slot0CD.cdhash_len >= KIDO_CS_CDHASH_LEN &&
+                             memcmp(slot0CD.cdhash, expectedCdhash20, KIDO_CS_CDHASH_LEN) == 0);
+        if (!matchesBest && !matchesSlot0) {
+            status = errSecCSStaticCodeChanged;
+            goto out;
+        }
+    }
+
     if (kido_cs_verify_code_pages(slice, sliceLen, &bestCD, ccHashCallback) != KIDO_CS_OK) {
         status = errSecCSSignatureFailed;
         goto out;
     }
-    if (bestCD.cd != slot0CD.cd &&
+    bool hasDistinctAltCD = (bestCD.cd != slot0CD.cd);
+    if (hasDistinctAltCD &&
         kido_cs_verify_code_pages(slice, sliceLen, &slot0CD, ccHashCallback) != KIDO_CS_OK) {
         status = errSecCSSignatureFailed;
         goto out;
     }
 
-    /* Verify sealed internal blobs (requirements slot 2, entitlements slot 5). */
-    if (!checkEmbeddedSpecialSlot(sig, sigLen, &bestCD, KIDO_CS_SLOT_REQUIREMENTS) ||
-        !checkEmbeddedSpecialSlot(sig, sigLen, &bestCD, KIDO_CS_SLOT_ENTITLEMENTS)) {
+    /* Tri-state verify sealed internal blobs (requirements slot 2, entitlements slot 5, DER entitlements slot 7).
+     * Reject unsealed injected blobs AND verify against slot0CD whenever an alt CD is present. */
+    kido_cs_slot_state_t reqSlotBest = kido_cs_verify_embedded_slot(
+        sig, sigLen, &bestCD, KIDO_CS_SLOT_REQUIREMENTS, ccHashCallback);
+    kido_cs_slot_state_t entSlotBest = kido_cs_verify_embedded_slot(
+        sig, sigLen, &bestCD, KIDO_CS_SLOT_ENTITLEMENTS, ccHashCallback);
+    kido_cs_slot_state_t derEntSlotBest = kido_cs_verify_embedded_slot(
+        sig, sigLen, &bestCD, KIDO_CS_SLOT_DER_ENTITLEMENTS, ccHashCallback);
+    if (reqSlotBest == KIDO_CS_SLOT_INVALID ||
+        entSlotBest == KIDO_CS_SLOT_INVALID ||
+        derEntSlotBest == KIDO_CS_SLOT_INVALID) {
         status = errSecCSSignatureFailed;
         goto out;
     }
 
-    /* Verify bundle Info.plist (slot 1) and CodeResources (slot 3). */
+    kido_cs_slot_state_t entSlotSealed = entSlotBest;
+    if (hasDistinctAltCD) {
+        kido_cs_slot_state_t reqSlot0 = kido_cs_verify_embedded_slot(
+            sig, sigLen, &slot0CD, KIDO_CS_SLOT_REQUIREMENTS, ccHashCallback);
+        kido_cs_slot_state_t entSlot0 = kido_cs_verify_embedded_slot(
+            sig, sigLen, &slot0CD, KIDO_CS_SLOT_ENTITLEMENTS, ccHashCallback);
+        kido_cs_slot_state_t derEntSlot0 = kido_cs_verify_embedded_slot(
+            sig, sigLen, &slot0CD, KIDO_CS_SLOT_DER_ENTITLEMENTS, ccHashCallback);
+        if (reqSlot0 == KIDO_CS_SLOT_INVALID ||
+            entSlot0 == KIDO_CS_SLOT_INVALID ||
+            derEntSlot0 == KIDO_CS_SLOT_INVALID) {
+            status = errSecCSSignatureFailed;
+            goto out;
+        }
+        if (entSlot0 != KIDO_CS_SLOT_SEALED_OK)
+            entSlotSealed = KIDO_CS_SLOT_ABSENT;
+    }
+
+    /* Verify bundle Info.plist (slot 1) and CodeResources (slot 3); track positive slot 1 seal state. */
+    kido_cs_slot_state_t infoSlotState = KIDO_CS_SLOT_ABSENT;
     if (!CFEqual(code->bundle, code->executable) && !(flags & kSecCSDoNotValidateResFlag)) {
-        if (!checkSpecialSlot(code, &bestCD, 1U, CFSTR("Contents/Info.plist")) ||
-            !checkSpecialSlot(code, &bestCD, 3U, CFSTR("Contents/_CodeSignature/CodeResources"))) {
+        infoSlotState = checkSpecialSlot(code, &bestCD, 1U, CFSTR("Contents/Info.plist"));
+        kido_cs_slot_state_t resSlotState = checkSpecialSlot(
+            code, &bestCD, 3U, CFSTR("Contents/_CodeSignature/CodeResources"));
+        if (infoSlotState == KIDO_CS_SLOT_INVALID || resSlotState == KIDO_CS_SLOT_INVALID) {
             status = errSecCSBadResource;
             goto out;
+        }
+        if (hasDistinctAltCD) {
+            kido_cs_slot_state_t infoSlot0 = checkSpecialSlot(code, &slot0CD, 1U, CFSTR("Contents/Info.plist"));
+            kido_cs_slot_state_t resSlot0 = checkSpecialSlot(
+                code, &slot0CD, 3U, CFSTR("Contents/_CodeSignature/CodeResources"));
+            if (infoSlot0 == KIDO_CS_SLOT_INVALID || resSlot0 == KIDO_CS_SLOT_INVALID) {
+                status = errSecCSBadResource;
+                goto out;
+            }
+            if (infoSlot0 != KIDO_CS_SLOT_SEALED_OK)
+                infoSlotState = KIDO_CS_SLOT_ABSENT;
         }
     }
 
     bool isAdhoc = (bestCD.flags & KIDO_CS_FLAG_ADHOC) != 0;
+    bool slot0IsAdhoc = (slot0CD.flags & KIDO_CS_FLAG_ADHOC) != 0;
+    if (hasDistinctAltCD && isAdhoc != slot0IsAdhoc) {
+        status = errSecCSSignatureFailed;
+        goto out;
+    }
+
     bool cmsSigValid = false;
     bool certChainValid = false;
     kido_cs_cert_chain_t chain;
@@ -769,7 +1013,7 @@ SecStaticCodeCheckValidityWithErrors(
             const uint8_t *cmsDer = wrap + 8U;
             size_t cmsLen = wrapLen - 8U;
             if (!kido_cs_parse_cms_certs(cmsDer, cmsLen, ccHashCallback, &chain) ||
-                !verifyCMSDetachedAndChain(cmsDer, cmsLen, slot0CD.cd, slot0CD.cd_len,
+                !verifyCMSDetachedAndChain(cmsDer, cmsLen, &slot0CD, &bestCD, flags,
                                            &chain, &certChainValid)) {
                 status = errSecCSSignatureFailed;
                 goto out;
@@ -786,6 +1030,13 @@ SecStaticCodeCheckValidityWithErrors(
         }
     }
 
+    /* Default system trust policy: non-ad-hoc signatures without an explicit caller requirement
+     * must chain to a pinned trusted root CA (reject untrusted self-signed certificates). */
+    if (reqObj == NULL && !isAdhoc && !chain.root_is_apple_ca) {
+        status = errSecCSSignatureFailed;
+        goto out;
+    }
+
     if (reqObj != NULL) {
         char reqBuf[KIDO_CS_MAX_REQ_LEN + 1U];
         if (!CFStringGetCString(reqObj->text, reqBuf, (CFIndex)sizeof(reqBuf), kCFStringEncodingUTF8)) {
@@ -793,18 +1044,23 @@ SecStaticCodeCheckValidityWithErrors(
             goto out;
         }
 
+        /* ONLY expose entitlements XML when slot 5 was positively sealed by the verified CodeDirectory. */
         const char *entXml = NULL;
         size_t entXmlLen = 0;
-        size_t entBlobLen = 0;
-        const uint8_t *entBlob = kido_cs_find_blob(sig, sigLen, KIDO_CS_SLOT_ENTITLEMENTS, &entBlobLen);
-        if (entBlob && entBlobLen > 8U &&
-            ((uint32_t)entBlob[0] << 24 | (uint32_t)entBlob[1] << 16 |
-             (uint32_t)entBlob[2] << 8 | (uint32_t)entBlob[3]) == KIDO_CS_MAGIC_ENTITLEMENTS) {
-            entXml = (const char *)(entBlob + 8U);
-            entXmlLen = entBlobLen - 8U;
+        if (entSlotSealed == KIDO_CS_SLOT_SEALED_OK) {
+            size_t entBlobLen = 0;
+            const uint8_t *entBlob = kido_cs_find_blob(sig, sigLen, KIDO_CS_SLOT_ENTITLEMENTS, &entBlobLen);
+            if (entBlob && entBlobLen > 8U &&
+                ((uint32_t)entBlob[0] << 24 | (uint32_t)entBlob[1] << 16 |
+                 (uint32_t)entBlob[2] << 8 | (uint32_t)entBlob[3]) == KIDO_CS_MAGIC_ENTITLEMENTS) {
+                entXml = (const char *)(entBlob + 8U);
+                entXmlLen = entBlobLen - 8U;
+            }
         }
 
-        infoPlist = copyBundleInfoPlist(code);
+        /* ONLY expose bundle Info.plist when slot 1 was positively hash-verified against the CD. */
+        if (infoSlotState == KIDO_CS_SLOT_SEALED_OK)
+            infoPlist = copyBundleInfoPlist(code);
 
         kido_cs_eval_ctx_t evalCtx;
         memset(&evalCtx, 0, sizeof(evalCtx));
@@ -836,6 +1092,16 @@ fail_err:
     if (status != errSecSuccess && errors)
         *errors = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainOSStatus, status, NULL);
     return status;
+}
+
+OSStatus
+SecStaticCodeCheckValidityWithErrors(
+    SecStaticCodeRef staticCode,
+    SecCSFlags flags,
+    SecRequirementRef requirement,
+    CFErrorRef *errors)
+{
+    return checkStaticCodeValidityInternal(staticCode, flags, requirement, NULL, errors);
 }
 
 OSStatus
@@ -1003,11 +1269,40 @@ SecCodeCheckValidityWithErrors(
         return errSecCSInvalidObjectRef;
     }
 
-    /* Re-verify dynamic process identity against its captured audit token to resist PID/binary swap. */
+    /* Re-verify dynamic process identity against its captured audit token or PID to resist PID/binary swap. */
+    char livePath[PROC_PIDPATHINFO_MAXSIZE];
+    memset(livePath, 0, sizeof(livePath));
+    uint8_t kernelCdhash[KIDO_CS_CDHASH_LEN];
+    const uint8_t *expectedCdhash = NULL;
+
     if (dyn->hasAuditToken) {
-        char livePath[PROC_PIDPATHINFO_MAXSIZE];
-        memset(livePath, 0, sizeof(livePath));
         if (!verifyAuditTokenProcess(&dyn->auditToken, livePath, sizeof(livePath))) {
+            if (errors)
+                *errors = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainOSStatus, errSecCSGuestInvalid, NULL);
+            return errSecCSGuestInvalid;
+        }
+        if (strcmp(livePath, dyn->execPath) != 0) {
+            if (errors)
+                *errors = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainOSStatus, errSecCSStaticCodeChanged, NULL);
+            return errSecCSStaticCodeChanged;
+        }
+
+        typedef int (*csops_at_fn)(pid_t, unsigned int, void *, size_t, audit_token_t *);
+        csops_at_fn fn = (csops_at_fn)dlsym(RTLD_DEFAULT, "csops_audittoken");
+        if (fn != NULL) {
+            audit_token_t tokCopy = dyn->auditToken;
+            memset(kernelCdhash, 0, sizeof(kernelCdhash));
+            errno = 0;
+            if (fn(dyn->pid, KIDO_CS_OPS_CDHASH, kernelCdhash, sizeof(kernelCdhash), &tokCopy) == 0) {
+                expectedCdhash = kernelCdhash;
+            } else if (errno == ESRCH) {
+                if (errors)
+                    *errors = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainOSStatus, errSecCSGuestInvalid, NULL);
+                return errSecCSGuestInvalid;
+            }
+        }
+    } else {
+        if (dyn->pid <= 0 || proc_pidpath(dyn->pid, livePath, sizeof(livePath)) <= 0) {
             if (errors)
                 *errors = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainOSStatus, errSecCSGuestInvalid, NULL);
             return errSecCSGuestInvalid;
@@ -1019,7 +1314,7 @@ SecCodeCheckValidityWithErrors(
         }
     }
 
-    return SecStaticCodeCheckValidityWithErrors(dyn->staticCode, flags, requirement, errors);
+    return checkStaticCodeValidityInternal(dyn->staticCode, flags, requirement, expectedCdhash, errors);
 }
 
 OSStatus
@@ -1055,6 +1350,10 @@ SecCodeCopySigningInformation(SecStaticCodeRef code, SecCSFlags flags, CFDiction
 
     size_t fileLen = 0;
     uint8_t *fileBuf = readFileBounded(c->executable, &fileLen);
+    if (!fileBuf) {
+        CFRelease(info);
+        return errSecCSSignatureNotVerifiable;
+    }
     if (fileBuf) {
         const uint8_t *slice = NULL;
         size_t sliceLen = 0;
@@ -1248,38 +1547,80 @@ SecRequirementCopyString(SecRequirementRef requirement, SecCSFlags flags, CFStri
 OSStatus
 SecCodeCopyDesignatedRequirement(SecStaticCodeRef code, SecCSFlags flags, SecRequirementRef *requirement)
 {
-    CFDictionaryRef info = NULL;
-    CFStringRef identifier, team, text;
-    OSStatus status;
-
-    if (requirement == NULL)
+    (void)flags;
+    const struct __PDSecStaticCode *sc = resolveStaticCode(code);
+    if (sc == NULL || requirement == NULL)
         return errSecParam;
     *requirement = NULL;
 
-    status = SecCodeCopySigningInformation(code, flags, &info);
-    if (status != errSecSuccess)
-        return status;
+    size_t fileLen = 0;
+    uint8_t *fileBuf = readFileBounded(sc->executable, &fileLen);
+    if (!fileBuf)
+        return errSecCSSignatureNotVerifiable;
 
-    identifier = (CFStringRef)CFDictionaryGetValue(info, kSecCodeInfoIdentifier);
-    if (identifier == NULL) {
-        CFRelease(info);
+    const uint8_t *slice = NULL;
+    size_t sliceLen = 0;
+    const uint8_t *sig = NULL;
+    size_t sigLen = 0;
+    kido_cs_status_t cst = kido_cs_find_macho_signature(
+        fileBuf, fileLen, nativeCpuType(), &slice, &sliceLen, &sig, &sigLen);
+    if (cst == KIDO_CS_ERR_UNSIGNED) {
+        free(fileBuf);
         return errSecCSUnsigned;
     }
-
-    team = (CFStringRef)CFDictionaryGetValue(info, kSecCodeInfoTeamIdentifier);
-    if (team != NULL && CFStringGetLength(team) > 0) {
-        text = CFStringCreateWithFormat(
-            kCFAllocatorDefault, NULL,
-            CFSTR("identifier \"%@\" and anchor apple generic and certificate leaf[subject.OU] = \"%@\""),
-            identifier, team);
-    } else {
-        text = CFStringCreateWithFormat(kCFAllocatorDefault, NULL, CFSTR("identifier \"%@\""), identifier);
+    if (cst != KIDO_CS_OK) {
+        free(fileBuf);
+        return errSecCSSignatureFailed;
     }
-    CFRelease(info);
+
+    kido_cs_cd_t bestCD, slot0CD;
+    if (kido_cs_parse_code_directories(sig, sigLen, ccHashCallback, &bestCD, &slot0CD) != KIDO_CS_OK) {
+        free(fileBuf);
+        return errSecCSSignatureFailed;
+    }
+
+    char reqBuf[KIDO_CS_MAX_REQ_LEN + 1U];
+    bool haveReq = false;
+
+    /* Prefer embedded sealed CSSLOT_REQUIREMENTS designated requirement when present and valid. */
+    kido_cs_slot_state_t reqSlot = kido_cs_verify_embedded_slot(
+        sig, sigLen, &bestCD, KIDO_CS_SLOT_REQUIREMENTS, ccHashCallback);
+    if (reqSlot == KIDO_CS_SLOT_SEALED_OK) {
+        if (bestCD.cd == slot0CD.cd ||
+            kido_cs_verify_embedded_slot(sig, sigLen, &slot0CD, KIDO_CS_SLOT_REQUIREMENTS, ccHashCallback) == KIDO_CS_SLOT_SEALED_OK) {
+            haveReq = kido_cs_extract_embedded_designated_requirement(sig, sigLen, reqBuf, sizeof(reqBuf));
+        }
+    }
+
+    if (!haveReq) {
+        bool isAdhoc = (bestCD.flags & KIDO_CS_FLAG_ADHOC) != 0;
+        kido_cs_cert_chain_t chain;
+        memset(&chain, 0, sizeof(chain));
+        const kido_cs_cert_chain_t *chainPtr = NULL;
+
+        if (!isAdhoc) {
+            size_t wrapLen = 0;
+            const uint8_t *wrap = kido_cs_find_blob(sig, sigLen, KIDO_CS_SLOT_SIGNATURE, &wrapLen);
+            if (wrap && wrapLen > 8U &&
+                ((uint32_t)wrap[0] << 24 | (uint32_t)wrap[1] << 16 |
+                 (uint32_t)wrap[2] << 8 | (uint32_t)wrap[3]) == KIDO_CS_MAGIC_BLOBWRAPPER) {
+                if (kido_cs_parse_cms_certs(wrap + 8U, wrapLen - 8U, ccHashCallback, &chain))
+                    chainPtr = &chain;
+            }
+        }
+
+        haveReq = kido_cs_format_designated_requirement(
+            &bestCD, chainPtr, isAdhoc, reqBuf, sizeof(reqBuf));
+    }
+
+    free(fileBuf);
+    if (!haveReq)
+        return errSecCSSignatureFailed;
+
+    CFStringRef text = CFStringCreateWithCString(kCFAllocatorDefault, reqBuf, kCFStringEncodingUTF8);
     if (!text)
         return errSecAllocate;
-
-    status = SecRequirementCreateWithString(text, kSecCSDefaultFlags, requirement);
+    OSStatus status = SecRequirementCreateWithString(text, kSecCSDefaultFlags, requirement);
     CFRelease(text);
     return status;
 }

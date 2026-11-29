@@ -312,10 +312,18 @@ kido_cs_parse_single_cd(
         page_size = (size_t)1U << page_shift;
     }
 
-    /* Overflow-safe bounds check for special and code hash arrays. */
-    if ((size_t)hash_offset > (size_t)blob_len)
+    /* Overflow-safe bounds check for special and code hash arrays:
+     * special hashes live at [hash_offset - n_special*hash_size, hash_offset)
+     * and must never overlap the CodeDirectory header. */
+    size_t min_hdr_size = KIDO_CD_MIN_SIZE;
+    if (version >= KIDO_CD_V20300 && blob_len >= KIDO_CD_MIN_V20300)
+        min_hdr_size = KIDO_CD_MIN_V20300;
+    else if (version >= KIDO_CD_V20200 && blob_len >= KIDO_CD_MIN_V20200)
+        min_hdr_size = KIDO_CD_MIN_V20200;
+
+    if ((size_t)hash_offset < min_hdr_size || (size_t)hash_offset > (size_t)blob_len)
         return KIDO_CS_ERR_FORMAT;
-    if ((uint64_t)n_special > (uint64_t)hash_offset / (uint64_t)hash_size)
+    if ((uint64_t)n_special > (uint64_t)(hash_offset - min_hdr_size) / (uint64_t)hash_size)
         return KIDO_CS_ERR_FORMAT;
     if ((uint64_t)n_code > (uint64_t)(blob_len - hash_offset) / (uint64_t)hash_size)
         return KIDO_CS_ERR_FORMAT;
@@ -540,9 +548,17 @@ copy_der_string(const uint8_t *val, size_t len, char *dst, size_t dst_cap)
 {
     if (!val || !dst || dst_cap == 0)
         return;
-    size_t n = (len < dst_cap - 1U) ? len : (dst_cap - 1U);
-    memcpy(dst, val, n);
-    dst[n] = '\0';
+    /* Reject embedded NUL bytes to prevent truncated subject field spoofing. */
+    if (len > 0 && memchr(val, '\0', len) != NULL) {
+        dst[0] = '\0';
+        return;
+    }
+    if (len >= dst_cap) {
+        dst[0] = '\0';
+        return;
+    }
+    memcpy(dst, val, len);
+    dst[len] = '\0';
 }
 
 /* Parse X.509 Name (SEQUENCE OF SET OF SEQUENCE { OID, value }) for CN, OU, O. */
@@ -588,6 +604,88 @@ parse_x509_subject_attrs(const uint8_t *name_val, size_t name_len, kido_cs_cert_
 }
 
 static void
+parse_basic_constraints(const uint8_t *ext_val, size_t ext_len, kido_cs_cert_t *cert)
+{
+    const uint8_t *p = ext_val;
+    const uint8_t *end = ext_val + ext_len;
+    uint8_t tag = 0;
+    const uint8_t *seq_val = NULL;
+    size_t seq_len = 0;
+    if (!der_read_tlv(&p, end, &tag, &seq_val, &seq_len) || tag != 0x30U)
+        return;
+    cert->has_basic_constraints = true;
+    const uint8_t *sp = seq_val;
+    const uint8_t *send = seq_val + seq_len;
+    if (sp < send) {
+        const uint8_t *v = NULL;
+        size_t l = 0;
+        if (!der_read_tlv(&sp, send, &tag, &v, &l))
+            return;
+        if (tag == 0x01U && l == 1U) {
+            cert->is_ca = (v[0] != 0);
+            if (sp < send) {
+                if (der_read_tlv(&sp, send, &tag, &v, &l) && tag == 0x02U && l >= 1U && l <= 4U && (v[0] & 0x80U) == 0) {
+                    uint32_t pl = 0;
+                    for (size_t k = 0; k < l; k++)
+                        pl = (pl << 8) | (uint32_t)v[k];
+                    cert->has_pathlen = true;
+                    cert->pathlen = pl;
+                }
+            }
+        }
+    }
+}
+
+static void
+parse_key_usage(const uint8_t *ext_val, size_t ext_len, kido_cs_cert_t *cert)
+{
+    const uint8_t *p = ext_val;
+    const uint8_t *end = ext_val + ext_len;
+    uint8_t tag = 0;
+    const uint8_t *bs = NULL;
+    size_t bs_len = 0;
+    if (!der_read_tlv(&p, end, &tag, &bs, &bs_len) || tag != 0x03U || bs_len < 1U)
+        return;
+    uint8_t unused = bs[0];
+    if (unused > 7U)
+        return;
+    cert->has_key_usage = true;
+    /* X.509 KeyUsage BIT STRING is MSB-first: bit 5 (keyCertSign) is (bs[1] & 0x04). */
+    size_t total_bits = (bs_len - 1U) * 8U;
+    if (total_bits > unused && (total_bits - unused) > 5U && bs_len >= 2U) {
+        cert->ku_key_cert_sign = (bs[1] & 0x04U) != 0;
+    }
+}
+
+static void
+parse_ext_key_usage(const uint8_t *ext_val, size_t ext_len, kido_cs_cert_t *cert)
+{
+    const uint8_t *p = ext_val;
+    const uint8_t *end = ext_val + ext_len;
+    uint8_t tag = 0;
+    const uint8_t *seq_val = NULL;
+    size_t seq_len = 0;
+    if (!der_read_tlv(&p, end, &tag, &seq_val, &seq_len) || tag != 0x30U)
+        return;
+    cert->has_eku = true;
+    const uint8_t *sp = seq_val;
+    const uint8_t *send = seq_val + seq_len;
+    while (sp < send) {
+        const uint8_t *v = NULL;
+        size_t l = 0;
+        if (!der_read_tlv(&sp, send, &tag, &v, &l) || tag != 0x06U)
+            break;
+        char oid_str[KIDO_CS_MAX_OID_LEN];
+        if (decode_oid_string(v, l, oid_str, sizeof(oid_str))) {
+            if (strcmp(oid_str, "1.3.6.1.5.5.7.3.3") == 0 ||
+                strncmp(oid_str, "1.2.840.113635.100.4.", 21) == 0) {
+                cert->eku_code_sign = true;
+            }
+        }
+    }
+}
+
+static void
 parse_x509_extensions(const uint8_t *ext_wrap, size_t ext_wrap_len, kido_cs_cert_t *cert)
 {
     const uint8_t *p = ext_wrap;
@@ -600,7 +698,7 @@ parse_x509_extensions(const uint8_t *ext_wrap, size_t ext_wrap_len, kido_cs_cert
 
     const uint8_t *ep = seq_val;
     const uint8_t *eend = seq_val + seq_len;
-    while (ep < eend && cert->ext_oid_count < KIDO_CS_MAX_CERT_OIDS) {
+    while (ep < eend) {
         uint8_t item_tag = 0;
         const uint8_t *item_val = NULL;
         size_t item_len = 0;
@@ -613,11 +711,31 @@ parse_x509_extensions(const uint8_t *ext_wrap, size_t ext_wrap_len, kido_cs_cert
         size_t oid_l = 0;
         if (!der_read_tlv(&ip, iend, &oid_tag, &oid_v, &oid_l) || oid_tag != 0x06U)
             continue;
-        if (decode_oid_string(oid_v, oid_l,
-                              cert->ext_oids[cert->ext_oid_count],
-                              KIDO_CS_MAX_OID_LEN)) {
+        char oid_str[KIDO_CS_MAX_OID_LEN];
+        if (!decode_oid_string(oid_v, oid_l, oid_str, sizeof(oid_str)))
+            continue;
+        if (cert->ext_oid_count < KIDO_CS_MAX_CERT_OIDS) {
+            snprintf(cert->ext_oids[cert->ext_oid_count], KIDO_CS_MAX_OID_LEN, "%s", oid_str);
             cert->ext_oid_count++;
         }
+        /* Optional critical BOOLEAN (0x01), then extnValue OCTET STRING (0x04). */
+        uint8_t next_tag = 0;
+        const uint8_t *next_val = NULL;
+        size_t next_len = 0;
+        if (!der_read_tlv(&ip, iend, &next_tag, &next_val, &next_len))
+            continue;
+        if (next_tag == 0x01U) {
+            if (!der_read_tlv(&ip, iend, &next_tag, &next_val, &next_len))
+                continue;
+        }
+        if (next_tag != 0x04U)
+            continue;
+        if (strcmp(oid_str, "2.5.29.19") == 0)
+            parse_basic_constraints(next_val, next_len, cert);
+        else if (strcmp(oid_str, "2.5.29.15") == 0)
+            parse_key_usage(next_val, next_len, cert);
+        else if (strcmp(oid_str, "2.5.29.37") == 0)
+            parse_ext_key_usage(next_val, next_len, cert);
     }
 }
 
@@ -831,7 +949,607 @@ kido_cs_parse_cms_certs(
     return out_chain->count > 0;
 }
 
-/* --- Minimal XML plist lookup for CSSLOT_ENTITLEMENTS --- */
+bool
+kido_cs_validate_cert_chain_constraints(const kido_cs_cert_chain_t *chain)
+{
+    if (!chain || chain->count == 0 || chain->count > KIDO_CS_MAX_CERTS)
+        return false;
+
+    /* Chain MUST terminate at a self-issued root certificate. */
+    const kido_cs_cert_t *root = &chain->certs[chain->count - 1U];
+    if (!root->is_self_issued)
+        return false;
+
+    /* Leaf EKU check: if an EKU extension is present on a non-root leaf, it must allow code signing. */
+    const kido_cs_cert_t *leaf = &chain->certs[0];
+    if (chain->count > 1U && leaf->has_eku && !leaf->eku_code_sign)
+        return false;
+
+    /* Validate every issuer link certs[i] <- certs[i+1] against RFC 5280 CA constraints. */
+    for (size_t i = 0; i + 1U < chain->count; i++) {
+        const kido_cs_cert_t *child = &chain->certs[i];
+        const kido_cs_cert_t *issuer = &chain->certs[i + 1U];
+        if (!der_eq(child->issuer_der, child->issuer_der_len,
+                    issuer->subject_der, issuer->subject_der_len))
+            return false;
+        /* Issuer MUST be a CA (BasicConstraints cA=TRUE). Reject CA:FALSE or missing BC. */
+        if (!issuer->has_basic_constraints || !issuer->is_ca)
+            return false;
+        /* If KeyUsage is present on issuer, keyCertSign bit MUST be set. */
+        if (issuer->has_key_usage && !issuer->ku_key_cert_sign)
+            return false;
+        /* pathLenConstraint limits intermediate CAs below this issuer (count = i). */
+        if (issuer->has_pathlen && i > (size_t)issuer->pathlen)
+            return false;
+    }
+
+    return true;
+}
+
+kido_cs_slot_state_t
+kido_cs_verify_embedded_slot(
+    const uint8_t *sig,
+    size_t sig_len,
+    const kido_cs_cd_t *cd,
+    uint32_t slot,
+    kido_cs_hash_fn hash_fn)
+{
+    static const uint8_t zero[KIDO_CS_SHA256_LEN];
+    uint8_t actual[KIDO_CS_SHA256_LEN];
+
+    if (!sig || !cd || !hash_fn || slot == 0)
+        return KIDO_CS_SLOT_INVALID;
+
+    size_t blob_len = 0;
+    const uint8_t *blob = kido_cs_find_blob(sig, sig_len, slot, &blob_len);
+
+    bool has_nonzero_hash = false;
+    const uint8_t *expected = NULL;
+    if (slot <= cd->n_special) {
+        size_t off = (size_t)cd->hash_offset - (size_t)slot * (size_t)cd->hash_size;
+        expected = cd->cd + off;
+        if (memcmp(expected, zero, cd->hash_size) != 0)
+            has_nonzero_hash = true;
+    }
+
+    if (!has_nonzero_hash) {
+        /* Fail closed if an unsealed blob is injected into a slot not covered by CD. */
+        return (blob != NULL) ? KIDO_CS_SLOT_INVALID : KIDO_CS_SLOT_ABSENT;
+    }
+
+    if (!blob || blob_len == 0)
+        return KIDO_CS_SLOT_INVALID;
+
+    uint8_t htype = (cd->hash_type == KIDO_CS_HASHTYPE_SHA1)
+                        ? KIDO_CS_HASHTYPE_SHA1
+                        : KIDO_CS_HASHTYPE_SHA256;
+    hash_fn(htype, blob, blob_len, actual);
+    return (memcmp(actual, expected, cd->hash_size) == 0)
+               ? KIDO_CS_SLOT_SEALED_OK
+               : KIDO_CS_SLOT_INVALID;
+}
+
+bool
+kido_cs_der_cdhash2_matches(
+    const uint8_t *der,
+    size_t der_len,
+    const uint8_t *cdhash,
+    size_t cdhash_len)
+{
+    if (!der || der_len == 0 || !cdhash || cdhash_len == 0)
+        return false;
+    const uint8_t *p = der;
+    const uint8_t *end = der + der_len;
+    uint8_t tag = 0;
+    const uint8_t *seq_val = NULL;
+    size_t seq_len = 0;
+    if (!der_read_tlv(&p, end, &tag, &seq_val, &seq_len) || tag != 0x30U)
+        return false;
+    const uint8_t *sp = seq_val;
+    const uint8_t *send = seq_val + seq_len;
+    const uint8_t *oid_v = NULL;
+    size_t oid_l = 0;
+    if (!der_read_tlv(&sp, send, &tag, &oid_v, &oid_l) || tag != 0x06U)
+        return false;
+    const uint8_t *dig_v = NULL;
+    size_t dig_l = 0;
+    if (!der_read_tlv(&sp, send, &tag, &dig_v, &dig_l) || tag != 0x04U)
+        return false;
+    if (dig_l == cdhash_len && memcmp(dig_v, cdhash, cdhash_len) == 0)
+        return true;
+    if (cdhash_len >= KIDO_CS_CDHASH_LEN && dig_l == KIDO_CS_CDHASH_LEN &&
+        memcmp(dig_v, cdhash, KIDO_CS_CDHASH_LEN) == 0)
+        return true;
+    return false;
+}
+
+static const char *
+bounded_find(const char *hay, const char *end, const char *needle, size_t needle_len)
+{
+    if (!hay || !end || !needle || hay > end)
+        return NULL;
+    if (needle_len == 0)
+        return hay;
+    size_t avail = (size_t)(end - hay);
+    if (avail < needle_len)
+        return NULL;
+    size_t limit = avail - needle_len;
+    for (size_t i = 0; i <= limit; i++) {
+        if (hay[i] == needle[0] && memcmp(hay + i, needle, needle_len) == 0)
+            return hay + i;
+    }
+    return NULL;
+}
+
+static int
+b64_val(unsigned char c)
+{
+    if (c >= 'A' && c <= 'Z') return (int)(c - 'A');
+    if (c >= 'a' && c <= 'z') return (int)(c - 'a' + 26);
+    if (c >= '0' && c <= '9') return (int)(c - '0' + 52);
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+static size_t
+b64_decode_bounded(const char *src, size_t src_len, uint8_t *dst, size_t dst_cap)
+{
+    uint32_t acc = 0;
+    int bits = 0;
+    size_t out = 0;
+    for (size_t i = 0; i < src_len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if (isspace(c))
+            continue;
+        if (c == '=')
+            break;
+        int v = b64_val(c);
+        if (v < 0)
+            return 0;
+        acc = (acc << 6) | (uint32_t)v;
+        bits += 6;
+        if (bits >= 8) {
+            bits -= 8;
+            if (out >= dst_cap)
+                return 0;
+            dst[out++] = (uint8_t)((acc >> bits) & 0xffU);
+        }
+    }
+    return out;
+}
+
+bool
+kido_cs_plist_cdhash_matches(
+    const uint8_t *xml,
+    size_t xml_len,
+    const uint8_t cdhash20[KIDO_CS_CDHASH_LEN])
+{
+    if (!xml || xml_len == 0 || !cdhash20)
+        return false;
+    const char *p = (const char *)xml;
+    const char *end = p + xml_len;
+    while (p < end) {
+        const char *ds = bounded_find(p, end, "<data>", 6U);
+        if (!ds)
+            break;
+        const char *val = ds + 6U;
+        const char *de = bounded_find(val, end, "</data>", 7U);
+        if (!de)
+            break;
+        uint8_t raw[64];
+        size_t n = b64_decode_bounded(val, (size_t)(de - val), raw, sizeof(raw));
+        if (n >= KIDO_CS_CDHASH_LEN && memcmp(raw, cdhash20, KIDO_CS_CDHASH_LEN) == 0)
+            return true;
+        p = de + 7U;
+    }
+    return false;
+}
+
+static bool
+escape_req_string(const char *src, char *dst, size_t dst_cap)
+{
+    if (!src || !dst || dst_cap == 0)
+        return false;
+    size_t out = 0;
+    for (const unsigned char *p = (const unsigned char *)src; *p != '\0'; p++) {
+        if (*p < 0x20U || *p == 0x7fU)
+            return false;
+        if (*p == '\\' || *p == '"') {
+            if (out + 2U >= dst_cap)
+                return false;
+            dst[out++] = '\\';
+            dst[out++] = (char)*p;
+        } else {
+            if (out + 1U >= dst_cap)
+                return false;
+            dst[out++] = (char)*p;
+        }
+    }
+    dst[out] = '\0';
+    return true;
+}
+
+bool
+kido_cs_format_designated_requirement(
+    const kido_cs_cd_t *cd,
+    const kido_cs_cert_chain_t *chain,
+    bool is_adhoc,
+    char *out_buf,
+    size_t out_cap)
+{
+    static const char hex[] = "0123456789abcdef";
+    if (!cd || !out_buf || out_cap < 64U)
+        return false;
+    out_buf[0] = '\0';
+
+    if (is_adhoc) {
+        if (cd->cdhash_len < KIDO_CS_CDHASH_LEN)
+            return false;
+        char hstr[KIDO_CS_CDHASH_LEN * 2U + 1U];
+        for (size_t i = 0; i < KIDO_CS_CDHASH_LEN; i++) {
+            hstr[i * 2U] = hex[cd->cdhash[i] >> 4];
+            hstr[i * 2U + 1U] = hex[cd->cdhash[i] & 0x0fU];
+        }
+        hstr[KIDO_CS_CDHASH_LEN * 2U] = '\0';
+        int n = snprintf(out_buf, out_cap, "cdhash H\"%s\"", hstr);
+        return n > 0 && (size_t)n < out_cap;
+    }
+
+    if (cd->identifier[0] == '\0')
+        return false;
+
+    char esc_id[KIDO_CS_MAX_IDENT_LEN * 2U];
+    if (!escape_req_string(cd->identifier, esc_id, sizeof(esc_id)))
+        return false;
+
+    if (cd->team_id[0] != '\0') {
+        char esc_team[KIDO_CS_MAX_TEAM_LEN * 2U];
+        if (!escape_req_string(cd->team_id, esc_team, sizeof(esc_team)))
+            return false;
+        int n = snprintf(
+            out_buf, out_cap,
+            "identifier \"%s\" and anchor apple generic and certificate leaf[subject.OU] = \"%s\"",
+            esc_id, esc_team);
+        return n > 0 && (size_t)n < out_cap;
+    }
+
+    if (chain && chain->count > 0 && chain->root_is_apple_ca &&
+        strcmp(chain->certs[0].subject_o, "Apple Inc.") == 0) {
+        int n = snprintf(out_buf, out_cap, "identifier \"%s\" and anchor apple", esc_id);
+        return n > 0 && (size_t)n < out_cap;
+    }
+
+    if (chain && chain->count > 0) {
+        char hstr[KIDO_CS_SHA1_LEN * 2U + 1U];
+        for (size_t i = 0; i < KIDO_CS_SHA1_LEN; i++) {
+            hstr[i * 2U] = hex[chain->certs[0].sha1[i] >> 4];
+            hstr[i * 2U + 1U] = hex[chain->certs[0].sha1[i] & 0x0fU];
+        }
+        hstr[KIDO_CS_SHA1_LEN * 2U] = '\0';
+        int n = snprintf(out_buf, out_cap,
+                         "identifier \"%s\" and certificate leaf = H\"%s\"", esc_id, hstr);
+        return n > 0 && (size_t)n < out_cap;
+    }
+
+    return false;
+}
+
+/* --- Bounds-checked CS_Requirement binary bytecode decompiler (slot 2 designated req) --- */
+
+typedef struct {
+    const uint8_t *buf;
+    size_t len;
+    size_t pos;
+    char *out;
+    size_t out_cap;
+    size_t out_len;
+    unsigned int depth;
+} req_decomp_t;
+
+static bool
+decomp_append(req_decomp_t *d, const char *s)
+{
+    size_t n = strlen(s);
+    if (n >= d->out_cap - d->out_len)
+        return false;
+    memcpy(d->out + d->out_len, s, n);
+    d->out_len += n;
+    d->out[d->out_len] = '\0';
+    return true;
+}
+
+static bool
+decomp_append_quoted(req_decomp_t *d, const uint8_t *s, size_t n)
+{
+    if (n >= KIDO_CS_MAX_IDENT_LEN)
+        return false;
+    char tmp[KIDO_CS_MAX_IDENT_LEN];
+    if (n > 0 && memchr(s, '\0', n) != NULL)
+        return false;
+    memcpy(tmp, s, n);
+    tmp[n] = '\0';
+    char esc[KIDO_CS_MAX_IDENT_LEN * 2U];
+    if (!escape_req_string(tmp, esc, sizeof(esc)))
+        return false;
+    return decomp_append(d, "\"") && decomp_append(d, esc) && decomp_append(d, "\"");
+}
+
+static bool
+decomp_append_hex(req_decomp_t *d, const uint8_t *b, size_t n)
+{
+    static const char hex[] = "0123456789abcdef";
+    if (n == 0 || n > KIDO_CS_SHA256_LEN)
+        return false;
+    char hstr[KIDO_CS_SHA256_LEN * 2U + 4U];
+    hstr[0] = 'H';
+    hstr[1] = '"';
+    for (size_t i = 0; i < n; i++) {
+        hstr[2U + i * 2U] = hex[b[i] >> 4];
+        hstr[2U + i * 2U + 1U] = hex[b[i] & 0x0fU];
+    }
+    hstr[2U + n * 2U] = '"';
+    hstr[3U + n * 2U] = '\0';
+    return decomp_append(d, hstr);
+}
+
+static bool
+decomp_read_u32(req_decomp_t *d, uint32_t *out)
+{
+    if (d->pos + 4U > d->len)
+        return false;
+    *out = rd_be32(d->buf + d->pos);
+    d->pos += 4U;
+    return true;
+}
+
+static bool
+decomp_read_data(req_decomp_t *d, const uint8_t **out_ptr, size_t *out_len)
+{
+    uint32_t n = 0;
+    if (!decomp_read_u32(d, &n))
+        return false;
+    size_t padded = ((size_t)n + 3U) & ~(size_t)3U;
+    if (padded < (size_t)n || padded > d->len - d->pos)
+        return false;
+    *out_ptr = d->buf + d->pos;
+    *out_len = (size_t)n;
+    d->pos += padded;
+    return true;
+}
+
+static bool
+decomp_append_slot(req_decomp_t *d, int32_t slot)
+{
+    char num[32];
+    if (slot == 0)
+        return decomp_append(d, "certificate leaf");
+    if (slot == -1)
+        return decomp_append(d, "certificate root");
+    snprintf(num, sizeof(num), "certificate %d", (int)slot);
+    return decomp_append(d, num);
+}
+
+static bool
+decomp_match(req_decomp_t *d)
+{
+    uint32_t op = 0;
+    if (!decomp_read_u32(d, &op))
+        return false;
+    if (op == 0U) /* matchExists */
+        return decomp_append(d, " /* exists */");
+    if (op == 1U) { /* matchEqual */
+        const uint8_t *v = NULL;
+        size_t vl = 0;
+        if (!decomp_read_data(d, &v, &vl))
+            return false;
+        return decomp_append(d, " = ") && decomp_append_quoted(d, v, vl);
+    }
+    return false;
+}
+
+static bool
+decomp_expr(req_decomp_t *d)
+{
+    if (++d->depth > KIDO_CS_MAX_REQ_DEPTH)
+        return false;
+
+    uint32_t op = 0;
+    if (!decomp_read_u32(d, &op))
+        return false;
+
+    bool ok = false;
+    switch (op) {
+    case 0U: /* opFalse */
+        ok = decomp_append(d, "never");
+        break;
+    case 1U: /* opTrue */
+        ok = decomp_append(d, "always");
+        break;
+    case 2U: { /* opIdent */
+        const uint8_t *v = NULL;
+        size_t vl = 0;
+        ok = decomp_read_data(d, &v, &vl) &&
+             decomp_append(d, "identifier ") &&
+             decomp_append_quoted(d, v, vl);
+        break;
+    }
+    case 3U: /* opAppleAnchor */
+        ok = decomp_append(d, "anchor apple");
+        break;
+    case 4U: { /* opAnchorHash */
+        uint32_t slot_u = 0;
+        const uint8_t *h = NULL;
+        size_t hl = 0;
+        ok = decomp_read_u32(d, &slot_u) &&
+             decomp_read_data(d, &h, &hl) &&
+             decomp_append_slot(d, (int32_t)slot_u) &&
+             decomp_append(d, " = ") &&
+             decomp_append_hex(d, h, hl);
+        break;
+    }
+    case 5U: { /* opInfoKeyValue */
+        const uint8_t *k = NULL, *v = NULL;
+        size_t kl = 0, vl = 0;
+        ok = decomp_read_data(d, &k, &kl) &&
+             decomp_read_data(d, &v, &vl) &&
+             decomp_append(d, "info[") &&
+             decomp_append_quoted(d, k, kl) &&
+             decomp_append(d, "] = ") &&
+             decomp_append_quoted(d, v, vl);
+        break;
+    }
+    case 6U: /* opAnd */
+        ok = decomp_append(d, "(") && decomp_expr(d) &&
+             decomp_append(d, " and ") && decomp_expr(d) &&
+             decomp_append(d, ")");
+        break;
+    case 7U: /* opOr */
+        ok = decomp_append(d, "(") && decomp_expr(d) &&
+             decomp_append(d, " or ") && decomp_expr(d) &&
+             decomp_append(d, ")");
+        break;
+    case 8U: { /* opCDHash */
+        const uint8_t *h = NULL;
+        size_t hl = 0;
+        ok = decomp_read_data(d, &h, &hl) &&
+             decomp_append(d, "cdhash ") &&
+             decomp_append_hex(d, h, hl);
+        break;
+    }
+    case 9U: /* opNot */
+        ok = decomp_append(d, "(not ") && decomp_expr(d) && decomp_append(d, ")");
+        break;
+    case 10U: { /* opInfoKeyField */
+        const uint8_t *k = NULL;
+        size_t kl = 0;
+        ok = decomp_read_data(d, &k, &kl) &&
+             decomp_append(d, "info[") &&
+             decomp_append_quoted(d, k, kl) &&
+             decomp_append(d, "]") &&
+             decomp_match(d);
+        break;
+    }
+    case 11U: { /* opCertField */
+        uint32_t slot_u = 0;
+        const uint8_t *f = NULL;
+        size_t fl = 0;
+        char fname[KIDO_CS_MAX_FIELD_LEN];
+        if (!decomp_read_u32(d, &slot_u) || !decomp_read_data(d, &f, &fl) ||
+            fl == 0 || fl >= sizeof(fname) || memchr(f, '\0', fl) != NULL)
+            break;
+        memcpy(fname, f, fl);
+        fname[fl] = '\0';
+        for (size_t i = 0; i < fl; i++) {
+            unsigned char ch = (unsigned char)fname[i];
+            if (!(isalnum(ch) || ch == '.' || ch == '_' || ch == '-'))
+                goto done_expr;
+        }
+        ok = decomp_append_slot(d, (int32_t)slot_u) &&
+             decomp_append(d, "[") &&
+             decomp_append(d, fname) &&
+             decomp_append(d, "]") &&
+             decomp_match(d);
+        break;
+    }
+    case 14U: { /* opCertGeneric */
+        uint32_t slot_u = 0;
+        const uint8_t *oid_b = NULL;
+        size_t oid_l = 0;
+        char oid_str[KIDO_CS_MAX_OID_LEN];
+        if (!decomp_read_u32(d, &slot_u) || !decomp_read_data(d, &oid_b, &oid_l) ||
+            !decode_oid_string(oid_b, oid_l, oid_str, sizeof(oid_str)))
+            break;
+        ok = decomp_append_slot(d, (int32_t)slot_u) &&
+             decomp_append(d, "[field.") &&
+             decomp_append(d, oid_str) &&
+             decomp_append(d, "]") &&
+             decomp_match(d);
+        break;
+    }
+    case 15U: /* opAppleGenericAnchor */
+        ok = decomp_append(d, "anchor apple generic");
+        break;
+    case 16U: { /* opEntitlementField */
+        const uint8_t *k = NULL;
+        size_t kl = 0;
+        ok = decomp_read_data(d, &k, &kl) &&
+             decomp_append(d, "entitlement[") &&
+             decomp_append_quoted(d, k, kl) &&
+             decomp_append(d, "]") &&
+             decomp_match(d);
+        break;
+    }
+    default:
+        ok = false;
+        break;
+    }
+
+done_expr:
+    d->depth--;
+    return ok;
+}
+
+bool
+kido_cs_extract_embedded_designated_requirement(
+    const uint8_t *sig,
+    size_t sig_len,
+    char *out_buf,
+    size_t out_cap)
+{
+    if (!sig || sig_len == 0 || !out_buf || out_cap < 32U)
+        return false;
+    out_buf[0] = '\0';
+
+    size_t reqs_len = 0;
+    const uint8_t *reqs = kido_cs_find_blob(sig, sig_len, KIDO_CS_SLOT_REQUIREMENTS, &reqs_len);
+    if (!reqs || reqs_len < 12U)
+        return false;
+    if (rd_be32(reqs) != KIDO_CS_MAGIC_REQUIREMENTS)
+        return false;
+    uint32_t total_len = rd_be32(reqs + 4U);
+    uint32_t count = rd_be32(reqs + 8U);
+    if ((size_t)total_len > reqs_len || total_len < 12U || count > 64U)
+        return false;
+    if ((size_t)count > (total_len - 12U) / 8U)
+        return false;
+
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t rtype = rd_be32(reqs + 12U + (size_t)i * 8U);
+        uint32_t roff = rd_be32(reqs + 16U + (size_t)i * 8U);
+        if (rtype != 3U) /* kSecDesignatedRequirementType */
+            continue;
+        if ((size_t)roff + 12U > (size_t)total_len)
+            return false;
+        const uint8_t *rb = reqs + roff;
+        uint32_t rmagic = rd_be32(rb);
+        uint32_t rlen = rd_be32(rb + 4U);
+        uint32_t rkind = rd_be32(rb + 8U);
+        if (rmagic != 0xfade0c00U || rkind != 1U || rlen < 12U ||
+            (size_t)rlen > (size_t)total_len - (size_t)roff)
+            return false;
+
+        req_decomp_t d;
+        memset(&d, 0, sizeof(d));
+        d.buf = rb + 12U;
+        d.len = (size_t)rlen - 12U;
+        d.pos = 0;
+        d.out = out_buf;
+        d.out_cap = out_cap;
+        d.out_len = 0;
+        out_buf[0] = '\0';
+
+        if (!decomp_expr(&d) || d.pos != d.len || d.out_len == 0) {
+            out_buf[0] = '\0';
+            return false;
+        }
+        return kido_cs_validate_requirement_syntax(out_buf) == KIDO_CS_OK;
+    }
+
+    return false;
+}
+
+/* --- Minimal bounded XML plist lookup for CSSLOT_ENTITLEMENTS --- */
 
 static bool
 entitlement_lookup(const char *xml, size_t xml_len, const char *key,
@@ -847,26 +1565,26 @@ entitlement_lookup(const char *xml, size_t xml_len, const char *key,
     const char *end = xml + xml_len;
 
     while (p < end) {
-        const char *kt = strstr(p, "<key>");
-        if (!kt || kt >= end)
+        const char *kt = bounded_find(p, end, "<key>", 5U);
+        if (!kt)
             break;
-        const char *kstart = kt + 5;
-        const char *kend = strstr(kstart, "</key>");
-        if (!kend || kend > end)
+        const char *kstart = kt + 5U;
+        const char *kend = bounded_find(kstart, end, "</key>", 6U);
+        if (!kend)
             break;
         if ((size_t)(kend - kstart) == klen && memcmp(kstart, key, klen) == 0) {
             if (out_exists) *out_exists = true;
-            const char *vp = kend + 6;
+            const char *vp = kend + 6U;
             while (vp < end && isspace((unsigned char)*vp))
                 vp++;
-            if (vp + 7 <= end && memcmp(vp, "<true/>", 7) == 0) {
-                if (out_val && out_cap >= 5) memcpy(out_val, "true", 5);
-            } else if (vp + 8 <= end && memcmp(vp, "<false/>", 8) == 0) {
-                if (out_val && out_cap >= 6) memcpy(out_val, "false", 6);
-            } else if (vp + 8 <= end && memcmp(vp, "<string>", 8) == 0) {
-                const char *vs = vp + 8;
-                const char *ve = strstr(vs, "</string>");
-                if (ve && ve <= end && out_val && out_cap > 0) {
+            if (vp + 7U <= end && memcmp(vp, "<true/>", 7U) == 0) {
+                if (out_val && out_cap >= 5U) memcpy(out_val, "true", 5U);
+            } else if (vp + 8U <= end && memcmp(vp, "<false/>", 8U) == 0) {
+                if (out_val && out_cap >= 6U) memcpy(out_val, "false", 6U);
+            } else if (vp + 8U <= end && memcmp(vp, "<string>", 8U) == 0) {
+                const char *vs = vp + 8U;
+                const char *ve = bounded_find(vs, end, "</string>", 9U);
+                if (ve && out_val && out_cap > 0) {
                     size_t n = (size_t)(ve - vs);
                     if (n >= out_cap) n = out_cap - 1U;
                     memcpy(out_val, vs, n);
@@ -875,7 +1593,7 @@ entitlement_lookup(const char *xml, size_t xml_len, const char *key,
             }
             return true;
         }
-        p = kend + 6;
+        p = kend + 6U;
     }
     return false;
 }
@@ -1319,8 +2037,9 @@ parse_atom(req_parser_t *p)
         const char *actual = NULL;
         if (strcmp(field, "subject.OU") == 0) {
             actual = c->subject_ou;
-            /* Cross-check CodeDirectory team_id consistency when checking leaf subject.OU. */
-            if (is_eq && pos == 0 && p->ctx->cd && p->ctx->cd->team_id[0] != '\0' &&
+            /* Cross-check CodeDirectory team_id consistency whenever evaluating the leaf cert. */
+            bool is_leaf = (p->ctx->chain && p->ctx->chain->count > 0 && c == &p->ctx->chain->certs[0]);
+            if (is_eq && is_leaf && p->ctx->cd && p->ctx->cd->team_id[0] != '\0' &&
                 strcmp(p->ctx->cd->team_id, want) != 0)
                 return false;
         } else if (strcmp(field, "subject.CN") == 0) {

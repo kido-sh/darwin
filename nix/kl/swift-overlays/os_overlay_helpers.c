@@ -72,33 +72,25 @@ void kido_os_log_emit_str(const void *dso, void *log, os_log_type_t type, const 
 }
 
 __attribute__((visibility("hidden")))
-void *kido_unfair_lock_alloc(void)
-{
-    return calloc(1, sizeof(kido_unfair_lock_s));
-}
-
-__attribute__((visibility("hidden")))
-void kido_unfair_lock_free(void *lock)
-{
-    free(lock);
-}
-
-__attribute__((visibility("hidden")))
 void kido_unfair_lock_lock(void *lock)
 {
-    if (lock)
-        os_unfair_lock_lock((kido_unfair_lock_s *)lock);
+    if (!lock)
+        abort();
+    os_unfair_lock_lock((kido_unfair_lock_s *)lock);
 }
 
 __attribute__((visibility("hidden")))
 void kido_unfair_lock_unlock(void *lock)
 {
-    if (lock)
-        os_unfair_lock_unlock((kido_unfair_lock_s *)lock);
+    if (!lock)
+        abort();
+    os_unfair_lock_unlock((kido_unfair_lock_s *)lock);
 }
 
 __attribute__((visibility("hidden")))
 bool kido_unfair_lock_trylock(void *lock)
 {
-    return lock ? os_unfair_lock_trylock((kido_unfair_lock_s *)lock) : false;
+    if (!lock)
+        abort();
+    return os_unfair_lock_trylock((kido_unfair_lock_s *)lock);
 }

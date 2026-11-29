@@ -110,6 +110,10 @@ typedef NSString *NSNotificationName __attribute__((swift_wrapper(struct)));
 typedef NSString *NSRunLoopMode __attribute__((swift_wrapper(struct)));
 
 extern void kido_nslog_fmt_cstr(NSString *format, const char *utf8);
+extern void *kido_fnd_mutex_create(void);
+extern void kido_fnd_mutex_destroy(void *mutex);
+extern void kido_fnd_mutex_lock(void *mutex);
+extern void kido_fnd_mutex_unlock(void *mutex);
 
 @protocol NSObject
 - (BOOL)isEqual:(nullable id)object;
@@ -326,6 +330,7 @@ __attribute__((objc_root_class))
 + (nullable instancetype)componentsWithString:(NSString *)URLString;
 - (nullable instancetype)initWithURL:(NSURL *)url resolvingAgainstBaseURL:(BOOL)resolve;
 - (nullable instancetype)initWithString:(NSString *)URLString;
+- (instancetype)copy __attribute__((ns_returns_retained));
 @property (readonly, copy, nullable) NSURL *URL;
 @property (copy, nullable) NSString *scheme;
 @property (copy, nullable) NSString *user;
@@ -345,6 +350,8 @@ __attribute__((objc_root_class))
 - (instancetype)initWithURL:(NSURL *)URL
                 cachePolicy:(NSURLRequestCachePolicy)cachePolicy
             timeoutInterval:(NSTimeInterval)timeoutInterval;
+- (NSURLRequest *)copy __attribute__((ns_returns_retained));
+- (id)mutableCopy __attribute__((ns_returns_retained));
 @property (readonly, copy, nullable) NSURL *URL;
 @property (readonly) NSURLRequestCachePolicy cachePolicy;
 @property (readonly) NSTimeInterval timeoutInterval;
@@ -352,6 +359,7 @@ __attribute__((objc_root_class))
 
 @interface NSMutableURLRequest : NSURLRequest
 - (void)setValue:(nullable NSString *)value forHTTPHeaderField:(NSString *)field;
+- (nullable NSString *)valueForHTTPHeaderField:(NSString *)field;
 - (void)setHTTPMethod:(NSString *)method;
 - (void)setHTTPBody:(nullable NSData *)body;
 @end
