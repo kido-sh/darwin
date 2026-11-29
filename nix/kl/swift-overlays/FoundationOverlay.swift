@@ -10,6 +10,7 @@
  */
 
 @_exported import Foundation
+import Combine
 
 private let kUTF8Encoding: UInt = 4 /* NSUTF8StringEncoding */
 private let kReferenceDateTo1970: Double = 978307200.0
@@ -2388,11 +2389,19 @@ extension NSRunLoop {
     public init() {}
   }
 
-  public struct SchedulerTimeType: Comparable, Hashable {
+  public struct SchedulerTimeType: Strideable, Comparable, Hashable {
     public var date: Date
 
     public init(_ date: Date) {
       self.date = date
+    }
+
+    public func distance(to other: SchedulerTimeType) -> Stride {
+      return Stride(other.date.timeIntervalSinceReferenceDate - self.date.timeIntervalSinceReferenceDate)
+    }
+
+    public func advanced(by n: Stride) -> SchedulerTimeType {
+      return SchedulerTimeType(Date(timeIntervalSinceReferenceDate: self.date.timeIntervalSinceReferenceDate + n.timeInterval))
     }
 
     public static func == (lhs: SchedulerTimeType, rhs: SchedulerTimeType) -> Bool {
@@ -2407,7 +2416,9 @@ extension NSRunLoop {
       hasher.combine(date)
     }
 
-    public struct Stride: Comparable, SignedNumeric, ExpressibleByFloatLiteral {
+    public struct Stride: SchedulerTimeIntervalConvertible, Comparable, SignedNumeric,
+      ExpressibleByFloatLiteral
+    {
       public var timeInterval: Double
 
       public var magnitude: Double {
@@ -2444,6 +2455,345 @@ extension NSRunLoop {
       public static func * (lhs: Stride, rhs: Stride) -> Stride { return Stride(lhs.timeInterval * rhs.timeInterval) }
       public static func *= (lhs: inout Stride, rhs: Stride) { lhs = lhs * rhs }
     }
+  }
+}
+
+extension NSRunLoop: Combine.Scheduler {
+  public var now: SchedulerTimeType {
+    return SchedulerTimeType(Date())
+  }
+
+  public var minimumTolerance: SchedulerTimeType.Stride {
+    return .seconds(0.0)
+  }
+
+  public func schedule(options: SchedulerOptions?, _ action: @escaping () -> Void) {
+    _ = options
+    let timer = NSTimer(fire: NSDate(), interval: 0.0, repeats: false) { _ in
+      action()
+    }
+    self.add(timer, forMode: NSRunLoopMode.defaultRunLoopMode)
+  }
+
+  public func schedule(
+    after date: SchedulerTimeType,
+    tolerance: SchedulerTimeType.Stride,
+    options: SchedulerOptions?,
+    _ action: @escaping () -> Void
+  ) {
+    _ = options
+    let fire = NSDate(timeIntervalSinceReferenceDate: date.date.timeIntervalSinceReferenceDate)
+    let timer = NSTimer(fire: fire, interval: 0.0, repeats: false) { _ in
+      action()
+    }
+    if tolerance.timeInterval.isFinite && tolerance.timeInterval > 0.0 {
+      timer.tolerance = tolerance.timeInterval
+    }
+    self.add(timer, forMode: NSRunLoopMode.defaultRunLoopMode)
+  }
+
+  public func schedule(
+    after date: SchedulerTimeType,
+    interval: SchedulerTimeType.Stride,
+    tolerance: SchedulerTimeType.Stride,
+    options: SchedulerOptions?,
+    _ action: @escaping () -> Void
+  ) -> Cancellable {
+    _ = options
+    let fire = NSDate(timeIntervalSinceReferenceDate: date.date.timeIntervalSinceReferenceDate)
+    let step = (interval.timeInterval.isFinite && interval.timeInterval > 0.0)
+      ? interval.timeInterval : 0.001
+    let timer = NSTimer(fire: fire, interval: step, repeats: true) { _ in
+      action()
+    }
+    if tolerance.timeInterval.isFinite && tolerance.timeInterval > 0.0 {
+      timer.tolerance = tolerance.timeInterval
+    }
+    self.add(timer, forMode: NSRunLoopMode.defaultRunLoopMode)
+    return AnyCancellable {
+      timer.invalidate()
+    }
+  }
+}
+
+/* --- Combine Publishers: NSNotificationCenter.Publisher, NSTimer.TimerPublisher --- */
+
+private final class _FndNotificationSub<S: Subscriber>: Subscription
+  where S.Input == Notification, S.Failure == Never
+{
+  let combineIdentifier = CombineIdentifier()
+  private let _mutex: UnsafeMutableRawPointer
+  private var _downstream: S?
+  private var _center: NSNotificationCenter?
+  private var _token: Any?
+  private var _demand: Subscribers.Demand = .none
+  private var _cancelled = false
+
+  init(center: NSNotificationCenter, name: NSNotificationName, object: AnyObject?, downstream: S) {
+    self._mutex = kido_fnd_mutex_create()
+    self._center = center
+    self._downstream = downstream
+    let obs = center.addObserver(forName: name, object: object, queue: nil) { [weak self] nsNote in
+      self?._onNotification(nsNote)
+    }
+    kido_fnd_mutex_lock(_mutex)
+    if _cancelled {
+      kido_fnd_mutex_unlock(_mutex)
+      center.removeObserver(obs)
+    } else {
+      _token = obs
+      kido_fnd_mutex_unlock(_mutex)
+    }
+  }
+
+  deinit {
+    cancel()
+    kido_fnd_mutex_destroy(_mutex)
+  }
+
+  private func _onNotification(_ nsNote: NSNotification) {
+    kido_fnd_mutex_lock(_mutex)
+    guard !_cancelled, let ds = _downstream, _demand > 0 else {
+      kido_fnd_mutex_unlock(_mutex)
+      return
+    }
+    _demand -= 1
+    kido_fnd_mutex_unlock(_mutex)
+
+    let swiftNote = Notification._unconditionallyBridgeFromObjectiveC(nsNote)
+    let more = ds.receive(swiftNote)
+    if more > 0 {
+      kido_fnd_mutex_lock(_mutex)
+      if !_cancelled {
+        _demand += more
+      }
+      kido_fnd_mutex_unlock(_mutex)
+    }
+  }
+
+  func request(_ demand: Subscribers.Demand) {
+    guard demand > 0 else { return }
+    kido_fnd_mutex_lock(_mutex)
+    if !_cancelled {
+      _demand += demand
+    }
+    kido_fnd_mutex_unlock(_mutex)
+  }
+
+  func cancel() {
+    kido_fnd_mutex_lock(_mutex)
+    _cancelled = true
+    let center = _center
+    let tok = _token
+    _center = nil
+    _token = nil
+    _downstream = nil
+    kido_fnd_mutex_unlock(_mutex)
+    if let c = center, let t = tok {
+      c.removeObserver(t)
+    }
+  }
+}
+
+extension NSNotificationCenter {
+  public struct Publisher: Combine.Publisher {
+    public typealias Output = Notification
+    public typealias Failure = Never
+
+    public let center: NSNotificationCenter
+    public let name: NSNotificationName
+    public let object: AnyObject?
+
+    public init(center: NSNotificationCenter, name: NSNotificationName, object: AnyObject? = nil) {
+      self.center = center
+      self.name = name
+      self.object = object
+    }
+
+    public func receive<S: Subscriber>(subscriber: S)
+      where S.Input == Notification, S.Failure == Never
+    {
+      let sub = _FndNotificationSub(
+        center: center,
+        name: name,
+        object: object,
+        downstream: subscriber
+      )
+      subscriber.receive(subscription: sub)
+    }
+  }
+
+  public func publisher(
+    for name: NSNotificationName,
+    object: AnyObject? = nil
+  ) -> NSNotificationCenter.Publisher {
+    return NSNotificationCenter.Publisher(center: self, name: name, object: object)
+  }
+}
+
+private final class _FndTimerSub: Subscription {
+  let combineIdentifier = CombineIdentifier()
+  private let _mutex: UnsafeMutableRawPointer
+  private var _downstream: AnySubscriber<Date, Never>?
+  private var _demand: Subscribers.Demand = .none
+  private var _onCancel: ((CombineIdentifier) -> Void)?
+
+  init<S: Subscriber>(downstream: S, onCancel: @escaping (CombineIdentifier) -> Void)
+    where S.Input == Date, S.Failure == Never
+  {
+    self._mutex = kido_fnd_mutex_create()
+    self._downstream = AnySubscriber(downstream)
+    self._onCancel = onCancel
+  }
+
+  deinit {
+    kido_fnd_mutex_destroy(_mutex)
+  }
+
+  func request(_ demand: Subscribers.Demand) {
+    guard demand > 0 else { return }
+    kido_fnd_mutex_lock(_mutex)
+    if _downstream != nil {
+      _demand += demand
+    }
+    kido_fnd_mutex_unlock(_mutex)
+  }
+
+  func deliver(_ date: Date) {
+    kido_fnd_mutex_lock(_mutex)
+    guard let ds = _downstream, _demand > 0 else {
+      kido_fnd_mutex_unlock(_mutex)
+      return
+    }
+    _demand -= 1
+    kido_fnd_mutex_unlock(_mutex)
+
+    let more = ds.receive(date)
+    if more > 0 {
+      kido_fnd_mutex_lock(_mutex)
+      if _downstream != nil {
+        _demand += more
+      }
+      kido_fnd_mutex_unlock(_mutex)
+    }
+  }
+
+  func cancel() {
+    kido_fnd_mutex_lock(_mutex)
+    _downstream = nil
+    let cb = _onCancel
+    _onCancel = nil
+    kido_fnd_mutex_unlock(_mutex)
+    cb?(combineIdentifier)
+  }
+}
+
+extension NSTimer {
+  public final class TimerPublisher: Combine.ConnectablePublisher {
+    public typealias Output = Date
+    public typealias Failure = Never
+
+    public let interval: NSTimeInterval
+    public let tolerance: NSTimeInterval?
+    public let runLoop: NSRunLoop
+    public let mode: NSRunLoopMode
+    public let options: NSRunLoop.SchedulerOptions?
+
+    private let _mutex: UnsafeMutableRawPointer
+    private var _subs: [CombineIdentifier: _FndTimerSub] = [:]
+    private var _timer: NSTimer?
+
+    public init(
+      interval: NSTimeInterval,
+      tolerance: NSTimeInterval? = nil,
+      runLoop: NSRunLoop,
+      mode: NSRunLoopMode,
+      options: NSRunLoop.SchedulerOptions? = nil
+    ) {
+      self._mutex = kido_fnd_mutex_create()
+      self.interval = interval
+      self.tolerance = tolerance
+      self.runLoop = runLoop
+      self.mode = mode
+      self.options = options
+    }
+
+    deinit {
+      kido_fnd_mutex_lock(_mutex)
+      let t = _timer
+      _timer = nil
+      _subs.removeAll()
+      kido_fnd_mutex_unlock(_mutex)
+      t?.invalidate()
+      kido_fnd_mutex_destroy(_mutex)
+    }
+
+    public func receive<S: Subscriber>(subscriber: S)
+      where S.Input == Date, S.Failure == Never
+    {
+      let sub = _FndTimerSub(downstream: subscriber) { [weak self] cid in
+        guard let self = self else { return }
+        kido_fnd_mutex_lock(self._mutex)
+        self._subs.removeValue(forKey: cid)
+        kido_fnd_mutex_unlock(self._mutex)
+      }
+      kido_fnd_mutex_lock(_mutex)
+      _subs[sub.combineIdentifier] = sub
+      kido_fnd_mutex_unlock(_mutex)
+      subscriber.receive(subscription: sub)
+    }
+
+    public func connect() -> Cancellable {
+      let step = (interval.isFinite && interval > 0.0) ? interval : 0.001
+      let fireDate = NSDate(timeIntervalSinceReferenceDate: Date().timeIntervalSinceReferenceDate + step)
+      let timer = NSTimer(fire: fireDate, interval: step, repeats: true) { [weak self] _ in
+        self?._fire()
+      }
+      if let tol = tolerance, tol.isFinite && tol > 0.0 {
+        timer.tolerance = tol
+      }
+      kido_fnd_mutex_lock(_mutex)
+      let oldTimer = _timer
+      _timer = timer
+      kido_fnd_mutex_unlock(_mutex)
+      oldTimer?.invalidate()
+      runLoop.add(timer, forMode: mode)
+      return AnyCancellable { [weak self, weak timer] in
+        timer?.invalidate()
+        guard let self = self else { return }
+        kido_fnd_mutex_lock(self._mutex)
+        if self._timer === timer {
+          self._timer = nil
+        }
+        kido_fnd_mutex_unlock(self._mutex)
+      }
+    }
+
+    private func _fire() {
+      kido_fnd_mutex_lock(_mutex)
+      let snapshot = Array(_subs.values)
+      kido_fnd_mutex_unlock(_mutex)
+      let now = Date()
+      for sub in snapshot {
+        sub.deliver(now)
+      }
+    }
+  }
+
+  public static func publish(
+    every interval: NSTimeInterval,
+    tolerance: NSTimeInterval? = nil,
+    on runLoop: NSRunLoop,
+    in mode: NSRunLoopMode,
+    options: NSRunLoop.SchedulerOptions? = nil
+  ) -> NSTimer.TimerPublisher {
+    return NSTimer.TimerPublisher(
+      interval: interval,
+      tolerance: tolerance,
+      runLoop: runLoop,
+      mode: mode,
+      options: options
+    )
   }
 }
 
@@ -2515,5 +2865,117 @@ extension NSURLSession {
     } onCancel: {
       box.cancel()
     }
+  }
+
+  public struct DataTaskPublisher: Combine.Publisher {
+    public typealias Output = (data: Data, response: NSURLResponse)
+    public typealias Failure = URLError
+
+    public let request: URLRequest
+    public let session: NSURLSession
+
+    public init(request: URLRequest, session: NSURLSession) {
+      self.request = request
+      self.session = session
+    }
+
+    public func receive<S: Subscriber>(subscriber: S)
+      where S.Input == Output, S.Failure == Failure
+    {
+      let sub = _FndDataTaskSub(request: request, session: session, downstream: subscriber)
+      subscriber.receive(subscription: sub)
+    }
+  }
+
+  public func dataTaskPublisher(for request: URLRequest) -> NSURLSession.DataTaskPublisher {
+    return NSURLSession.DataTaskPublisher(request: request, session: self)
+  }
+
+  public func dataTaskPublisher(for url: URL) -> NSURLSession.DataTaskPublisher {
+    return NSURLSession.DataTaskPublisher(request: URLRequest(url: url), session: self)
+  }
+}
+
+private final class _FndDataTaskSub<S: Subscriber>: Subscription
+  where S.Input == (data: Data, response: NSURLResponse), S.Failure == URLError
+{
+  let combineIdentifier = CombineIdentifier()
+  private let _mutex: UnsafeMutableRawPointer
+  private let _request: URLRequest
+  private let _session: NSURLSession
+  private var _downstream: S?
+  private var _task: NSURLSessionDataTask?
+  private var _started = false
+  private var _cancelled = false
+
+  init(request: URLRequest, session: NSURLSession, downstream: S) {
+    self._mutex = kido_fnd_mutex_create()
+    self._request = request
+    self._session = session
+    self._downstream = downstream
+  }
+
+  deinit {
+    cancel()
+    kido_fnd_mutex_destroy(_mutex)
+  }
+
+  func request(_ demand: Subscribers.Demand) {
+    guard demand > 0 else { return }
+    kido_fnd_mutex_lock(_mutex)
+    if _cancelled || _started {
+      kido_fnd_mutex_unlock(_mutex)
+      return
+    }
+    _started = true
+    kido_fnd_mutex_unlock(_mutex)
+
+    let task = _session.dataTask(with: _request._bridgeToObjectiveC()) { [weak self] nsData, nsResp, nsErr in
+      guard let self = self else { return }
+      kido_fnd_mutex_lock(self._mutex)
+      if self._cancelled {
+        kido_fnd_mutex_unlock(self._mutex)
+        return
+      }
+      self._cancelled = true
+      let ds = self._downstream
+      self._downstream = nil
+      self._task = nil
+      kido_fnd_mutex_unlock(self._mutex)
+
+      guard let d = ds else { return }
+      if let err = nsErr {
+        let code = URLError.Code(rawValue: err.code)
+        d.receive(completion: .failure(URLError(code, userInfo: [:])))
+        return
+      }
+      guard let resp = nsResp else {
+        d.receive(completion: .failure(URLError(.unknown)))
+        return
+      }
+      let data = nsData.map { Data._unconditionallyBridgeFromObjectiveC($0) } ?? Data()
+      _ = d.receive((data: data, response: resp))
+      d.receive(completion: .finished)
+    }
+
+    kido_fnd_mutex_lock(_mutex)
+    if _cancelled {
+      kido_fnd_mutex_unlock(_mutex)
+      task.cancel()
+    } else {
+      _task = task
+      kido_fnd_mutex_unlock(_mutex)
+      task.resume()
+    }
+  }
+
+  func cancel() {
+    kido_fnd_mutex_lock(_mutex)
+    _cancelled = true
+    let t = _task
+    _task = nil
+    _downstream = nil
+    kido_fnd_mutex_unlock(_mutex)
+    t?.cancel()
   }
 }

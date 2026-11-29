@@ -122,6 +122,7 @@ let
     "Runtime.subproj/NSAppleEventDescriptor"
     "Runtime.subproj/NSAppleEventManager"
     "Runtime.subproj/NSLayoutConstraint"
+    "Runtime.subproj/NSFoundationExtras"
     "XPC.subproj/NSXPCConnection"
   ];
 in

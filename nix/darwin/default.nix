@@ -44,6 +44,7 @@ let
     swVersSource
     symptomReporterSource
     systemConfigurationSource
+    uikitSource
     uniformTypeIdentifiersSource
     userlandSource
     xcselectSource
@@ -276,6 +277,14 @@ let
     libobjc = libobjcArm64Build;
     corefoundation = coreFoundationArm64Build;
     foundation = foundationArm64Build;
+  };
+  uiKitArm64Build = mkArm64Build ./apple/uikit.nix {
+    src = uikitSource;
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    metal = metalArm64Build;
+    quartzcore = quartzCoreArm64Build;
   };
   ioSurfaceArm64Build = mkArm64Build ./apple/iosurface.nix {
     src = ioSurfaceSource;
@@ -707,6 +716,7 @@ in
     swVersArm64Build
     systemConfigurationArm64Build
     toyboxArm64Build
+    uiKitArm64Build
     uniformTypeIdentifiersArm64Build
     xcselectArm64eBuild
     zshArm64Build

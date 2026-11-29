@@ -105,6 +105,7 @@ the release a directory came from and the other licenses its files carry.
 | `darwin/src/Frameworks/CoreText/**` | `Apache-2.0` | kido's clean-room CoreText.framework backed by HarfBuzz 15+ hb-shape, hb-gpu Slug Metal MSL, and hb-raster |
 | `darwin/src/Frameworks/GameController/**` | `Apache-2.0` | kido's clean-room GameController.framework (GCKeyboard, GCKeyboardInput, GCControllerButtonInput, GCKeyCode) |
 | `darwin/src/Frameworks/AppKit/**` | `Apache-2.0` | kido's clean-room AppKit.framework with hosted CAMetalLayer, automatic Suisei IR, demo app, and tests |
+| `darwin/src/Frameworks/UIKit/**` | `Apache-2.0` | kido's clean-room Mac Catalyst UIKit.framework over QuartzCore, Yozora, and Suisei |
 | `darwin/src/Minato/**` | `Apache-2.0` | kido's clean-room Minato v0 native Metal multi-window desktop compositor and demo clients |
 | `darwin/src/Mio/**` | `Apache-2.0` | kido's clean-room Mio OS-level MCP JSON-RPC 2.0 server over Yozora UDS |
 | `darwin/src/Userspace/{diskdev_cmds,killall,ping,pkill,ps,shell_cmds,system_cmds,text_cmds}/**` | `APSL-2.0` | Apple's diskdev_cmds-757, shell_cmds-216.60.1, text_cmds-106, adv_cmds-174.0.1, network_cmds-606.140.1, system_cmds-880.120.1. Most files carry `BSD-2-Clause`, `BSD-3-Clause`, `BSD-4-Clause` or `BSD-4-Clause-UC`; also `APSL-1.0`, `ISC`, `LicenseRef-Public-Domain`. PureDarwin's files are `BSD-2-Clause` or `MPL-2.0 OR BSD-2-Clause` |
@@ -205,7 +206,9 @@ and is enforced against a strictly permissive SPDX allowlist at build time.
 | libpam | 20230627 | `BSD-3-Clause` | /usr/lib/libpam.2.dylib, /usr/lib/libpam.dylib |
 | python3 | 3.13.14 | `PSF-2.0` (bundled modules: `MIT` expat, `BSD-2-Clause` mpdecimal, `Apache-2.0` HACL*) | /usr/bin/python3, /usr/bin/python3.13, /usr/lib/python3.13 |
 | swift-runtime | 5.10.1 | `Apache-2.0 WITH Swift-exception`, `Apache-2.0 WITH LLVM-exception` | /usr/lib/swift/libswiftCore.dylib, libswiftSwiftOnoneSupport.dylib, libswift_Concurrency.dylib, libswiftDarwin.dylib, libswift_RegexParser.dylib, libswift_StringProcessing.dylib, libswiftRegexBuilder.dylib, libswiftObservation.dylib, libswiftDistributed.dylib |
+| combine | 5.10.1 | `Apache-2.0` | /System/Library/Frameworks/Combine.framework/Versions/A/Combine |
 | swift-overlays | 5.10.1 | `Apache-2.0` | /usr/lib/swift/libswift{CoreFoundation,CoreGraphics,Dispatch,Foundation,ObjectiveC,QuartzCore,UniformTypeIdentifiers,os}.dylib, /System/Library/Frameworks/Foundation.framework/Versions/A/Foundation |
+| libswiftUIKit | 5.10.1 | `Apache-2.0` | /System/iOSSupport/usr/lib/swift/libswiftUIKit.dylib |
 | accelerate | 0.3.33 | `BSD-3-Clause` (OpenBLAS, Netlib CLAPACK 3.2.1), `Apache-2.0` (BNNS, vDSP, vForce, f2c runtime) | /System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate |
 | darwin-sdk | 26.5 | `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `Apache-2.0 WITH Swift-exception`, `APSL-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MIT`, `MPL-2.0`, `Zlib` | /usr/share/darwin-sdk/MacOSX.sdk, /usr/bin/xcrun, /usr/bin/xcode-select |
 | standard | 1.0.0 | `Apache-2.0` | /usr/share/kl/packages/standard.json (meta-package depending on libffi, libxml2, python3) |

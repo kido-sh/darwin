@@ -28,6 +28,7 @@
 , foundation
 , quartzcore
 , swiftRuntime
+, combine
 , appleSdk
 , targetTriple ? "arm64-apple-darwin20.4"
 , arch ? "arm64"
@@ -56,7 +57,7 @@ let
     inherit version arch;
     license = "Apache-2.0";
     summary = "Clean-room Swift 5/6 ABI-compatible Darwin framework overlays (CoreFoundation, CoreGraphics, Dispatch, Foundation, ObjectiveC, os, QuartzCore, UniformTypeIdentifiers)";
-    depends = [ "swift-runtime" ];
+    depends = [ "swift-runtime" "combine" ];
     paths = [
       "usr/lib/swift/libswiftCoreFoundation.dylib"
       "usr/lib/swift/libswiftCoreGraphics.dylib"
@@ -293,6 +294,7 @@ EOF
     # 5. libswiftDispatch.dylib
     "${hostSwift}/bin/swift-frontend" "''${SWIFT_COMMON[@]}" \
       -module-name Dispatch \
+      -I "${combine.dev}/lib/swift/macosx" \
       -I "$TMPDIR/dispatch-mod" \
       -emit-module -emit-module-path "$TMPDIR/mods/Dispatch.swiftmodule" \
       -c DispatchOverlay.swift \
@@ -304,6 +306,7 @@ EOF
       -Wl,-current_version,34.0.0 \
       "$TMPDIR/build/DispatchOverlay.o" \
       "$TMPDIR/build/dispatch_overlay_helpers.o" \
+      "${combine}/System/Library/Frameworks/Combine.framework/Versions/A/Combine" \
       -lswiftCore -lobjc -lSystem \
       -o "$TMPDIR/build/libswiftDispatch.dylib"
 
@@ -328,6 +331,7 @@ EOF
     # 7. libswiftFoundation.dylib (links /usr/lib/libFoundation.dylib to avoid cycles)
     "${hostSwift}/bin/swift-frontend" "''${SWIFT_COMMON[@]}" \
       -module-name Foundation \
+      -I "${combine.dev}/lib/swift/macosx" \
       -I "$TMPDIR/fn-mod" \
       -emit-module -emit-module-path "$TMPDIR/mods/Foundation.swiftmodule" \
       -c -whole-module-optimization \
@@ -340,6 +344,7 @@ EOF
       -Wl,-current_version,1.0.0 \
       "$TMPDIR/build/FoundationOverlay.o" \
       "$TMPDIR/build/force_load_foundation.o" \
+      "${combine}/System/Library/Frameworks/Combine.framework/Versions/A/Combine" \
       -lswiftCore -lswift_Concurrency -lFoundation -lCoreFoundation -lobjc -lSystem \
       -o "$TMPDIR/build/libswiftFoundation.dylib"
 
@@ -347,6 +352,7 @@ EOF
     "${hostSwift}/bin/swift-frontend" "''${SWIFT_COMMON[@]}" \
       -module-name UniformTypeIdentifiers \
       -I "$TMPDIR/mods" \
+      -I "${combine.dev}/lib/swift/macosx" \
       -I "$TMPDIR/fn-mod" \
       -emit-module -emit-module-path "$TMPDIR/mods/UniformTypeIdentifiers.swiftmodule" \
       -c UniformTypeIdentifiersOverlay.swift \
@@ -470,6 +476,7 @@ EOF
       '_$sSo17OS_dispatch_queueC8DispatchE5async5group3qos5flags7executeySo0a1_b1_F0CSg_AC0D3QoSVAC0D13WorkItemFlagsVyyXBtF' \
       '_$sSo18OS_dispatch_sourceC8DispatchE15makeTimerSource5flags5queueSo0a1_b1_C6_timer_pAbCE0F5FlagsV_So0a1_b1_I0CSgtFZ' \
       '_$sSo21OS_dispatch_semaphoreC8DispatchE6signalSiyF' \
+      '_$sSo17OS_dispatch_queueC7Combine9Scheduler8DispatchMc' \
       '__swift_FORCE_LOAD_$_swiftDispatch'; do
       grep -Fxq "$sym" "$TMPDIR/dispatch.syms" || {
         echo "missing expected libswiftDispatch symbol $sym" >&2; exit 1;
@@ -503,6 +510,11 @@ EOF
       '_$sSo12NSURLSessionC10FoundationE4data3for8delegateAC4DataV_So13NSURLResponseCtAC10URLRequestV_So0A12TaskDelegate_pSgtYaKF' \
       '_$sSo9NSRunLoopC10FoundationE16SchedulerOptionsVMa' \
       '_$sSo9NSRunLoopC10FoundationE17SchedulerTimeTypeV6StrideV12millisecondsyAGSiFZ' \
+      '_$sSo9NSRunLoopC7Combine9Scheduler10FoundationMc' \
+      '_$sSo20NSNotificationCenterC10FoundationE9PublisherV7CombineAdCMc' \
+      '_$sSo20NSNotificationCenterC10FoundationE9publisher3for6objectAbCE9PublisherVSo0A4Namea_yXlSgtF' \
+      '_$sSo7NSTimerC10FoundationE14TimerPublisherC7Combine011ConnectableD0ACMc' \
+      '_$sSo7NSTimerC10FoundationE7publish5every9tolerance2on2in7optionsAbCE14TimerPublisherCSd_SdSgSo9NSRunLoopCSo0kL4ModeaAnCE16SchedulerOptionsVSgtFZ' \
       '_$s10Foundation8TimeZoneVMa' \
       '_$s10Foundation8TimeZoneVMn' \
       '_$s10Foundation8TimeZoneV7currentACvgZ' \
@@ -596,6 +608,7 @@ EOF
       --objdump "${t}-objdump" \
       --allowed-dep /usr/lib/swift/libswiftCore.dylib \
       --allowed-dep /usr/lib/swift/libswift_Concurrency.dylib \
+      --allowed-dep /System/Library/Frameworks/Combine.framework/Versions/A/Combine \
       --allowed-dep /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics
 
     runHook postInstall

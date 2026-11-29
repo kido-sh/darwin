@@ -1,0 +1,4 @@
+module KidoCombineHelpers {
+  header "combine_helpers.h"
+  export *
+}

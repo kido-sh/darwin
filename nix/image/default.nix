@@ -41,6 +41,7 @@ let
     swVersArm64Build
     systemConfigurationArm64Build
     toyboxArm64Build
+    uiKitArm64Build
     uniformTypeIdentifiersArm64Build
     xcselectArm64eBuild
     yozoraArm64Build
@@ -170,10 +171,17 @@ EOF
     extraPackages = baseExtraPackages;
     inherit notices;
   };
-  # Swift 5 runtime/overlay image layer: adds Swift 5.10.1 stdlib and
-  # clean-room Darwin Swift overlays on top of the base rootfs.
+  # Swift 5 runtime/overlay image layer: adds Swift 5.10.1 stdlib,
+  # clean-room Combine.framework, Catalyst UIKit.framework + libswiftUIKit,
+  # and Darwin Swift overlays on top of the base rootfs.
   swiftExtraPackages = baseExtraPackages
-    ++ pkgs.lib.optionals (kl != null) [ kl.arm64.swiftRuntime kl.arm64.swiftOverlays ];
+    ++ [ uiKitArm64Build ]
+    ++ pkgs.lib.optionals (kl != null) [
+      kl.arm64.swiftRuntime
+      kl.arm64.combine
+      kl.arm64.swiftOverlays
+      kl.arm64.libswiftUIKit
+    ];
   swiftRootfs = pkgs.callPackage ./rootfs.nix {
     baseSystem = containerBaseSystemArm64;
     extraPackages = swiftExtraPackages;

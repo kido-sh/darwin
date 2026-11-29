@@ -61,6 +61,9 @@
         coretext = darwin.coreTextArm64Build;
         appkit = darwin.appKitArm64Build;
         gamecontroller = darwin.gameControllerArm64Build;
+        uikit = darwin.uiKitArm64Build;
+        combine = kl.arm64.combine;
+        libswiftUIKit = kl.arm64.libswiftUIKit;
         arm64e-tests = darwin.arm64eTestsBuild;
         curl = darwin.curlArm64Build;
         libressl = darwin.libresslArm64eBuild;
@@ -82,6 +85,7 @@
         kl-libpam = kl.arm64.libpam;
         kl-python3 = kl.arm64.python3;
         kl-swift-runtime = kl.arm64.swiftRuntime;
+        kl-combine = kl.arm64.combine;
         kl-swift-overlays = kl.arm64.swiftOverlays;
         kl-accelerate = kl.arm64.accelerate;
         kl-darwin-sdk = kl.arm64.darwinSdk;
@@ -98,6 +102,7 @@
         kl-arm64e-libpam = kl.arm64e.libpam;
         kl-arm64e-python3 = kl.arm64e.python3;
         kl-arm64e-swift-runtime = kl.arm64e.swiftRuntime;
+        kl-arm64e-combine = kl.arm64e.combine;
         kl-arm64e-swift-overlays = kl.arm64e.swiftOverlays;
         kl-arm64e-accelerate = kl.arm64e.accelerate;
         kl-arm64e-darwin-sdk = kl.arm64e.darwinSdk;

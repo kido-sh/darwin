@@ -8,6 +8,7 @@
  */
 
 @_exported import Dispatch
+import Combine
 
 private let kDispatchTimeForever: UInt64 = ~0
 private let kNsPerSecDouble: Double = 1_000_000_000.0
@@ -400,11 +401,28 @@ extension DispatchQueue {
     }
   }
 
-  public struct SchedulerTimeType: Comparable, Hashable {
+  public struct SchedulerTimeType: Strideable, Comparable, Hashable {
     public var dispatchTime: DispatchTime
 
     public init(_ time: DispatchTime) {
       self.dispatchTime = time
+    }
+
+    public func distance(to other: SchedulerTimeType) -> Stride {
+      let lhs = self.dispatchTime.rawValue
+      let rhs = other.dispatchTime.rawValue
+      if rhs >= lhs {
+        let diff = rhs - lhs
+        let clamped = diff >= UInt64(Int.max) ? Int.max : Int(diff)
+        return Stride(.nanoseconds(clamped))
+      }
+      let diff = lhs - rhs
+      let clamped = diff >= UInt64(Int.max) ? Int.min : -Int(diff)
+      return Stride(.nanoseconds(clamped))
+    }
+
+    public func advanced(by n: Stride) -> SchedulerTimeType {
+      return SchedulerTimeType(self.dispatchTime + DispatchTimeInterval.nanoseconds(n._nanoseconds))
     }
 
     public static func == (lhs: SchedulerTimeType, rhs: SchedulerTimeType) -> Bool {
@@ -419,7 +437,9 @@ extension DispatchQueue {
       hasher.combine(dispatchTime.rawValue)
     }
 
-    public struct Stride: Comparable, SignedNumeric, ExpressibleByFloatLiteral {
+    public struct Stride: SchedulerTimeIntervalConvertible, Comparable, SignedNumeric,
+      ExpressibleByFloatLiteral
+    {
       public var magnitude: Int {
         return abs(_nanoseconds)
       }
@@ -837,5 +857,67 @@ extension DispatchSourceTimer {
     }
     let leewayNs: UInt64 = UInt64(max(0, leeway._nanoseconds ?? 0))
     kido_dispatch_source_set_timer(self, deadline.rawValue, repNs, leewayNs)
+  }
+}
+
+/* --- Combine.Scheduler Conformance for DispatchQueue --- */
+
+extension DispatchQueue: Combine.Scheduler {
+  public var now: SchedulerTimeType {
+    return SchedulerTimeType(.now())
+  }
+
+  public var minimumTolerance: SchedulerTimeType.Stride {
+    return .nanoseconds(0)
+  }
+
+  public func schedule(options: SchedulerOptions?, _ action: @escaping () -> Void) {
+    self.async(
+      group: options?.group,
+      qos: options?.qos ?? .unspecified,
+      flags: options?.flags ?? [],
+      execute: action
+    )
+  }
+
+  public func schedule(
+    after date: SchedulerTimeType,
+    tolerance: SchedulerTimeType.Stride,
+    options: SchedulerOptions?,
+    _ action: @escaping () -> Void
+  ) {
+    _ = tolerance
+    self.asyncAfter(
+      deadline: date.dispatchTime,
+      qos: options?.qos ?? .unspecified,
+      flags: options?.flags ?? [],
+      execute: action
+    )
+  }
+
+  public func schedule(
+    after date: SchedulerTimeType,
+    interval: SchedulerTimeType.Stride,
+    tolerance: SchedulerTimeType.Stride,
+    options: SchedulerOptions?,
+    _ action: @escaping () -> Void
+  ) -> Cancellable {
+    let timer = DispatchSource.makeTimerSource(queue: self)
+    let repNs = max(1, interval._nanoseconds)
+    let leewayNs = max(0, tolerance._nanoseconds)
+    timer.schedule(
+      deadline: date.dispatchTime,
+      repeating: .nanoseconds(repNs),
+      leeway: .nanoseconds(leewayNs)
+    )
+    timer.setEventHandler(
+      qos: options?.qos ?? .unspecified,
+      flags: options?.flags ?? [],
+      handler: action
+    )
+    timer.resume()
+    return AnyCancellable {
+      timer.cancel()
+    }
   }
 }

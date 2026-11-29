@@ -215,6 +215,17 @@ let
   uniformTypeIdentifiersSource = sourceWith "kido-uniformtypeidentifiers-source" [
     "src/Frameworks/UniformTypeIdentifiers"
   ];
+  uikitSource = sourceWith "kido-uikit-source" [
+    "src/Frameworks/UIKit"
+    "src/Frameworks/QuartzCore/KidoQuartzCoreInternal.h"
+    "src/Frameworks/Metal/kmtl_proto.h"
+    "src/Frameworks/CoreGraphics/Headers"
+    "src/Frameworks/Yozora/yozora_proto.h"
+    "src/Frameworks/Yozora/yozora_shm_surface.h"
+    "src/Frameworks/Yozora/YozoraClient.h"
+    "src/Frameworks/Suisei/suisei_ir.h"
+    "src/Frameworks/IOSurface/IOSurface.h"
+  ];
   ioSurfaceSource = sourceWith "kido-iosurface-source" [
     "src/Frameworks/IOSurface"
   ];
@@ -302,6 +313,7 @@ in {
     swVersSource
     symptomReporterSource
     systemConfigurationSource
+    uikitSource
     uniformTypeIdentifiersSource
     userlandSource
     xcselectSource

@@ -373,6 +373,28 @@ __attribute__((objc_root_class))
 @property (readonly, copy, nullable) NSDictionary *userInfo;
 @end
 
+@interface NSOperationQueue : NSObject
+@end
+
+@interface NSNotificationCenter : NSObject
++ (NSNotificationCenter *)defaultCenter;
+- (id)addObserverForName:(nullable NSNotificationName)name
+                  object:(nullable id)obj
+                   queue:(nullable NSOperationQueue *)queue
+              usingBlock:(void (^)(NSNotification *note))block;
+- (void)removeObserver:(id)observer;
+@end
+
+@interface NSTimer : NSObject
+- (instancetype)initWithFireDate:(NSDate *)date
+                        interval:(NSTimeInterval)ti
+                         repeats:(BOOL)rep
+                           block:(void (^)(NSTimer *timer))block;
+@property NSTimeInterval tolerance;
+- (void)invalidate;
+@property (readonly, getter=isValid) BOOL valid;
+@end
+
 @interface NSEnumerator : NSObject
 - (nullable id)nextObject;
 - (NSArray *)allObjects;
@@ -401,9 +423,13 @@ __attribute__((objc_root_class))
                               table:(nullable NSString *)tableName;
 @end
 
+extern NSRunLoopMode const NSDefaultRunLoopMode;
+extern NSRunLoopMode const NSRunLoopCommonModes;
+
 @interface NSRunLoop : NSObject
 + (NSRunLoop *)mainRunLoop;
 + (NSRunLoop *)currentRunLoop;
+- (void)addTimer:(NSTimer *)timer forMode:(NSRunLoopMode)mode;
 @end
 
 @interface NSURLResponse : NSObject
