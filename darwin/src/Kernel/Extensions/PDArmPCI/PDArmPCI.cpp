@@ -1,4 +1,5 @@
 #include "PDArmPCI.h"
+#include "PDArmPCIRanges.h"
 
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -83,48 +84,58 @@ bool PDArmPCI::configure(IOService *provider)
 }
 
 // Import 32-bit and 64-bit PCI memory windows from the host bridge's DeviceTree ranges property.
-// VZ exposes a 32-bit MMIO window (0x50000000) and a 64-bit high MMIO window for large VirtIO SHM BARs.
+// VZ and KVM expose a 32-bit MMIO window and a 64-bit high MMIO window for large VirtIO SHM BARs.
 bool PDArmPCI::addRangesWindow(IOService *provider)
 {
     OSData *ranges = provider ? OSDynamicCast(OSData, provider->getProperty("ranges")) : NULL;
     IORegistryEntry *parent = provider ? provider->getParentEntry(gIODTPlane) : NULL;
     OSData *pac = parent ? OSDynamicCast(OSData, parent->getProperty("#address-cells")) : NULL;
-    UInt32 parentCells = pac && pac->getLength() >= 4 ? *(const UInt32 *)pac->getBytesNoCopy() : 2;
-    UInt32 stride = (3 + parentCells + 2) * sizeof(UInt32);
-    bool added = false;
+    OSData *sc = provider ? OSDynamicCast(OSData, provider->getProperty("#size-cells")) : NULL;
+    UInt32 parentCells = 2;
+    UInt32 sizeCells = 2;
 
-    if (!ranges || parentCells < 1 || parentCells > 2)
+    if (!ranges)
         return false;
-    const UInt8 *p = (const UInt8 *)ranges->getBytesNoCopy();
-    for (UInt32 at = 0; at + stride <= ranges->getLength(); at += stride) {
-        UInt32 hi;
-        UInt64 pci, cpu, size;
-        memcpy(&hi, p + at, sizeof(hi));
-        memcpy(&pci, p + at + 4, sizeof(pci));
-        if (parentCells == 1) {
-            UInt32 c;
-            memcpy(&c, p + at + 12, sizeof(c));
-            cpu = c;
-        } else {
-            memcpy(&cpu, p + at + 12, sizeof(cpu));
-        }
-        memcpy(&size, p + at + 12 + parentCells * 4, sizeof(size));
-        UInt32 space = (hi >> 24) & 3;
-        bool pref = (hi & 0x40000000U) != 0;
-        if (pci != cpu || size == 0)
-            continue;
-        if (space == 2 && !pref && cpu <= 0x100000000ULL && size <= 0x100000000ULL - cpu) {
+    if (pac && pac->getLength() >= 4)
+        parentCells = pd_pci_decode_cell_u32(*(const UInt32 *)pac->getBytesNoCopy());
+    if (sc && sc->getLength() >= 4)
+        sizeCells = pd_pci_decode_cell_u32(*(const UInt32 *)sc->getBytesNoCopy());
+
+    pd_pci_window_t wins[PD_PCI_MAX_WINDOWS];
+    size_t count = pd_pci_parse_ranges((const uint8_t *)ranges->getBytesNoCopy(),
+                                       (size_t)ranges->getLength(),
+                                       parentCells,
+                                       sizeCells,
+                                       wins,
+                                       PD_PCI_MAX_WINDOWS);
+    bool added = false;
+    for (size_t i = 0; i < count; i++) {
+        const pd_pci_window_t &w = wins[i];
+        switch (w.kind) {
+        case PD_PCI_WIN_MEM32:
             IOLog("PDArmPCI: mem32 range 0x%llx + 0x%llx\n",
-                  (unsigned long long)cpu, (unsigned long long)size);
-            added = addBridgeMemoryRange((IOPhysicalAddress)cpu, (IOPhysicalLength)size, true) || added;
-        } else if (space == 3 || (space == 2 && pref)) {
-            const char *kind = pref ? (space == 3 ? "pref64" : "pref32") : "mem64";
-            IOLog("PDArmPCI: %s range 0x%llx + 0x%llx (space=%u)\n",
-                  kind, (unsigned long long)cpu, (unsigned long long)size, (unsigned)space);
-            if (pref)
-                added = addBridgePrefetchableMemoryRange((addr64_t)cpu, (addr64_t)size) || added;
-            else
-                added = addBridgeMemoryRange((IOPhysicalAddress)cpu, (IOPhysicalLength)size, true) || added;
+                  (unsigned long long)w.cpu_addr, (unsigned long long)w.size);
+            added = addBridgeMemoryRange((IOPhysicalAddress)w.cpu_addr,
+                                         (IOPhysicalLength)w.size, true) || added;
+            break;
+        case PD_PCI_WIN_PREF32:
+            IOLog("PDArmPCI: pref32 range 0x%llx + 0x%llx\n",
+                  (unsigned long long)w.cpu_addr, (unsigned long long)w.size);
+            added = addBridgePrefetchableMemoryRange((addr64_t)w.cpu_addr,
+                                                     (addr64_t)w.size) || added;
+            break;
+        case PD_PCI_WIN_MEM64:
+            IOLog("PDArmPCI: mem64 range 0x%llx + 0x%llx\n",
+                  (unsigned long long)w.cpu_addr, (unsigned long long)w.size);
+            added = addBridgeMemoryRange((IOPhysicalAddress)w.cpu_addr,
+                                         (IOPhysicalLength)w.size, true) || added;
+            break;
+        case PD_PCI_WIN_PREF64:
+            IOLog("PDArmPCI: pref64 range 0x%llx + 0x%llx\n",
+                  (unsigned long long)w.cpu_addr, (unsigned long long)w.size);
+            added = addBridgePrefetchableMemoryRange((addr64_t)w.cpu_addr,
+                                                     (addr64_t)w.size) || added;
+            break;
         }
     }
     return added;

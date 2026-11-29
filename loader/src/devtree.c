@@ -1964,14 +1964,38 @@ EFI_STATUS dt_build(
   fdt_imported = FALSE;
 #endif
   DeviceTreeNode *pci = g_board.has_pci_ecam && !fdt_imported ? dt_create_node(ctx) : NULL;
+  BOOLEAN pci_has_fdt_cfg = FALSE;
   if (pci) {
-    UINT32 bus_range[2] = { 0, 255 };
+    UINT32 bus_range[2] = {
+      g_board.has_pci_bus_range ? g_board.pci_bus_start : 0,
+      g_board.has_pci_bus_range ? g_board.pci_bus_end : 255
+    };
     dt_prop_str(ctx, pci, "name", "pci");
     dt_prop_str(ctx, pci, "device_type", "pci");
     dt_prop_str(ctx, pci, "compatible", "pci-host-ecam-generic");
     dt_prop_u32(ctx, pci, "#address-cells", 3);
     dt_prop_u32(ctx, pci, "#size-cells", 2);
     dt_prop(ctx, pci, "bus-range", bus_range, sizeof(bus_range));
+    if (g_board.pci_ecam_size >= (1ULL << 20)) {
+      UINT64 pci_reg[2] = { g_board.pci_ecam_base, g_board.pci_ecam_size };
+      dt_prop(ctx, pci, "reg", pci_reg, sizeof(pci_reg));
+      pci_has_fdt_cfg = TRUE;
+    }
+    if (g_board.pci_range_count > 0) {
+      UINT8 rbuf[FDT_MAX_PCI_RANGES * 28];
+      UINT32 n = g_board.pci_range_count;
+      if (n > FDT_MAX_PCI_RANGES)
+        n = FDT_MAX_PCI_RANGES;
+      for (UINT32 ri = 0; ri < n; ri++) {
+        UINT8 *dst = rbuf + ri * 28;
+        CopyMem(dst + 0,  &g_board.pci_ranges[ri].hi, 4);
+        CopyMem(dst + 4,  &g_board.pci_ranges[ri].pci_addr, 8);
+        CopyMem(dst + 12, &g_board.pci_ranges[ri].cpu_addr, 8);
+        CopyMem(dst + 20, &g_board.pci_ranges[ri].size, 8);
+      }
+      dt_prop(ctx, pci, "ranges", rbuf, n * 28);
+      pci_has_fdt_cfg = TRUE;
+    }
   }
 #endif
 #endif
@@ -1997,6 +2021,16 @@ EFI_STATUS dt_build(
 #if !defined(XNU_LOADER_NO_FDT_IMPORT)
   if (g_board.from_fdt && !g_board.is_qemu_virt)
     dt_import_fdt(ctx, root, chosen);
+  else if (pci_has_fdt_cfg) {
+    /* Root cell sizes for /pci reg (u64 base, u64 size) and ranges (parent_cells=2). */
+    dt_prop_u32(ctx, root, "#address-cells", 2);
+    dt_prop_u32(ctx, root, "#size-cells", 2);
+  }
+#else
+  if (pci_has_fdt_cfg) {
+    dt_prop_u32(ctx, root, "#address-cells", 2);
+    dt_prop_u32(ctx, root, "#size-cells", 2);
+  }
 #endif
 #endif
 #endif

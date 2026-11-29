@@ -11,11 +11,25 @@ typedef enum {
   FDT_UART_MSM,     // qualcomm uartdm (msm8916 and friends), tx only
 } FdtUartKind;
 
+#define FDT_MAX_PCI_RANGES 8
+
+typedef struct {
+  UINT32 hi;
+  UINT64 pci_addr;
+  UINT64 cpu_addr;
+  UINT64 size;
+} FdtPciRange;
+
 typedef struct {
   BOOLEAN from_fdt;
   BOOLEAN is_qemu_virt;
   BOOLEAN is_vz;                  // Apple Virtualization.framework (a /hypervisor node says so)
   BOOLEAN has_pci_ecam;
+  UINT64 pci_ecam_base, pci_ecam_size;
+  BOOLEAN has_pci_bus_range;
+  UINT32 pci_bus_start, pci_bus_end;
+  UINT32 pci_range_count;
+  FdtPciRange pci_ranges[FDT_MAX_PCI_RANGES];
 
   UINT64 ram_base;
 

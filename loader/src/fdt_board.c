@@ -175,6 +175,8 @@ typedef struct {
   CONST UINT8 *ranges;
   UINT32 ranges_len;
   BOOLEAN has_ranges;
+  CONST UINT8 *bus_range;
+  UINT32 bus_range_len;
   UINTN path_len;
   CONST UINT8 *reg;
   UINT32 reg_len;
@@ -387,6 +389,55 @@ static BOOLEAN path_is(CONST CHAR8 *path, UINTN n, CONST CHAR8 *want) {
   return TRUE;
 }
 
+static VOID parse_pci_host(Level *lv, UINT32 depth) {
+  Level *node = &lv[depth];
+  Level *parent = &lv[depth - 1];
+  UINT64 base = 0, size = 0;
+
+  if (g_board.has_pci_ecam)
+    return;
+  g_board.has_pci_ecam = TRUE;
+  if (node_reg(lv, depth, 0, &base, &size)) {
+    g_board.pci_ecam_base = base;
+    g_board.pci_ecam_size = size;
+  }
+  if (node->bus_range && node->bus_range_len >= 8) {
+    UINT32 lo = be32(node->bus_range);
+    UINT32 hi = be32(node->bus_range + 4);
+    if (lo <= hi && hi <= 255) {
+      g_board.has_pci_bus_range = TRUE;
+      g_board.pci_bus_start = lo;
+      g_board.pci_bus_end = hi;
+    }
+  }
+  if (!node->has_ranges || node->ranges_len == 0 || node->addr_cells != 3)
+    return;
+  UINT32 pac = parent->addr_cells;
+  UINT32 sc = node->size_cells;
+  if (pac < 1 || pac > 2 || sc < 1 || sc > 2)
+    return;
+  UINT32 stride = 4 * (3 + pac + sc);
+  for (UINT32 o = 0; o + stride <= node->ranges_len && g_board.pci_range_count < FDT_MAX_PCI_RANGES;
+       o += stride) {
+    CONST UINT8 *p = node->ranges + o;
+    UINT32 hi = be32(p);
+    UINT64 pci_addr = cells(p + 4, 2);
+    UINT64 cpu_addr = cells(p + 12, pac);
+    UINT64 rsize = cells(p + 12 + 4 * pac, sc);
+    if (rsize == 0)
+      continue;
+    if (!translate(lv, depth, &cpu_addr))
+      continue;
+    if (rsize > ~0ULL - cpu_addr)
+      continue;
+    FdtPciRange *r = &g_board.pci_ranges[g_board.pci_range_count++];
+    r->hi = hi;
+    r->pci_addr = pci_addr;
+    r->cpu_addr = cpu_addr;
+    r->size = rsize;
+  }
+}
+
 static VOID node_done(Level *lv, UINT32 depth, CONST CHAR8 *path, CONST CHAR8 *console,
                       BOOLEAN *have_uart, BOOLEAN *have_gic) {
   Level *node = &lv[depth];
@@ -396,7 +447,7 @@ static VOID node_done(Level *lv, UINT32 depth, CONST CHAR8 *path, CONST CHAR8 *c
     return;
 
   if (compat_has(node->compat, node->compat_len, "pci-host-ecam-generic"))
-    g_board.has_pci_ecam = TRUE;
+    parse_pci_host(lv, depth);
 
   // arm,armv8-timer: secure, non-secure, virtual, hypervisor PPIs as (type, number, flags)
   if (!g_board.timer_virt_intid && node->interrupts && node->interrupts_len >= 36 &&
@@ -534,6 +585,9 @@ BOOLEAN fdt_board_parse(CONST VOID *blob) {
         l->has_ranges = TRUE;
         l->ranges = v;
         l->ranges_len = len;
+      } else if (str_eq(pname, "bus-range")) {
+        l->bus_range = v;
+        l->bus_range_len = len;
       } else if (str_eq(pname, "reg")) {
         l->reg = v;
         l->reg_len = len;
