@@ -1476,7 +1476,9 @@ ccspake_verifier_init(void *ctx, const struct ccspake_cp *cp,
 int
 ccspake_kex_generate(void *ctx, size_t x_nbytes, uint8_t *x)
 {
-    (void)ctx; (void)x_nbytes; (void)x;
+    (void)ctx;
+    if (x != NULL && x_nbytes > 0)
+        memset(x, 0, x_nbytes);
     return -1;
 }
 
@@ -1490,7 +1492,9 @@ ccspake_kex_process(void *ctx, size_t y_nbytes, const uint8_t *y)
 int
 ccspake_mac_compute(void *ctx, size_t t_nbytes, uint8_t *t)
 {
-    (void)ctx; (void)t_nbytes; (void)t;
+    (void)ctx;
+    if (t != NULL && t_nbytes > 0)
+        memset(t, 0, t_nbytes);
     return -1;
 }
 

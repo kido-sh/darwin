@@ -40,8 +40,10 @@
 #define XPC_CONNECTION_NEXT_ID(conn) atomic_fetch_add(&conn->xc_last_id, 1)
 
 static void xpc_connection_recv_message(void *);
-static void xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id);
+static int xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id);
 static void xpc_connection_deliver_invalid(struct xpc_connection *conn);
+static void xpc_connection_drain_pending(struct xpc_pending_head *drained,
+    xpc_object_t err_obj);
 
 OS_OBJECT_OBJC_CLASS_DECL(xpc_connection);
 
@@ -78,6 +80,7 @@ xpc_connection_create(const char *name, dispatch_queue_t targetq)
 
 	// no queue means a default-priority global queue as on macOS, the main queue deadlocks sync callers on the main thread
 	conn->xc_target_queue = targetq ? targetq : dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+	dispatch_retain(conn->xc_target_queue);
 
 	/* Receive queue is initially suspended */
 	dispatch_suspend(conn->xc_recv_queue);
@@ -163,7 +166,13 @@ xpc_connection_create_from_endpoint(xpc_endpoint_t endpoint)
 	if (conn == NULL)
 		return (NULL);
 
-	conn->xc_remote_port = xo->xo_port;
+	mach_port_t rport = xo->xo_port;
+	if (_xpc_retain_send_right(&rport) != 0) {
+		conn->xc_remote_port = MACH_PORT_NULL;
+		conn->xc_invalid = true;
+	} else {
+		conn->xc_remote_port = rport;
+	}
 	return (conn);
 }
 
@@ -172,10 +181,18 @@ xpc_connection_set_target_queue(xpc_connection_t xconn,
     dispatch_queue_t targetq)
 {
 	struct xpc_connection *conn;
+	dispatch_queue_t newq, oldq;
 
 	debugf("connection=%p", xconn);
 	conn = xconn;
-	conn->xc_target_queue = targetq ? targetq : dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+	newq = targetq ? targetq : dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+	dispatch_retain(newq);
+	pthread_mutex_lock(&conn->xc_lock);
+	oldq = conn->xc_target_queue;
+	conn->xc_target_queue = newq;
+	pthread_mutex_unlock(&conn->xc_lock);
+	if (oldq != NULL)
+		dispatch_release(oldq);
 }
 
 void
@@ -183,35 +200,58 @@ xpc_connection_set_event_handler(xpc_connection_t xconn,
     xpc_handler_t handler)
 {
 	struct xpc_connection *conn;
+	xpc_handler_t copied, old;
 
 	debugf("connection=%p", xconn);
 	conn = xconn;
-	if (conn->xc_handler != NULL)
-		Block_release(conn->xc_handler);
-	conn->xc_handler = Block_copy(handler);
+	copied = handler != NULL ? Block_copy(handler) : NULL;
+	pthread_mutex_lock(&conn->xc_lock);
+	old = conn->xc_handler;
+	conn->xc_handler = copied;
+	pthread_mutex_unlock(&conn->xc_lock);
+	if (old != NULL)
+		Block_release(old);
 }
 
 void
 xpc_connection_suspend(xpc_connection_t xconn)
 {
 	struct xpc_connection *conn;
+	dispatch_source_t src = NULL;
 
 	conn = xconn;
-	conn->xc_suspend_count++;
-	if (conn->xc_recv_source == NULL)
+	pthread_mutex_lock(&conn->xc_lock);
+	if (conn->xc_cancelled) {
+		pthread_mutex_unlock(&conn->xc_lock);
 		return;
-	dispatch_suspend(conn->xc_recv_source);
+	}
+	conn->xc_suspend_count++;
+	if (conn->xc_started)
+		dispatch_suspend(conn->xc_recv_queue);
+	src = conn->xc_recv_source;
+	if (src != NULL)
+		dispatch_retain(src);
+	pthread_mutex_unlock(&conn->xc_lock);
+
+	if (src != NULL) {
+		dispatch_suspend(src);
+		dispatch_release(src);
+	}
 }
 
 void
 xpc_connection_resume(xpc_connection_t xconn)
 {
 	struct xpc_connection *conn;
+	dispatch_source_t resume_src = NULL;
 
 	debugf("connection=%p", xconn);
 	conn = xconn;
-	if (conn->xc_cancelled)
+	pthread_mutex_lock(&conn->xc_lock);
+	if (conn->xc_cancelled) {
+		pthread_mutex_unlock(&conn->xc_lock);
 		return;
+	}
 
 	/*
 	 * Nothing to listen to on a connection whose service was never found.
@@ -220,19 +260,27 @@ xpc_connection_resume(xpc_connection_t xconn)
 	 */
 	if (conn->xc_invalid) {
 		conn->xc_started = true;
+		pthread_mutex_unlock(&conn->xc_lock);
 		xpc_connection_deliver_invalid(conn);
 		return;
 	}
 
 	/* Create dispatch source for top-level connection */
-	if (conn->xc_parent == NULL) {
-		conn->xc_recv_source = dispatch_source_create(
+	if (conn->xc_parent == NULL && conn->xc_recv_source == NULL) {
+		dispatch_source_t src = dispatch_source_create(
 		    DISPATCH_SOURCE_TYPE_MACH_RECV, conn->xc_local_port, 0,
 		    conn->xc_recv_queue);
-		dispatch_set_context(conn->xc_recv_source, conn);
-		dispatch_source_set_event_handler_f(conn->xc_recv_source,
-		    xpc_connection_recv_message);
-		dispatch_resume(conn->xc_recv_source);
+		if (src != NULL) {
+			xpc_retain(conn);
+			dispatch_set_context(src, conn);
+			dispatch_source_set_event_handler_f(src,
+			    xpc_connection_recv_message);
+			dispatch_source_set_cancel_handler(src, ^{
+				xpc_release(conn);
+			});
+			conn->xc_recv_source = src;
+			dispatch_resume(src);
+		}
 	}
 
 	if (!conn->xc_started) {
@@ -241,6 +289,16 @@ xpc_connection_resume(xpc_connection_t xconn)
 	} else if (conn->xc_suspend_count > 0) {
 		conn->xc_suspend_count--;
 		dispatch_resume(conn->xc_recv_queue);
+		if (conn->xc_recv_source != NULL) {
+			resume_src = conn->xc_recv_source;
+			dispatch_retain(resume_src);
+		}
+	}
+	pthread_mutex_unlock(&conn->xc_lock);
+
+	if (resume_src != NULL) {
+		dispatch_resume(resume_src);
+		dispatch_release(resume_src);
 	}
 }
 
@@ -252,8 +310,12 @@ xpc_connection_send_message(xpc_connection_t xconn,
 	uint64_t id;
 
 	conn = xconn;
-	if (conn->xc_invalid)
+	pthread_mutex_lock(&conn->xc_lock);
+	if (conn->xc_invalid || conn->xc_cancelled) {
+		pthread_mutex_unlock(&conn->xc_lock);
 		return;
+	}
+	pthread_mutex_unlock(&conn->xc_lock);
 
 	id = ((struct xpc_object *)message)->xo_seqid;
 
@@ -264,7 +326,7 @@ xpc_connection_send_message(xpc_connection_t xconn,
 	xpc_retain(message);
 	xpc_retain(conn);
 	dispatch_async(conn->xc_send_queue, ^{
-		xpc_send(conn, message, id);
+		(void)xpc_send(conn, message, id);
 		xpc_release(message);
 		xpc_release(conn);
 	});
@@ -281,10 +343,14 @@ xpc_connection_send_message_with_reply(xpc_connection_t xconn,
 	xpc_handler_t copied_handler;
 
 	conn = xconn;
-	reply_q = targetq ? targetq : conn->xc_target_queue;
 	copied_handler = Block_copy(handler);
 
 	pthread_mutex_lock(&conn->xc_lock);
+	reply_q = targetq ? targetq : conn->xc_target_queue;
+	if (reply_q == NULL)
+		reply_q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+	dispatch_retain(reply_q);
+
 	/*
 	 * No reply is ever coming for a service that does not exist or a
 	 * cancelled connection; fail immediately rather than hanging sync callers.
@@ -295,6 +361,7 @@ xpc_connection_send_message_with_reply(xpc_connection_t xconn,
 			copied_handler(XPC_ERROR_CONNECTION_INVALID);
 			Block_release(copied_handler);
 		});
+		dispatch_release(reply_q);
 		return;
 	}
 
@@ -305,6 +372,7 @@ xpc_connection_send_message_with_reply(xpc_connection_t xconn,
 			copied_handler(XPC_ERROR_CONNECTION_INVALID);
 			Block_release(copied_handler);
 		});
+		dispatch_release(reply_q);
 		return;
 	}
 	call_id = XPC_CONNECTION_NEXT_ID(conn);
@@ -319,7 +387,35 @@ xpc_connection_send_message_with_reply(xpc_connection_t xconn,
 	xpc_retain(message);
 	xpc_retain(conn);
 	dispatch_async(conn->xc_send_queue, ^{
-		xpc_send(conn, message, call_id);
+		int send_err = xpc_send(conn, message, call_id);
+		if (send_err != 0) {
+			xpc_handler_t fail_handler = NULL;
+			dispatch_queue_t fail_queue = NULL;
+			struct xpc_pending_call *c;
+
+			pthread_mutex_lock(&conn->xc_lock);
+			TAILQ_FOREACH(c, &conn->xc_pending, xp_link) {
+				if (c->xp_id == call_id) {
+					TAILQ_REMOVE(&conn->xc_pending, c, xp_link);
+					fail_handler = c->xp_handler;
+					fail_queue = c->xp_queue;
+					free(c);
+					break;
+				}
+			}
+			pthread_mutex_unlock(&conn->xc_lock);
+
+			if (fail_handler != NULL) {
+				xpc_object_t err_obj = (send_err == EPIPE)
+				    ? XPC_ERROR_CONNECTION_INTERRUPTED
+				    : XPC_ERROR_CONNECTION_INVALID;
+				dispatch_async(fail_queue, ^{
+					fail_handler(err_obj);
+					Block_release(fail_handler);
+				});
+				dispatch_release(fail_queue);
+			}
+		}
 		xpc_release(message);
 		xpc_release(conn);
 	});
@@ -340,6 +436,7 @@ xpc_connection_send_message_with_reply_sync(xpc_connection_t conn,
 	});
 
 	dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+	dispatch_release(sem);
 	return (result);
 }
 
@@ -347,9 +444,13 @@ void
 xpc_connection_send_barrier(xpc_connection_t xconn, dispatch_block_t barrier)
 {
 	struct xpc_connection *conn;
+	bool cancelled;
 
 	conn = xconn;
-	if (conn->xc_cancelled) {
+	pthread_mutex_lock(&conn->xc_lock);
+	cancelled = conn->xc_cancelled;
+	pthread_mutex_unlock(&conn->xc_lock);
+	if (cancelled) {
 		barrier();
 		return;
 	}
@@ -360,17 +461,62 @@ void
 xpc_connection_cancel(xpc_connection_t xconn)
 {
 	struct xpc_connection *conn;
+	struct xpc_pending_head drained;
+	dispatch_source_t src = NULL;
+	xpc_handler_t handler = NULL;
+	dispatch_queue_t targetq = NULL;
+	int resume_src_count = 0;
 
 	conn = xconn;
-	if (conn->xc_cancelled)
+	TAILQ_INIT(&drained);
+	pthread_mutex_lock(&conn->xc_lock);
+	if (conn->xc_cancelled) {
+		pthread_mutex_unlock(&conn->xc_lock);
 		return;
-
+	}
 	conn->xc_cancelled = true;
-	if (conn->xc_recv_source != NULL)
-		dispatch_source_cancel(conn->xc_recv_source);
+	src = conn->xc_recv_source;
+	if (src != NULL) {
+		dispatch_retain(src);
+		resume_src_count = conn->xc_suspend_count;
+	}
+	if (!conn->xc_started && conn->xc_recv_queue != NULL) {
+		conn->xc_started = true;
+		dispatch_resume(conn->xc_recv_queue);
+	}
+	while (conn->xc_suspend_count > 0) {
+		if (conn->xc_recv_queue != NULL)
+			dispatch_resume(conn->xc_recv_queue);
+		conn->xc_suspend_count--;
+	}
+	TAILQ_CONCAT(&drained, &conn->xc_pending, xp_link);
+	if (conn->xc_handler != NULL) {
+		handler = Block_copy(conn->xc_handler);
+		targetq = conn->xc_target_queue;
+		if (targetq != NULL)
+			dispatch_retain(targetq);
+	}
+	pthread_mutex_unlock(&conn->xc_lock);
 
-	xpc_connection_deliver_invalid(conn);
-
+	if (src != NULL) {
+		dispatch_source_cancel(src);
+		while (resume_src_count > 0) {
+			dispatch_resume(src);
+			resume_src_count--;
+		}
+		dispatch_release(src);
+	}
+	xpc_connection_drain_pending(&drained, XPC_ERROR_CONNECTION_INVALID);
+	if (handler != NULL) {
+		dispatch_queue_t q = targetq ? targetq
+		    : dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+		dispatch_async(q, ^{
+			handler(XPC_ERROR_CONNECTION_INVALID);
+			Block_release(handler);
+		});
+		if (targetq != NULL)
+			dispatch_release(targetq);
+	}
 }
 
 const char *
@@ -454,7 +600,12 @@ xpc_endpoint_create(xpc_connection_t connection)
 
 	conn = connection;
 	val.port = conn->xc_local_port;
-	return (xpc_endpoint_t)_xpc_prim_create(XPC_TYPE_ENDPOINT, val, 0);
+	if (_xpc_retain_send_right(&val.port) != 0)
+		return (NULL);
+	struct xpc_object *ep = _xpc_prim_create(XPC_TYPE_ENDPOINT, val, 0);
+	if (ep == NULL && MACH_PORT_VALID(val.port))
+		(void)mach_port_deallocate(mach_task_self(), val.port);
+	return ((xpc_endpoint_t)ep);
 }
 
 void
@@ -490,23 +641,28 @@ xpc_transaction_exit_clean(void)
 		exit(EXIT_SUCCESS);
 }
 
-static void
+static int
 xpc_send(xpc_connection_t xconn, xpc_object_t message, uint64_t id)
 {
 	struct xpc_connection *conn;
 	int error_code;
+	bool cancelled;
 
 	debugf("connection=%p, message=%p, id=%llu", xconn, message, id);
 
 	conn = xconn;
-	if (conn->xc_cancelled)
-		return;
+	pthread_mutex_lock(&conn->xc_lock);
+	cancelled = conn->xc_cancelled || conn->xc_invalid;
+	pthread_mutex_unlock(&conn->xc_lock);
+	if (cancelled)
+		return (ECANCELED);
 
 	error_code = xpc_pipe_send(message, conn->xc_remote_port,
 	    conn->xc_local_port, id);
 
 	if (error_code != 0)
 		debugf("send failed, errno=%s", strerror(error_code));
+	return (error_code);
 }
 
 static void
@@ -558,11 +714,15 @@ xpc_connection_recv_message(void *context)
 	mach_port_t remote;
 	kern_return_t kr;
 	uint64_t id;
+	bool cancelled;
 
 	debugf("connection=%p", context);
 
 	conn = context;
-	if (conn->xc_cancelled)
+	pthread_mutex_lock(&conn->xc_lock);
+	cancelled = conn->xc_cancelled;
+	pthread_mutex_unlock(&conn->xc_lock);
+	if (cancelled)
 		return;
 
 	kr = xpc_pipe_receive(conn->xc_local_port, &remote, &result, &id);
@@ -572,55 +732,137 @@ xpc_connection_recv_message(void *context)
 	debugf("message=%p, id=%llu, remote=<%d>", result, id, remote);
 
 	if (conn->xc_flags & XPC_CONNECTION_MACH_SERVICE_LISTENER) {
+		struct xpc_connection *found_peer = NULL;
+
+		pthread_mutex_lock(&conn->xc_lock);
+		if (conn->xc_cancelled) {
+			pthread_mutex_unlock(&conn->xc_lock);
+			xpc_release(result);
+			return;
+		}
 		TAILQ_FOREACH(peer, &conn->xc_peers, xc_link) {
 			if (remote == peer->xc_remote_port) {
-				if (peer->xc_cancelled) {
-					xpc_release(result);
-					return;
-				}
-				((struct xpc_object *)result)->xo_remote_connection = peer;
-				xpc_retain(peer);
-				dispatch_async(peer->xc_target_queue, ^{
-					if (!peer->xc_cancelled && peer->xc_handler != NULL)
-						peer->xc_handler(result);
-					xpc_release(result);
-					xpc_release(peer);
-				});
+				found_peer = peer;
+				xpc_retain(found_peer);
+				break;
+			}
+		}
+		pthread_mutex_unlock(&conn->xc_lock);
+
+		if (found_peer != NULL) {
+			xpc_handler_t peer_handler = NULL;
+			dispatch_queue_t peer_q = NULL;
+
+			pthread_mutex_lock(&found_peer->xc_lock);
+			if (!found_peer->xc_cancelled && found_peer->xc_handler != NULL) {
+				peer_handler = Block_copy(found_peer->xc_handler);
+				peer_q = found_peer->xc_target_queue;
+				if (peer_q != NULL)
+					dispatch_retain(peer_q);
+			}
+			pthread_mutex_unlock(&found_peer->xc_lock);
+
+			if (peer_handler == NULL || peer_q == NULL) {
+				if (peer_handler != NULL)
+					Block_release(peer_handler);
+				if (peer_q != NULL)
+					dispatch_release(peer_q);
+				xpc_release(result);
+				xpc_release(found_peer);
 				return;
 			}
+
+			((struct xpc_object *)result)->xo_remote_connection = found_peer;
+			dispatch_async(peer_q, ^{
+				peer_handler(result);
+				Block_release(peer_handler);
+				xpc_release(result);
+				xpc_release(found_peer);
+			});
+			dispatch_release(peer_q);
+			return;
 		}
 
 		debugf("new peer on port <%u>", remote);
 
-		/* New peer */
+		/* New peer: transfer remote send right from result to peer */
 		peer = xpc_connection_create(NULL, NULL);
+		if (peer == NULL) {
+			xpc_release(result);
+			return;
+		}
 		peer->xc_parent = conn;
 		peer->xc_remote_port = remote;
+		((struct xpc_object *)result)->xo_rport = MACH_PORT_NULL;
 		peer->xc_last_id = (1ULL << 63);
 		xpc_connection_set_credentials(peer,
 		    ((struct xpc_object *)result)->xo_audit_token);
 
+		xpc_handler_t listener_handler = NULL;
+		dispatch_queue_t listener_q = NULL;
+		pthread_mutex_lock(&conn->xc_lock);
+		if (conn->xc_cancelled) {
+			pthread_mutex_unlock(&conn->xc_lock);
+			xpc_release(peer);
+			xpc_release(result);
+			return;
+		}
 		TAILQ_INSERT_TAIL(&conn->xc_peers, peer, xc_link);
+		xpc_retain(peer);
+		if (conn->xc_handler != NULL) {
+			listener_handler = Block_copy(conn->xc_handler);
+			listener_q = conn->xc_target_queue;
+			if (listener_q != NULL)
+				dispatch_retain(listener_q);
+		}
+		pthread_mutex_unlock(&conn->xc_lock);
 
 		((struct xpc_object *)result)->xo_remote_connection = peer;
 
+		if (listener_handler == NULL || listener_q == NULL) {
+			if (listener_handler != NULL)
+				Block_release(listener_handler);
+			if (listener_q != NULL)
+				dispatch_release(listener_q);
+			xpc_release(result);
+			xpc_release(peer);
+			return;
+		}
+
 		// the listener sets the peer's handler and queue, so its first message waits for that
-		xpc_retain(peer);
-		dispatch_async(conn->xc_target_queue, ^{
-			if (!conn->xc_cancelled && conn->xc_handler != NULL)
-				conn->xc_handler(peer);
-			if (peer->xc_cancelled) {
+		dispatch_async(listener_q, ^{
+			listener_handler(peer);
+			Block_release(listener_handler);
+
+			xpc_handler_t peer_handler = NULL;
+			dispatch_queue_t peer_q = NULL;
+			pthread_mutex_lock(&peer->xc_lock);
+			if (!peer->xc_cancelled && peer->xc_handler != NULL) {
+				peer_handler = Block_copy(peer->xc_handler);
+				peer_q = peer->xc_target_queue;
+				if (peer_q != NULL)
+					dispatch_retain(peer_q);
+			}
+			pthread_mutex_unlock(&peer->xc_lock);
+
+			if (peer_handler == NULL || peer_q == NULL) {
+				if (peer_handler != NULL)
+					Block_release(peer_handler);
+				if (peer_q != NULL)
+					dispatch_release(peer_q);
 				xpc_release(result);
 				xpc_release(peer);
 				return;
 			}
-			dispatch_async(peer->xc_target_queue, ^{
-				if (!peer->xc_cancelled && peer->xc_handler != NULL)
-					peer->xc_handler(result);
+			dispatch_async(peer_q, ^{
+				peer_handler(result);
+				Block_release(peer_handler);
 				xpc_release(result);
 				xpc_release(peer);
 			});
+			dispatch_release(peer_q);
 		});
+		dispatch_release(listener_q);
 
 	} else {
 		xpc_connection_set_credentials(conn,
@@ -629,6 +871,9 @@ xpc_connection_recv_message(void *context)
 
 		xpc_handler_t reply_handler = NULL;
 		dispatch_queue_t reply_queue = NULL;
+		xpc_handler_t conn_handler = NULL;
+		dispatch_queue_t conn_q = NULL;
+
 		pthread_mutex_lock(&conn->xc_lock);
 		TAILQ_FOREACH(call, &conn->xc_pending, xp_link) {
 			if (call->xp_id == id) {
@@ -639,56 +884,101 @@ xpc_connection_recv_message(void *context)
 				break;
 			}
 		}
+		if (reply_handler == NULL && !conn->xc_cancelled && conn->xc_handler != NULL) {
+			conn_handler = Block_copy(conn->xc_handler);
+			conn_q = conn->xc_target_queue;
+			if (conn_q != NULL)
+				dispatch_retain(conn_q);
+		}
 		pthread_mutex_unlock(&conn->xc_lock);
 
 		if (reply_handler != NULL) {
+			xpc_retain(conn);
 			dispatch_async(reply_queue, ^{
 				reply_handler(result);
 				Block_release(reply_handler);
 				xpc_release(result);
+				xpc_release(conn);
 			});
+			dispatch_release(reply_queue);
 			return;
 		}
 
-		if (conn->xc_handler) {
-			dispatch_async(conn->xc_target_queue, ^{
-			    conn->xc_handler(result);
-			    xpc_release(result);
+		if (conn_handler != NULL && conn_q != NULL) {
+			xpc_retain(conn);
+			dispatch_async(conn_q, ^{
+				conn_handler(result);
+				Block_release(conn_handler);
+				xpc_release(result);
+				xpc_release(conn);
 			});
+			dispatch_release(conn_q);
 		} else {
+			if (conn_handler != NULL)
+				Block_release(conn_handler);
+			if (conn_q != NULL)
+				dispatch_release(conn_q);
 			xpc_release(result);
 		}
 	}
 }
 
 static void
-xpc_connection_deliver_invalid(struct xpc_connection *conn)
+xpc_connection_drain_pending(struct xpc_pending_head *drained,
+    xpc_object_t err_obj)
 {
-	TAILQ_HEAD(, xpc_pending_call) drained;
 	struct xpc_pending_call *call, *tmp;
 	xpc_handler_t handler;
+	dispatch_queue_t q;
+
+	TAILQ_FOREACH_SAFE(call, drained, xp_link, tmp) {
+		TAILQ_REMOVE(drained, call, xp_link);
+		handler = call->xp_handler;
+		q = call->xp_queue;
+		free(call);
+		if (handler != NULL) {
+			dispatch_queue_t dq = q ? q
+			    : dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+			dispatch_async(dq, ^{
+				handler(err_obj);
+				Block_release(handler);
+			});
+		}
+		if (q != NULL)
+			dispatch_release(q);
+	}
+}
+
+static void
+xpc_connection_deliver_invalid(struct xpc_connection *conn)
+{
+	struct xpc_pending_head drained;
+	xpc_handler_t handler = NULL;
+	dispatch_queue_t targetq = NULL;
 
 	TAILQ_INIT(&drained);
 	pthread_mutex_lock(&conn->xc_lock);
+	conn->xc_invalid = true;
 	TAILQ_CONCAT(&drained, &conn->xc_pending, xp_link);
-	pthread_mutex_unlock(&conn->xc_lock);
-
-	TAILQ_FOREACH_SAFE(call, &drained, xp_link, tmp) {
-		TAILQ_REMOVE(&drained, call, xp_link);
-		handler = call->xp_handler;
-		dispatch_async(call->xp_queue ? call->xp_queue : conn->xc_target_queue, ^{
-			handler(XPC_ERROR_CONNECTION_INVALID);
-			Block_release(handler);
-		});
-		free(call);
-	}
-
 	if (conn->xc_handler != NULL) {
 		handler = Block_copy(conn->xc_handler);
-		dispatch_async(conn->xc_target_queue, ^{
+		targetq = conn->xc_target_queue;
+		if (targetq != NULL)
+			dispatch_retain(targetq);
+	}
+	pthread_mutex_unlock(&conn->xc_lock);
+
+	xpc_connection_drain_pending(&drained, XPC_ERROR_CONNECTION_INVALID);
+
+	if (handler != NULL) {
+		dispatch_queue_t q = targetq ? targetq
+		    : dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0);
+		dispatch_async(q, ^{
 			handler(XPC_ERROR_CONNECTION_INVALID);
 			Block_release(handler);
 		});
+		if (targetq != NULL)
+			dispatch_release(targetq);
 	}
 }
 
@@ -705,6 +995,8 @@ xpc_connection_destroy(struct xpc_connection *conn)
 		TAILQ_REMOVE(&conn->xc_pending, call, xp_link);
 		if (call->xp_handler != NULL)
 			Block_release(call->xp_handler);
+		if (call->xp_queue != NULL)
+			dispatch_release(call->xp_queue);
 		free(call);
 	}
 	pthread_mutex_destroy(&conn->xc_lock);
@@ -716,10 +1008,32 @@ xpc_connection_destroy(struct xpc_connection *conn)
 
 	if (conn->xc_handler != NULL)
 		Block_release(conn->xc_handler);
-	if (conn->xc_local_port != MACH_PORT_NULL)
-		mach_port_deallocate(mach_task_self(), conn->xc_local_port);
-	if (conn->xc_remote_port != MACH_PORT_NULL)
-		mach_port_deallocate(mach_task_self(), conn->xc_remote_port);
+	if (conn->xc_recv_source != NULL)
+		dispatch_release(conn->xc_recv_source);
+	if (conn->xc_send_queue != NULL)
+		dispatch_release(conn->xc_send_queue);
+	if (conn->xc_recv_queue != NULL) {
+		if (!conn->xc_started)
+			dispatch_resume(conn->xc_recv_queue);
+		while (conn->xc_suspend_count > 0) {
+			dispatch_resume(conn->xc_recv_queue);
+			conn->xc_suspend_count--;
+		}
+		dispatch_release(conn->xc_recv_queue);
+	}
+	if (conn->xc_target_queue != NULL)
+		dispatch_release(conn->xc_target_queue);
+	if (MACH_PORT_VALID(conn->xc_local_port)) {
+		mach_port_type_t ltype = 0;
+		(void)mach_port_type(mach_task_self(), conn->xc_local_port, &ltype);
+		if (ltype & MACH_PORT_TYPE_SEND)
+			(void)mach_port_deallocate(mach_task_self(), conn->xc_local_port);
+		if (ltype & MACH_PORT_TYPE_RECEIVE)
+			(void)mach_port_mod_refs(mach_task_self(), conn->xc_local_port,
+			    MACH_PORT_RIGHT_RECEIVE, -1);
+	}
+	if (MACH_PORT_VALID(conn->xc_remote_port))
+		(void)mach_port_deallocate(mach_task_self(), conn->xc_remote_port);
 	free((void *)conn->xc_name);
 }
 

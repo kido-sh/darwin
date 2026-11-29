@@ -8,6 +8,31 @@
 import Foundation
 import KidoCryptoKitShim
 
+@inline(__always)
+private func _zeroizeArray(_ array: inout [UInt8]) {
+  array.withUnsafeMutableBytes { buf in
+    kido_ck_zeroize(buf.baseAddress, buf.count)
+  }
+}
+
+@inline(__always)
+private func _ctEqual(_ a: UnsafeRawBufferPointer, _ b: UnsafeRawBufferPointer) -> Bool {
+  guard a.count == b.count else { return false }
+  return kido_ck_ct_equal(a.baseAddress, b.baseAddress, a.count)
+}
+
+private final class _SecretBytesBox {
+  var bytes: [UInt8]
+
+  init(bytes: [UInt8]) {
+    self.bytes = bytes
+  }
+
+  deinit {
+    _zeroizeArray(&bytes)
+  }
+}
+
 public enum CryptoKitError: Error {
   case incorrectKeySize
   case incorrectParameterSize
@@ -22,7 +47,6 @@ public protocol Digest: Hashable, ContiguousBytes, Sequence where Element == UIn
 public protocol HashFunction {
   associatedtype Digest: CryptoKit.Digest
   static var blockByteCount: Int { get }
-  static var byteCount: Int { get }
   init()
   mutating func update(bufferPointer: UnsafeRawBufferPointer)
   func finalize() -> Self.Digest
@@ -61,12 +85,11 @@ public struct SHA256Digest: Digest, ContiguousBytes, Sequence, Equatable, Hashab
   }
 
   public static func == (lhs: SHA256Digest, rhs: SHA256Digest) -> Bool {
-    guard lhs.bytes.count == rhs.bytes.count else { return false }
-    var diff: UInt8 = 0
-    for i in 0..<lhs.bytes.count {
-      diff |= lhs.bytes[i] ^ rhs.bytes[i]
+    lhs.bytes.withUnsafeBytes { a in
+      rhs.bytes.withUnsafeBytes { b in
+        _ctEqual(a, b)
+      }
     }
-    return diff == 0
   }
 
   public func hash(into hasher: inout Hasher) {
@@ -86,6 +109,10 @@ private final class _SHA256Box {
 
   init(copying other: _SHA256Box) {
     storage = other.storage
+  }
+
+  deinit {
+    _zeroizeArray(&storage)
   }
 }
 
@@ -121,25 +148,25 @@ public struct SHA256: HashFunction {
 }
 
 public struct SymmetricKey: ContiguousBytes, Equatable {
-  internal let bytes: [UInt8]
+  private let box: _SecretBytesBox
 
   public init<D: ContiguousBytes>(data: D) {
-    self.bytes = data.withUnsafeBytes { Array($0) }
+    let copied = data.withUnsafeBytes { Array($0) }
+    self.box = _SecretBytesBox(bytes: copied)
   }
 
-  public var bitCount: Int { bytes.count * 8 }
+  public var bitCount: Int { box.bytes.count * 8 }
 
   public func withUnsafeBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
-    try bytes.withUnsafeBytes(body)
+    try box.bytes.withUnsafeBytes(body)
   }
 
   public static func == (lhs: SymmetricKey, rhs: SymmetricKey) -> Bool {
-    guard lhs.bytes.count == rhs.bytes.count else { return false }
-    var diff: UInt8 = 0
-    for i in 0..<lhs.bytes.count {
-      diff |= lhs.bytes[i] ^ rhs.bytes[i]
+    lhs.box.bytes.withUnsafeBytes { a in
+      rhs.box.bytes.withUnsafeBytes { b in
+        _ctEqual(a, b)
+      }
     }
-    return diff == 0
   }
 }
 
@@ -160,23 +187,26 @@ public struct HashedAuthenticationCode<H: HashFunction>: ContiguousBytes, Equata
   }
 
   public static func == (lhs: HashedAuthenticationCode<H>, rhs: HashedAuthenticationCode<H>) -> Bool {
-    guard lhs.bytes.count == rhs.bytes.count else { return false }
-    var diff: UInt8 = 0
-    for i in 0..<lhs.bytes.count {
-      diff |= lhs.bytes[i] ^ rhs.bytes[i]
+    lhs.bytes.withUnsafeBytes { a in
+      rhs.bytes.withUnsafeBytes { b in
+        _ctEqual(a, b)
+      }
     }
-    return diff == 0
   }
 }
 
 public struct HMAC<H: HashFunction> {
-  private static func computeBytes<D: DataProtocol>(for data: D, using key: SymmetricKey) -> [UInt8] {
+  internal static func computeBuffer(_ buffer: UnsafeRawBufferPointer, using key: SymmetricKey) -> [UInt8] {
     let blockSize = H.blockByteCount
     var keyBlock = key.withUnsafeBytes { Array($0) }
+    defer { _zeroizeArray(&keyBlock) }
+
     if keyBlock.count > blockSize {
       var kh = H()
       keyBlock.withUnsafeBytes { kh.update(bufferPointer: $0) }
-      keyBlock = kh.finalize().withUnsafeBytes { Array($0) }
+      let hashedKey = kh.finalize().withUnsafeBytes { Array($0) }
+      _zeroizeArray(&keyBlock)
+      keyBlock = hashedKey
     }
     if keyBlock.count < blockSize {
       keyBlock.append(contentsOf: repeatElement(UInt8(0), count: blockSize - keyBlock.count))
@@ -184,6 +214,49 @@ public struct HMAC<H: HashFunction> {
 
     var ipad = [UInt8](repeating: 0, count: blockSize)
     var opad = [UInt8](repeating: 0, count: blockSize)
+    defer {
+      _zeroizeArray(&ipad)
+      _zeroizeArray(&opad)
+    }
+    for i in 0..<blockSize {
+      ipad[i] = keyBlock[i] ^ 0x36
+      opad[i] = keyBlock[i] ^ 0x5c
+    }
+
+    var inner = H()
+    ipad.withUnsafeBytes { inner.update(bufferPointer: $0) }
+    inner.update(bufferPointer: buffer)
+    var innerDigest = inner.finalize().withUnsafeBytes { Array($0) }
+    defer { _zeroizeArray(&innerDigest) }
+
+    var outer = H()
+    opad.withUnsafeBytes { outer.update(bufferPointer: $0) }
+    innerDigest.withUnsafeBytes { outer.update(bufferPointer: $0) }
+    return outer.finalize().withUnsafeBytes { Array($0) }
+  }
+
+  private static func computeBytes<D: DataProtocol>(for data: D, using key: SymmetricKey) -> [UInt8] {
+    let blockSize = H.blockByteCount
+    var keyBlock = key.withUnsafeBytes { Array($0) }
+    defer { _zeroizeArray(&keyBlock) }
+
+    if keyBlock.count > blockSize {
+      var kh = H()
+      keyBlock.withUnsafeBytes { kh.update(bufferPointer: $0) }
+      let hashedKey = kh.finalize().withUnsafeBytes { Array($0) }
+      _zeroizeArray(&keyBlock)
+      keyBlock = hashedKey
+    }
+    if keyBlock.count < blockSize {
+      keyBlock.append(contentsOf: repeatElement(UInt8(0), count: blockSize - keyBlock.count))
+    }
+
+    var ipad = [UInt8](repeating: 0, count: blockSize)
+    var opad = [UInt8](repeating: 0, count: blockSize)
+    defer {
+      _zeroizeArray(&ipad)
+      _zeroizeArray(&opad)
+    }
     for i in 0..<blockSize {
       ipad[i] = keyBlock[i] ^ 0x36
       opad[i] = keyBlock[i] ^ 0x5c
@@ -194,7 +267,8 @@ public struct HMAC<H: HashFunction> {
     for region in data.regions {
       region.withUnsafeBytes { inner.update(bufferPointer: $0) }
     }
-    let innerDigest = inner.finalize().withUnsafeBytes { Array($0) }
+    var innerDigest = inner.finalize().withUnsafeBytes { Array($0) }
+    defer { _zeroizeArray(&innerDigest) }
 
     var outer = H()
     opad.withUnsafeBytes { outer.update(bufferPointer: $0) }
@@ -214,14 +288,12 @@ public struct HMAC<H: HashFunction> {
     authenticating authenticatedData: D,
     using key: SymmetricKey
   ) -> Bool {
-    let expected = computeBytes(for: authenticatedData, using: key)
+    var expected = computeBytes(for: authenticatedData, using: key)
+    defer { _zeroizeArray(&expected) }
     return authenticationCode.withUnsafeBytes { actual in
-      guard actual.count == expected.count else { return false }
-      var diff: UInt8 = 0
-      for i in 0..<expected.count {
-        diff |= actual[i] ^ expected[i]
+      expected.withUnsafeBytes { exp in
+        _ctEqual(actual, exp)
       }
-      return diff == 0
     }
   }
 }
@@ -233,28 +305,45 @@ public struct HKDF<H: HashFunction> {
     info: Info,
     outputByteCount: Int
   ) -> SymmetricKey {
-    if outputByteCount <= 0 {
+    let hashLen = H.Digest.byteCount
+    precondition(
+      outputByteCount >= 0 && outputByteCount <= 255 * hashLen,
+      "HKDF outputByteCount out of RFC 5869 bounds"
+    )
+    if outputByteCount == 0 {
       return SymmetricKey(data: [UInt8]())
     }
-    let hashLen = H.Digest.byteCount
-    let saltBytes: [UInt8]
+
+    var saltBytes: [UInt8]
     if salt.isEmpty {
       saltBytes = [UInt8](repeating: 0, count: hashLen)
     } else {
       saltBytes = Array(salt)
     }
-    let ikmBytes = inputKeyMaterial.withUnsafeBytes { Array($0) }
-    let prkMAC = HMAC<H>.authenticationCode(for: Data(ikmBytes), using: SymmetricKey(data: saltBytes))
-    let prk = SymmetricKey(data: prkMAC)
+    defer { _zeroizeArray(&saltBytes) }
+
+    var ikmBytes = inputKeyMaterial.withUnsafeBytes { Array($0) }
+    defer { _zeroizeArray(&ikmBytes) }
+
+    let saltKey = SymmetricKey(data: saltBytes)
+    var prkBytes = ikmBytes.withUnsafeBytes { HMAC<H>.computeBuffer($0, using: saltKey) }
+    defer { _zeroizeArray(&prkBytes) }
+    let prk = SymmetricKey(data: prkBytes)
 
     let infoBytes = Array(info)
     var okm: [UInt8] = []
     okm.reserveCapacity(outputByteCount)
+    defer { _zeroizeArray(&okm) }
+
     var prev: [UInt8] = []
+    defer { _zeroizeArray(&prev) }
+
     var counter: UInt8 = 1
     while okm.count < outputByteCount {
       var blockBytes: [UInt8] = []
       blockBytes.reserveCapacity(prev.count + infoBytes.count + 1)
+      defer { _zeroizeArray(&blockBytes) }
+
       if !prev.isEmpty {
         blockBytes.append(contentsOf: prev)
       }
@@ -262,8 +351,9 @@ public struct HKDF<H: HashFunction> {
         blockBytes.append(contentsOf: infoBytes)
       }
       blockBytes.append(counter)
-      let mac = HMAC<H>.authenticationCode(for: Data(blockBytes), using: prk)
-      prev = mac.withUnsafeBytes { Array($0) }
+      let nextPrev = blockBytes.withUnsafeBytes { HMAC<H>.computeBuffer($0, using: prk) }
+      _zeroizeArray(&prev)
+      prev = nextPrev
       let need = min(prev.count, outputByteCount - okm.count)
       okm.append(contentsOf: prev.prefix(need))
       if counter == 255 {
@@ -290,27 +380,30 @@ public enum P256 {
     }
 
     public struct PrivateKey {
-      private let privBytes: [UInt8]
+      private let box: _SecretBytesBox
 
       public init<D: ContiguousBytes>(rawRepresentation: D) throws {
-        let raw = rawRepresentation.withUnsafeBytes { Array($0) }
+        var raw = rawRepresentation.withUnsafeBytes { Array($0) }
         guard raw.count == 32 else {
+          _zeroizeArray(&raw)
           throw CryptoKitError.incorrectKeySize
         }
         let rc = raw.withUnsafeBufferPointer { kido_ck_p256_validate_priv($0.baseAddress!) }
         guard rc == 0 else {
+          _zeroizeArray(&raw)
           throw CryptoKitError.incorrectParameterSize
         }
-        self.privBytes = raw
+        self.box = _SecretBytesBox(bytes: raw)
       }
 
       public var publicKey: P256.KeyAgreement.PublicKey {
         var out = [UInt8](repeating: 0, count: 65)
-        privBytes.withUnsafeBufferPointer { priv in
+        let rc = box.bytes.withUnsafeBufferPointer { priv in
           out.withUnsafeMutableBufferPointer { dst in
-            _ = kido_ck_p256_pub_x963(priv.baseAddress!, dst.baseAddress!)
+            kido_ck_p256_pub_x963(priv.baseAddress!, dst.baseAddress!)
           }
         }
+        precondition(rc == 0, "P256 public key derivation failed")
         return P256.KeyAgreement.PublicKey(x963Bytes: out)
       }
     }
@@ -342,45 +435,45 @@ public enum P256 {
     }
 
     public struct PrivateKey {
-      private let privBytes: [UInt8]
+      private let box: _SecretBytesBox
 
       public init(compactRepresentable: Bool = true) {
-        _ = compactRepresentable
         var out = [UInt8](repeating: 0, count: 32)
-        out.withUnsafeMutableBufferPointer { dst in
-          _ = kido_ck_p256_generate_priv(dst.baseAddress!)
+        let rc = out.withUnsafeMutableBufferPointer { dst in
+          kido_ck_p256_generate_priv(compactRepresentable, dst.baseAddress!)
         }
-        self.privBytes = out
+        precondition(rc == 0, "P256 private key generation failed")
+        self.box = _SecretBytesBox(bytes: out)
       }
 
       public init<D: ContiguousBytes>(rawRepresentation: D) throws {
-        let raw = rawRepresentation.withUnsafeBytes { Array($0) }
+        var raw = rawRepresentation.withUnsafeBytes { Array($0) }
         guard raw.count == 32 else {
+          _zeroizeArray(&raw)
           throw CryptoKitError.incorrectKeySize
         }
         let rc = raw.withUnsafeBufferPointer { kido_ck_p256_validate_priv($0.baseAddress!) }
         guard rc == 0 else {
+          _zeroizeArray(&raw)
           throw CryptoKitError.incorrectParameterSize
         }
-        self.privBytes = raw
+        self.box = _SecretBytesBox(bytes: raw)
       }
 
       public var rawRepresentation: Data {
-        Data(privBytes)
+        Data(box.bytes)
       }
 
       public var publicKey: P256.Signing.PublicKey {
         var out = [UInt8](repeating: 0, count: 128)
         var outLen = 0
-        let rc = privBytes.withUnsafeBufferPointer { priv in
+        let rc = box.bytes.withUnsafeBufferPointer { priv in
           out.withUnsafeMutableBufferPointer { dst in
             kido_ck_p256_pub_spki_der(priv.baseAddress!, dst.baseAddress!, dst.count, &outLen)
           }
         }
-        if rc == 0 && outLen > 0 {
-          return P256.Signing.PublicKey(derBytes: Array(out.prefix(outLen)))
-        }
-        return P256.Signing.PublicKey(derBytes: [])
+        precondition(rc == 0 && outLen > 0, "P256 public key derivation failed")
+        return P256.Signing.PublicKey(derBytes: Array(out.prefix(outLen)))
       }
 
       public func signature<D: DataProtocol>(for data: D) throws -> P256.Signing.ECDSASignature {
@@ -388,7 +481,7 @@ public enum P256 {
         let digestBytes = digest.withUnsafeBytes { Array($0) }
         var sigBuf = [UInt8](repeating: 0, count: 128)
         var sigLen = 0
-        let rc = privBytes.withUnsafeBufferPointer { priv in
+        let rc = box.bytes.withUnsafeBufferPointer { priv in
           digestBytes.withUnsafeBufferPointer { dig in
             sigBuf.withUnsafeMutableBufferPointer { dst in
               kido_ck_p256_ecdsa_sign_der(

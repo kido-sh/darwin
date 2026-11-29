@@ -38,6 +38,10 @@ extern id<OS_sec_protocol_metadata> kido_nw_create_sec_protocol_metadata(void);
 extern void kido_nw_dispatch_async(OS_dispatch_queue *queue, void (^block)(void));
 extern bool kido_nw_parse_ipv4(const char *str, uint8_t *out4);
 extern bool kido_nw_parse_ipv6(const char *str, uint8_t *out16);
+extern void *kido_nw_lock_create(void);
+extern void kido_nw_lock_destroy(void *lock);
+extern void kido_nw_lock_lock(void *lock);
+extern void kido_nw_lock_unlock(void *lock);
 
 NS_ASSUME_NONNULL_END
 

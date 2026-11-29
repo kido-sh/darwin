@@ -78,6 +78,17 @@ test_edge_cases(void)
     size_t dlen = compression_decode_buffer(buf, mlen, out, elen, NULL, COMPRESSION_ZLIB);
     assert(dlen == mlen && memcmp(buf, msg, mlen) == 0);
 
+    /* Zero-progress / truncated raw deflate and tiny output buffers must terminate cleanly. */
+    for (size_t trunc = 1; trunc < elen; trunc++) {
+        assert(compression_decode_buffer(buf, sizeof(buf), out, trunc, NULL, COMPRESSION_ZLIB) == 0);
+    }
+    /* Truncated stream with smaller dst than uncompressed payload must never infinite-loop. */
+    assert(compression_decode_buffer(buf, 4, out, elen, NULL, COMPRESSION_ZLIB) == 4);
+    /* Empty input raw deflate roundtrip + tiny dst failure on encode. */
+    size_t empty_enc = compression_encode_buffer(out, sizeof(out), (const uint8_t *)"", 0, NULL, COMPRESSION_ZLIB);
+    assert(empty_enc > 0);
+    assert(compression_encode_buffer(out, 1, (const uint8_t *)msg, mlen, NULL, COMPRESSION_ZLIB) == 0);
+
     printf("PASS edge cases\n");
 }
 

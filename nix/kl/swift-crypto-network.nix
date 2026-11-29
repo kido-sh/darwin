@@ -101,7 +101,7 @@ EOF
       "${clang21}/bin/clang"
       -target "${arch}-apple-macosx14.0"
       ${clangCpuFlags}
-      -Os -fPIC -fblocks -Wall -Wextra -Werror
+      -Os -fPIC -fvisibility=hidden -fblocks -Wall -Wextra -Werror
       -isysroot "${sdkBase}"
       -isystem "${libSystem}/usr/include"
     )

@@ -494,13 +494,23 @@ verifyCMSDetachedAndChain(
 
     const unsigned char *p = cmsDer;
     CMS_ContentInfo *cms = d2i_CMS_ContentInfo(NULL, &p, (long)cmsLen);
-    if (!cms) {
+    if (!cms || p != cmsDer + cmsLen) {
+        if (cms)
+            CMS_ContentInfo_free(cms);
         ERR_clear_error();
         return false;
     }
 
     /* Reject encapsulated CMS payloads; code signatures MUST be detached over slot 0 CD. */
     if (CMS_is_detached(cms) != 1) {
+        CMS_ContentInfo_free(cms);
+        ERR_clear_error();
+        return false;
+    }
+
+    /* Require exactly one SignerInfo unconditionally before signature verification. */
+    STACK_OF(CMS_SignerInfo) *sis = CMS_get0_SignerInfos(cms);
+    if (!sis || sk_CMS_SignerInfo_num(sis) != 1) {
         CMS_ContentInfo_free(cms);
         ERR_clear_error();
         return false;

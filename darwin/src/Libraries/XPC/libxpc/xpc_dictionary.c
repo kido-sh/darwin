@@ -324,6 +324,7 @@ xpc_object_t
 xpc_dictionary_create_reply(xpc_object_t original)
 {
 	struct xpc_object *xo, *xo_orig;
+	mach_port_type_t rtype = 0;
 
 	xo_orig = original;
 	if ((xo_orig->xo_flags & _XPC_FROM_WIRE) == 0)
@@ -334,8 +335,19 @@ xpc_dictionary_create_reply(xpc_object_t original)
 		return (NULL);
 
 	xo = reply;
-	xo->xo_rport = xo_orig->xo_rport;
 	xo->xo_seqid = xo_orig->xo_seqid;
+	if (MACH_PORT_VALID(xo_orig->xo_rport)) {
+		(void)mach_port_type(mach_task_self(), xo_orig->xo_rport, &rtype);
+		if (rtype & MACH_PORT_TYPE_SEND_ONCE) {
+			/* Send-once rights cannot be duplicated; transfer ownership to reply. */
+			xo->xo_rport = xo_orig->xo_rport;
+			xo_orig->xo_rport = MACH_PORT_NULL;
+		} else {
+			mach_port_t dup = xo_orig->xo_rport;
+			if (_xpc_retain_send_right(&dup) == 0)
+				xo->xo_rport = dup;
+		}
+	}
 
 	return reply;
 }
@@ -361,9 +373,17 @@ xpc_dictionary_set_mach_recv(xpc_object_t xdict, const char *key, mach_port_t po
 	xpc_u val;
 
 	val.port = port;
+	if (_xpc_retain_send_right(&val.port) != 0)
+		return;
 	xotmp = _xpc_prim_create(XPC_TYPE_ENDPOINT, val, 0);
+	if (xotmp == NULL) {
+		if (MACH_PORT_VALID(val.port))
+			(void)mach_port_deallocate(mach_task_self(), val.port);
+		return;
+	}
 
 	xpc_dictionary_set_value(xdict, key, xotmp);
+	xpc_release(xotmp);
 }
 
 void
@@ -373,9 +393,17 @@ xpc_dictionary_set_mach_send(xpc_object_t xdict, const char *key, mach_port_t po
 	xpc_u val;
 
 	val.port = port;
+	if (_xpc_retain_send_right(&val.port) != 0)
+		return;
 	xotmp = _xpc_prim_create(XPC_TYPE_ENDPOINT, val, 0);
+	if (xotmp == NULL) {
+		if (MACH_PORT_VALID(val.port))
+			(void)mach_port_deallocate(mach_task_self(), val.port);
+		return;
+	}
 
 	xpc_dictionary_set_value(xdict, key, xotmp);
+	xpc_release(xotmp);
 }
 
 mach_port_t
@@ -392,7 +420,10 @@ xpc_dictionary_copy_mach_send(xpc_object_t xdict, const char *key)
 	struct xpc_object *xovalue = value;
 	xpc_assert_type(xovalue, XPC_TYPE_ENDPOINT);
 
-	return xovalue->xo_port;
+	mach_port_t port = xovalue->xo_port;
+	if (_xpc_retain_send_right(&port) != 0)
+		return MACH_PORT_NULL;
+	return port;
 }
 
 void
@@ -430,7 +461,6 @@ xpc_dictionary_set_value_nokeycheck(xpc_object_t xdict, const char *key, xpc_obj
 		return;
 	}
 
-	xo->xo_size++;
 	pair = malloc(sizeof(struct xpc_dict_pair));
 	if (pair == NULL) {
 		return;
@@ -441,6 +471,7 @@ xpc_dictionary_set_value_nokeycheck(xpc_object_t xdict, const char *key, xpc_obj
 		return;
 	}
 	pair->value = value;
+	xo->xo_size++;
 	TAILQ_INSERT_TAIL(&xo->xo_dict, pair, xo_link);
 	xpc_retain(value);
 }

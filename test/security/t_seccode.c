@@ -686,8 +686,8 @@ test_seccode_trust_and_entitlement_validation(void)
         cert_tlv[cp++] = 0x30; cert_tlv[cp++] = (uint8_t)tp;
         memcpy(cert_tlv + cp, tbs, tp); cp += tp;
 
-        /* SignedData body: version(3) + digestAlgs(2) + encap(2) + [0]certs(2+cp) */
-        size_t sd_body = 3 + 2 + 2 + 2 + cp;
+        /* SignedData body: version(3) + digestAlgs(2) + encap(2) + [0]certs(2+cp) + signerInfos(2) */
+        size_t sd_body = 3 + 2 + 2 + 2 + cp + 2;
         size_t explicit0_body = 2 + sd_body;
         size_t ci_body = 11 + 2 + explicit0_body;
         der_buf[dp++] = 0x30; der_buf[dp++] = (uint8_t)ci_body;
@@ -700,6 +700,7 @@ test_seccode_trust_and_entitlement_validation(void)
         der_buf[dp++] = 0x30; der_buf[dp++] = 0x00;
         der_buf[dp++] = 0xa0; der_buf[dp++] = (uint8_t)cp;
         memcpy(der_buf + dp, cert_tlv, cp); dp += cp;
+        der_buf[dp++] = 0x31; der_buf[dp++] = 0x00; /* signerInfos */
 
         kido_cs_cert_chain_t nul_chain;
         assert(kido_cs_parse_cms_certs(der_buf, dp, test_hash_fn, &nul_chain));
@@ -862,8 +863,12 @@ test_ber_indefinite_length_cms(void)
         body[blen++] = 0x03; body[blen++] = 0x01; body[blen++] = 0x00; /* sig BIT STRING */
 
         cert[cert_len++] = 0x30;
-        cert[cert_len++] = 0x81;
-        cert[cert_len++] = (uint8_t)blen;
+        if (blen < 0x80U) {
+            cert[cert_len++] = (uint8_t)blen;
+        } else {
+            cert[cert_len++] = 0x81;
+            cert[cert_len++] = (uint8_t)blen;
+        }
         memcpy(cert + cert_len, body, blen); cert_len += blen;
     }
 
@@ -882,8 +887,10 @@ test_ber_indefinite_length_cms(void)
     };
     memcpy(cms + clen, ber_hdr, sizeof(ber_hdr)); clen += sizeof(ber_hdr);
     memcpy(cms + clen, cert, cert_len); clen += cert_len;
-    /* Close [0] certs, SignedData, [0] EXPLICIT, ContentInfo with 4 EOC pairs */
-    for (int i = 0; i < 8; i++)
+    /* Close [0] certs (EOC), append mandatory signerInfos SET {}, close SignedData / [0] / ContentInfo */
+    cms[clen++] = 0x00; cms[clen++] = 0x00; /* end [0] certs */
+    cms[clen++] = 0x31; cms[clen++] = 0x00; /* signerInfos */
+    for (int i = 0; i < 6; i++)
         cms[clen++] = 0x00;
 
     kido_cs_cert_chain_t chain;
@@ -895,9 +902,73 @@ test_ber_indefinite_length_cms(void)
     /* Reject truncated BER indefinite-length missing EOC */
     assert(!kido_cs_parse_cms_certs(cms, clen - 2, test_hash_fn, &chain));
 
+    /* Reject trailing garbage after ContentInfo */
+    uint8_t trail[520];
+    memcpy(trail, cms, clen);
+    trail[clen] = 0x00;
+    assert(!kido_cs_parse_cms_certs(trail, clen + 1, test_hash_fn, &chain));
+
+    /* Reject wrong contentType OID */
+    uint8_t bad_oid[512];
+    memcpy(bad_oid, cms, clen);
+    bad_oid[12] = 0x03; /* 1.2.840.113549.1.7.3 instead of .2 */
+    assert(!kido_cs_parse_cms_certs(bad_oid, clen, test_hash_fn, &chain));
+
+    /* Reject missing signerInfos */
+    uint8_t no_si[512];
+    size_t nlen_si = 0;
+    memcpy(no_si + nlen_si, ber_hdr, sizeof(ber_hdr)); nlen_si += sizeof(ber_hdr);
+    memcpy(no_si + nlen_si, cert, cert_len); nlen_si += cert_len;
+    for (int i = 0; i < 8; i++) no_si[nlen_si++] = 0x00;
+    assert(!kido_cs_parse_cms_certs(no_si, nlen_si, test_hash_fn, &chain));
+
+    /* Reject smuggled BER indefinite-length cert inside [0] certificates */
+    uint8_t smuggled[512];
+    size_t slen = 0;
+    memcpy(smuggled + slen, ber_hdr, sizeof(ber_hdr)); slen += sizeof(ber_hdr);
+    memcpy(smuggled + slen, cert, cert_len); slen += cert_len;
+    /* Second element in [0] certs is a BER indefinite-length SEQUENCE: MUST fail closed! */
+    static const uint8_t ber_cert[] = { 0x30, 0x80, 0x30, 0x00, 0x00, 0x00 };
+    memcpy(smuggled + slen, ber_cert, sizeof(ber_cert)); slen += sizeof(ber_cert);
+    smuggled[slen++] = 0x00; smuggled[slen++] = 0x00;
+    smuggled[slen++] = 0x31; smuggled[slen++] = 0x00;
+    for (int i = 0; i < 6; i++) smuggled[slen++] = 0x00;
+    assert(!kido_cs_parse_cms_certs(smuggled, slen, test_hash_fn, &chain));
+
+    /* Reject high-tag-number (0x1f) and tag-0x00 with non-zero length */
+    uint8_t bad_hightag[] = { 0x30, 0x80, 0x1f, 0x20, 0x00, 0x00, 0x00 };
+    assert(!kido_cs_parse_cms_certs(bad_hightag, sizeof(bad_hightag), test_hash_fn, &chain));
+    uint8_t bad_tag0[] = { 0x30, 0x80, 0x00, 0x01, 0x42, 0x00, 0x00 };
+    assert(!kido_cs_parse_cms_certs(bad_tag0, sizeof(bad_tag0), test_hash_fn, &chain));
+
     /* Reject illegal primitive tag (0x04 OCTET STRING) with indefinite length 0x80 */
     uint8_t bad_prim[] = { 0x30, 0x80, 0x04, 0x80, 0x00, 0x00, 0x00, 0x00 };
     assert(!kido_cs_parse_cms_certs(bad_prim, sizeof(bad_prim), test_hash_fn, &chain));
+
+    /* Reject non-canonical DER lengths inside certificate (0x81 <128 and 0x82 0x00 xx) */
+    uint8_t bad_der_len[512];
+    size_t bdlen = 0;
+    memcpy(bad_der_len + bdlen, ber_hdr, sizeof(ber_hdr)); bdlen += sizeof(ber_hdr);
+    bad_der_len[bdlen++] = 0x30;
+    bad_der_len[bdlen++] = 0x81;
+    bad_der_len[bdlen++] = cert[1];
+    memcpy(bad_der_len + bdlen, cert + 2, cert_len - 2); bdlen += (cert_len - 2);
+    bad_der_len[bdlen++] = 0x00; bad_der_len[bdlen++] = 0x00;
+    bad_der_len[bdlen++] = 0x31; bad_der_len[bdlen++] = 0x00;
+    for (int i = 0; i < 6; i++) bad_der_len[bdlen++] = 0x00;
+    assert(!kido_cs_parse_cms_certs(bad_der_len, bdlen, test_hash_fn, &chain));
+
+    bdlen = 0;
+    memcpy(bad_der_len + bdlen, ber_hdr, sizeof(ber_hdr)); bdlen += sizeof(ber_hdr);
+    bad_der_len[bdlen++] = 0x30;
+    bad_der_len[bdlen++] = 0x82;
+    bad_der_len[bdlen++] = 0x00;
+    bad_der_len[bdlen++] = cert[1];
+    memcpy(bad_der_len + bdlen, cert + 2, cert_len - 2); bdlen += (cert_len - 2);
+    bad_der_len[bdlen++] = 0x00; bad_der_len[bdlen++] = 0x00;
+    bad_der_len[bdlen++] = 0x31; bad_der_len[bdlen++] = 0x00;
+    for (int i = 0; i < 6; i++) bad_der_len[bdlen++] = 0x00;
+    assert(!kido_cs_parse_cms_certs(bad_der_len, bdlen, test_hash_fn, &chain));
 
     /* Reject excessive BER nesting (> 16 levels) */
     uint8_t deep[64];

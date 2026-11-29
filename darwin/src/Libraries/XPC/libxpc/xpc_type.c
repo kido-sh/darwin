@@ -336,11 +336,19 @@ xpc_object_t
 xpc_data_create(const void *bytes, size_t length)
 {
 	xpc_u val;
+	void *buf;
+	struct xpc_object *xo;
 
-	val.ptr = (uintptr_t)malloc(length > 0 ? length : 1);
+	buf = malloc(length > 0 ? length : 1);
+	if (buf == NULL)
+		return (NULL);
 	if (length > 0 && bytes != NULL)
-		memcpy((void *)val.ptr, bytes, length);
-	return _xpc_prim_create(XPC_TYPE_DATA, val, length);
+		memcpy(buf, bytes, length);
+	val.ptr = (uintptr_t)buf;
+	xo = _xpc_prim_create(XPC_TYPE_DATA, val, length);
+	if (xo == NULL)
+		free(buf);
+	return (xo);
 }
 
 xpc_object_t

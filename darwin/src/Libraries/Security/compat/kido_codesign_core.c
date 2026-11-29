@@ -485,6 +485,9 @@ der_read_tlv(
     if (q >= end || (size_t)(end - q) < 2U)
         return false;
     uint8_t tag = *q++;
+    /* Reject tag 0x00 (reserved EOC marker) and multi-octet high-tag numbers. */
+    if (tag == 0x00U || (tag & 0x1fU) == 0x1fU)
+        return false;
     uint8_t lb = *q++;
     size_t len = 0;
     if ((lb & 0x80U) == 0) {
@@ -493,8 +496,13 @@ der_read_tlv(
         size_t n = (size_t)(lb & 0x7fU);
         if (n == 0 || n > 4U || (size_t)(end - q) < n)
             return false;
+        /* Canonical DER: no leading zero length octet, and long form only for >= 128. */
+        if (q[0] == 0x00U)
+            return false;
         for (size_t i = 0; i < n; i++)
             len = (len << 8) | (size_t)(*q++);
+        if (n == 1U && len < 0x80U)
+            return false;
     }
     if ((size_t)(end - q) < len)
         return false;
@@ -528,6 +536,9 @@ ber_read_tlv_depth(
     if (q >= end || (size_t)(end - q) < 2U)
         return false;
     uint8_t tag = *q++;
+    /* Reject tag 0x00 (reserved for EOC) and multi-octet high-tag numbers. */
+    if (tag == 0x00U || (tag & 0x1fU) == 0x1fU)
+        return false;
     uint8_t lb = *q++;
 
     if (lb != 0x80U) {
@@ -920,37 +931,44 @@ kido_cs_parse_cms_certs(
 
     memset(out_chain, 0, sizeof(*out_chain));
 
-    /* ContentInfo { contentType OID, [0] EXPLICIT SignedData { version, digestAlgs, encapContent, [0] certs } } */
+    /* ContentInfo { contentType OID, [0] EXPLICIT SignedData { version, digestAlgs, encapContent, [0] certs, [1] crls?, signerInfos } } */
+    static const uint8_t oid_signed_data[9] = {
+        0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02
+    };
     const uint8_t *p = cms;
     const uint8_t *end = cms + cms_len;
     uint8_t tag = 0;
     const uint8_t *val = NULL;
     size_t len = 0;
 
+    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0x30U || p != end)
+        return false;
+    p = val;
+    end = val + len;
+
+    /* contentType MUST be id-signedData (1.2.840.113549.1.7.2) */
+    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0x06U ||
+        len != sizeof(oid_signed_data) || memcmp(val, oid_signed_data, sizeof(oid_signed_data)) != 0)
+        return false;
+    /* [0] EXPLICIT SignedData (must exhaust ContentInfo) */
+    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0xa0U || p != end)
+        return false;
+    p = val;
+    end = val + len;
+
+    /* SignedData SEQUENCE (must exhaust [0] EXPLICIT) */
+    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0x30U || p != end)
+        return false;
+    p = val;
+    end = val + len;
+
+    /* Mandatory fields: version (INTEGER), digestAlgorithms (SET), encapContentInfo (SEQUENCE) */
+    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0x02U)
+        return false;
+    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0x31U)
+        return false;
     if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0x30U)
         return false;
-    p = val;
-    end = val + len;
-
-    /* contentType OID */
-    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0x06U)
-        return false;
-    /* [0] EXPLICIT SignedData */
-    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0xa0U)
-        return false;
-    p = val;
-    end = val + len;
-
-    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0x30U)
-        return false;
-    p = val;
-    end = val + len;
-
-    /* Skip version, digestAlgorithms, encapContentInfo */
-    for (int skip = 0; skip < 3; skip++) {
-        if (!ber_read_tlv(&p, end, &tag, &val, &len))
-            return false;
-    }
 
     /* [0] IMPLICIT certificates */
     if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0xa0U)
@@ -961,15 +979,32 @@ kido_cs_parse_cms_certs(
 
     const uint8_t *cp = val;
     const uint8_t *cend = val + len;
-    while (cp < cend && raw_count < KIDO_CS_MAX_CERTS) {
+    while (cp < cend) {
+        if (raw_count >= KIDO_CS_MAX_CERTS)
+            return false;
         const uint8_t *cstart = cp;
-        if (!der_read_tlv(&cp, cend, &tag, &val, &len) || tag != 0x30U)
-            break;
-        if (parse_x509_cert(cstart, (size_t)(cp - cstart), hash_fn, &raw[raw_count]))
-            raw_count++;
+        uint8_t ctag = 0;
+        const uint8_t *cval = NULL;
+        size_t clen = 0;
+        /* Every certificate MUST be a strict DER SEQUENCE and parse cleanly. */
+        if (!der_read_tlv(&cp, cend, &ctag, &cval, &clen) || ctag != 0x30U)
+            return false;
+        if (!parse_x509_cert(cstart, (size_t)(cp - cstart), hash_fn, &raw[raw_count]))
+            return false;
+        raw_count++;
     }
 
-    if (raw_count == 0)
+    if (raw_count == 0 || cp != cend)
+        return false;
+
+    /* Optional [1] IMPLICIT crls, then mandatory signerInfos (SET), exhausting SignedData. */
+    if (!ber_read_tlv(&p, end, &tag, &val, &len))
+        return false;
+    if (tag == 0xa1U) {
+        if (!ber_read_tlv(&p, end, &tag, &val, &len))
+            return false;
+    }
+    if (tag != 0x31U || p != end)
         return false;
 
     /* Order chain from leaf ([0]) to root ([count-1]).

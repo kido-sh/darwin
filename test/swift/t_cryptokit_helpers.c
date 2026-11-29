@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Host ASan+UBSan regression test for CryptoKit C cryptographic helpers
- * (CommonCrypto SHA-256 and NIST P-256 EC/ECDSA).
+ * (CommonCrypto SHA-256, constant-time compare, zeroization, and NIST P-256).
  */
 #include "cryptokit_shim.h"
 
@@ -13,6 +13,33 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+
+static void
+test_ct_equal_and_zeroize(void)
+{
+    uint8_t a[32], b[32];
+    for (size_t i = 0; i < sizeof(a); i++) {
+        a[i] = (uint8_t)(i + 1U);
+        b[i] = (uint8_t)(i + 1U);
+    }
+    assert(kido_ck_ct_equal(a, b, sizeof(a)));
+    assert(kido_ck_ct_equal(NULL, NULL, 0));
+    assert(!kido_ck_ct_equal(NULL, b, sizeof(b)));
+    assert(!kido_ck_ct_equal(a, NULL, sizeof(a)));
+
+    b[0] ^= 0x01U;
+    assert(!kido_ck_ct_equal(a, b, sizeof(a)));
+    b[0] ^= 0x01U;
+    b[31] ^= 0x80U;
+    assert(!kido_ck_ct_equal(a, b, sizeof(a)));
+
+    kido_ck_zeroize(a, sizeof(a));
+    for (size_t i = 0; i < sizeof(a); i++)
+        assert(a[i] == 0);
+    kido_ck_zeroize(NULL, 16);
+
+    printf("PASS constant-time compare and zeroize\n");
+}
 
 static void
 test_sha256_vectors(void)
@@ -29,7 +56,7 @@ test_sha256_vectors(void)
     };
     kido_ck_sha256_init(ctx);
     kido_ck_sha256_final(ctx, out1);
-    assert(memcmp(out1, exp_empty, 32) == 0);
+    assert(kido_ck_ct_equal(out1, exp_empty, 32));
 
     /* Non-destructive finalize: updating after finalize must hash "abc" accurately. */
     static const uint8_t exp_abc[32] = {
@@ -43,8 +70,8 @@ test_sha256_vectors(void)
     kido_ck_sha256_update(ctx, "bc", 2);
     kido_ck_sha256_final(ctx, out1);
     kido_ck_sha256_final(ctx, out2);
-    assert(memcmp(out1, exp_abc, 32) == 0);
-    assert(memcmp(out2, exp_abc, 32) == 0);
+    assert(kido_ck_ct_equal(out1, exp_abc, 32));
+    assert(kido_ck_ct_equal(out2, exp_abc, 32));
 
     printf("PASS SHA-256 FIPS 180-4 vectors + non-destructive finalize\n");
 }
@@ -60,13 +87,25 @@ test_p256_sign_verify(void)
     memset(ones, 0xFF, sizeof(ones));
     assert(kido_ck_p256_validate_priv(ones) != 0);
 
+    /* compactRepresentable=true MUST always produce a public key with even Y. */
+    for (int iter = 0; iter < 16; iter++) {
+        uint8_t cpriv[32];
+        uint8_t cx963[65];
+        assert(kido_ck_p256_generate_priv(true, cpriv) == 0);
+        assert(kido_ck_p256_validate_priv(cpriv) == 0);
+        assert(kido_ck_p256_pub_x963(cpriv, cx963) == 0);
+        assert(cx963[0] == 0x04U);
+        /* Uncompressed x963 = 0x04 || X(32) || Y(32); even Y means LSB of Y (cx963[64]) is 0. */
+        assert((cx963[64] & 1U) == 0U);
+    }
+
     uint8_t priv[32];
-    assert(kido_ck_p256_generate_priv(priv) == 0);
+    assert(kido_ck_p256_generate_priv(false, priv) == 0);
     assert(kido_ck_p256_validate_priv(priv) == 0);
 
     uint8_t x963[65];
     assert(kido_ck_p256_pub_x963(priv, x963) == 0);
-    assert(x963[0] == 0x04);
+    assert(x963[0] == 0x04U);
 
     uint8_t spki[128];
     size_t spki_len = 0;
@@ -95,12 +134,13 @@ test_p256_sign_verify(void)
     assert(ECDSA_verify(0, digest, 32, sig_der, (int)sig_len, pub_ec) != 1);
     EC_KEY_free(pub_ec);
 
-    printf("PASS P-256 keygen, validation, x963, SPKI DER, and ECDSA sign/verify\n");
+    printf("PASS P-256 keygen (compact+non-compact), x963, SPKI DER, and ECDSA sign/verify\n");
 }
 
 int
 main(void)
 {
+    test_ct_equal_and_zeroize();
     test_sha256_vectors();
     test_p256_sign_verify();
     printf("ALL CryptoKit helper tests PASSED\n");

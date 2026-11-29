@@ -62,6 +62,7 @@ stdenv.mkDerivation {
 
   meta = with lib; {
     description = "Clean-room Darwin libcompression.dylib backed by zlib and liblzma";
+    license = licenses.asl20;
     platforms = platforms.unix;
   };
 }

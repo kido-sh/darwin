@@ -79,10 +79,12 @@ encode_raw_zlib(uint8_t *dst, size_t dst_size, const uint8_t *src, size_t src_si
             strm.avail_out = (uInt)chunk;
         }
 
+        uInt in_before = strm.avail_in;
         uInt out_before = strm.avail_out;
         int flush = (in_off >= src_size) ? Z_FINISH : Z_NO_FLUSH;
         ret = deflate(&strm, flush);
         out_off += (size_t)(out_before - strm.avail_out);
+        int made_progress = (strm.avail_in != in_before) || (strm.avail_out != out_before);
 
         if (ret == Z_STREAM_END)
             break;
@@ -90,7 +92,7 @@ encode_raw_zlib(uint8_t *dst, size_t dst_size, const uint8_t *src, size_t src_si
             deflateEnd(&strm);
             return 0;
         }
-        if (ret == Z_BUF_ERROR && strm.avail_out == 0 && out_off >= dst_size) {
+        if (ret == Z_BUF_ERROR && !made_progress) {
             deflateEnd(&strm);
             return 0;
         }
@@ -135,15 +137,17 @@ decode_raw_zlib(uint8_t *dst, size_t dst_size, const uint8_t *src, size_t src_si
             strm.avail_out = (uInt)chunk;
         }
 
+        uInt in_before = strm.avail_in;
         uInt out_before = strm.avail_out;
         ret = inflate(&strm, Z_NO_FLUSH);
         out_off += (size_t)(out_before - strm.avail_out);
+        int made_progress = (strm.avail_in != in_before) || (strm.avail_out != out_before);
 
         if (ret == Z_STREAM_END)
             break;
-        if (ret == Z_BUF_ERROR && in_off >= src_size && strm.avail_in == 0 && strm.avail_out > 0) {
+        if (ret == Z_BUF_ERROR && !made_progress) {
             inflateEnd(&strm);
-            return 0;
+            return (out_off >= dst_size) ? dst_size : 0;
         }
         if (ret != Z_OK && ret != Z_BUF_ERROR) {
             inflateEnd(&strm);

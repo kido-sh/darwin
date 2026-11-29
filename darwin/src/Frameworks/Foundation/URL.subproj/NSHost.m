@@ -77,6 +77,16 @@
     return self;
 }
 
+- (instancetype)_initWithFallbackName:(NSString *)name {
+    self = [super init];
+    if (self == nil) {
+        return nil;
+    }
+    _names = [[NSArray alloc] initWithObjects:name, nil];
+    _addresses = [[NSArray alloc] init];
+    return self;
+}
+
 + (NSHost *)currentHost {
     char hostname[256];
 
@@ -84,7 +94,13 @@
         return nil;
     }
     hostname[sizeof(hostname) - 1] = '\0';
-    return [self hostWithName:[NSString stringWithUTF8String:hostname]];
+    NSString *hostName = [NSString stringWithUTF8String:hostname];
+    NSHost *host = [self hostWithName:hostName];
+    if (host != nil) {
+        return host;
+    }
+    /* Offline fallback when hostname does not resolve through DNS or /etc/hosts. */
+    return [[[self alloc] _initWithFallbackName:hostName] autorelease];
 }
 
 + (NSHost *)hostWithName:(NSString *)name {

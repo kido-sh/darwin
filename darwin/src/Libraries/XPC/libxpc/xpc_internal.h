@@ -51,6 +51,8 @@ struct xpc_dict_pair;
 
 TAILQ_HEAD(xpc_dict_head, xpc_dict_pair);
 TAILQ_HEAD(xpc_array_head, xpc_object);
+struct xpc_pending_call;
+TAILQ_HEAD(xpc_pending_head, xpc_pending_call);
 
 typedef union {
 	struct xpc_dict_head dict;
@@ -140,7 +142,7 @@ struct xpc_connection {
 	au_asid_t		xc_remote_asid;
 	audit_token_t		xc_remote_audit_token;
 	pthread_mutex_t		xc_lock;
-	TAILQ_HEAD(, xpc_pending_call) xc_pending;
+	struct xpc_pending_head	xc_pending;
 	TAILQ_HEAD(, xpc_connection) xc_peers;
 	TAILQ_ENTRY(xpc_connection) xc_link;
 };
@@ -177,6 +179,7 @@ __private_extern__ const char *_xpc_get_type_name(xpc_object_t obj);
 __private_extern__ nvlist_t *xpc2nv(struct xpc_object *xo, int64_t (^port_serializer)(mach_port_t port));
 __private_extern__ struct xpc_object *nv2xpc(const nvlist_t *nv, mach_port_t (^port_deserializer)(int64_t port_id));
 __private_extern__ void xpc_object_destroy(struct xpc_object *xo);
+__private_extern__ int _xpc_retain_send_right(mach_port_t *port);
 __private_extern__ int xpc_pipe_send(xpc_object_t obj, mach_port_t dst,
     mach_port_t local, uint64_t id);
 __private_extern__ int xpc_pipe_receive(mach_port_t local, mach_port_t *remote,

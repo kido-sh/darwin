@@ -65,6 +65,7 @@ struct xpc_port_set {
 	mach_port_t *buffer;
 	int64_t buffer_size;
 	int64_t port_count;
+	int error;
 };
 
 static void xpc_copy_description_level(xpc_object_t obj, struct sbuf *sbuf, int level);
@@ -113,6 +114,17 @@ xpc_object_destroy(struct xpc_object *xo)
 
 	if (xo->xo_xpc_type == XPC_TYPE_DATA)
 		free((void *)xo->xo_u.ptr);
+
+	if ((xo->xo_xpc_type == XPC_TYPE_ENDPOINT || xo->xo_xpc_type == XPC_TYPE_FD) &&
+	    MACH_PORT_VALID(xo->xo_port)) {
+		(void)mach_port_deallocate(mach_task_self(), xo->xo_port);
+		xo->xo_port = MACH_PORT_NULL;
+	}
+
+	if (MACH_PORT_VALID(xo->xo_rport)) {
+		(void)mach_port_deallocate(mach_task_self(), xo->xo_rport);
+		xo->xo_rport = MACH_PORT_NULL;
+	}
 
 	if (xo->xo_audit_token != NULL)
 		free(xo->xo_audit_token);
@@ -232,26 +244,89 @@ extern kern_return_t
 mach_msg_send(mach_msg_header_t *header);
 
 /*
- * Acquire one send right to move in an OOL ports descriptor. Fileports and
- * forwarded endpoints only hold a send right (no receive right), so bump the
- * existing send right with mach_port_mod_refs instead of MAKE_SEND.
+ * Acquire one send right without aborting on dead names or peer death races.
+ * Fileports and forwarded endpoints only hold a send right, so bump via
+ * mach_port_mod_refs instead of MAKE_SEND when a send right already exists.
  */
-static void
-xpc_prepare_send_right(mach_port_t port)
+__private_extern__ int
+_xpc_retain_send_right(mach_port_t *port)
 {
 	mach_port_type_t ptype = 0;
 	kern_return_t kr;
 
-	(void)mach_port_type(mach_task_self(), port, &ptype);
-	if (ptype & MACH_PORT_TYPE_SEND) {
-		kr = mach_port_mod_refs(mach_task_self(), port,
-		    MACH_PORT_RIGHT_SEND, 1);
-		xpc_assert(kr == KERN_SUCCESS, "mach_port_mod_refs() failed");
-	} else {
-		kr = mach_port_insert_right(mach_task_self(), port, port,
-		    MACH_MSG_TYPE_MAKE_SEND);
-		xpc_assert(kr == KERN_SUCCESS, "mach_port_insert_right() failed");
+	if (port == NULL || !MACH_PORT_VALID(*port))
+		return (0);
+
+	kr = mach_port_type(mach_task_self(), *port, &ptype);
+	if (kr != KERN_SUCCESS) {
+		*port = MACH_PORT_DEAD;
+		return (EPIPE);
 	}
+	if (ptype & MACH_PORT_TYPE_DEAD_NAME) {
+		*port = MACH_PORT_DEAD;
+		return (0);
+	}
+	if (ptype & MACH_PORT_TYPE_SEND) {
+		kr = mach_port_mod_refs(mach_task_self(), *port,
+		    MACH_PORT_RIGHT_SEND, 1);
+		if (kr == KERN_INVALID_RIGHT || kr == KERN_INVALID_NAME) {
+			*port = MACH_PORT_DEAD;
+			return (0);
+		}
+		return (kr == KERN_SUCCESS) ? 0 : EPIPE;
+	}
+	if (ptype & MACH_PORT_TYPE_RECEIVE) {
+		kr = mach_port_insert_right(mach_task_self(), *port, *port,
+		    MACH_MSG_TYPE_MAKE_SEND);
+		if (kr == KERN_INVALID_RIGHT || kr == KERN_INVALID_NAME) {
+			*port = MACH_PORT_DEAD;
+			return (0);
+		}
+		return (kr == KERN_SUCCESS) ? 0 : EPIPE;
+	}
+	*port = MACH_PORT_DEAD;
+	return (EPIPE);
+}
+
+static void
+xpc_port_set_release_rights(struct xpc_port_set *ps)
+{
+	if (ps->buffer == NULL)
+		return;
+	for (int64_t i = 0; i < ps->port_count; i++) {
+		if (MACH_PORT_VALID(ps->buffer[i]))
+			(void)mach_port_deallocate(mach_task_self(), ps->buffer[i]);
+	}
+	ps->port_count = 0;
+}
+
+static int64_t
+xpc_port_set_append(struct xpc_port_set *ps, mach_port_t port)
+{
+	if (ps->error != 0)
+		return (-1);
+	if (ps->port_count >= ps->buffer_size) {
+		int64_t new_size = ps->buffer_size * 2;
+		mach_port_t *new_buf = realloc(ps->buffer,
+		    (size_t)new_size * sizeof(mach_port_t));
+		if (new_buf == NULL) {
+			ps->error = ENOMEM;
+			return (-1);
+		}
+		ps->buffer = new_buf;
+		ps->buffer_size = new_size;
+	}
+
+	mach_port_t send_port = port;
+	int perr = _xpc_retain_send_right(&send_port);
+	if (perr != 0) {
+		ps->error = perr;
+		return (-1);
+	}
+
+	int64_t port_index = ps->port_count++;
+	ps->buffer[port_index] = send_port;
+	return (port_index);
 }
 
 int
@@ -261,59 +336,63 @@ xpc_pipe_routine_reply(xpc_object_t xobj)
 
 	struct xpc_object *xo;
 	size_t size, msg_size;
-	struct xpc_message *message;
+	struct xpc_message *message = NULL;
+	void *packed = NULL;
+	nvlist_t *nvlist = NULL;
 	kern_return_t kr;
-	int err;
-
-	__block struct xpc_port_set port_set;
-	port_set.buffer = calloc(16, sizeof(mach_port_t));
-	port_set.buffer_size = 16;
-	port_set.port_count = 0;
+	int err = 0;
 
 	xo = xobj;
 	xpc_assert(xo->xo_xpc_type == XPC_TYPE_DICTIONARY, "xpc_object_t not of %s type", "dictionary");
 
-	nvlist_t *nvlist = xpc2nv(xobj, ^(mach_port_t port) {
-		int64_t port_index = port_set.port_count++;
+	if (!MACH_PORT_VALID(xo->xo_rport) || xo->xo_seqid == 0)
+		return (EINVAL);
 
-		if (port_index >= port_set.buffer_size) {
-			port_set.buffer_size *= 2;
-			port_set.buffer = realloc(port_set.buffer, port_set.buffer_size * sizeof(mach_port_t));
-		}
+	__block struct xpc_port_set port_set;
+	port_set.buffer = calloc(16, sizeof(mach_port_t));
+	if (port_set.buffer == NULL)
+		return (ENOMEM);
+	port_set.buffer_size = 16;
+	port_set.port_count = 0;
+	port_set.error = 0;
 
-		xpc_prepare_send_right(port);
-		port_set.buffer[port_index] = port;
-		return port_index;
+	nvlist = xpc2nv(xobj, ^(mach_port_t port) {
+		return xpc_port_set_append(&port_set, port);
 	});
 
-	if (nvlist == NULL)
-		return (EINVAL);
+	if (nvlist == NULL || port_set.error != 0 || nvlist_error(nvlist) != 0) {
+		err = port_set.error ? port_set.error : EINVAL;
+		xpc_port_set_release_rights(&port_set);
+		goto out;
+	}
 	size = nvlist_size(nvlist);
 	msg_size = __DARWIN_ALIGN(sizeof(struct xpc_message));
-	if ((message = calloc(msg_size, 1)) == NULL)
-		return (ENOMEM);
+	if ((message = calloc(msg_size, 1)) == NULL) {
+		err = ENOMEM;
+		xpc_port_set_release_rights(&port_set);
+		goto out;
+	}
 
-	void *packed = nvlist_pack_buffer(nvlist, NULL, &size);
+	packed = nvlist_pack_buffer(nvlist, NULL, &size);
 	if (packed == NULL) {
 		debugf("Could not pack XPC message for transport");
-		free(message);
-		nvlist_destroy(nvlist);
-		return EINVAL;
+		err = EINVAL;
+		xpc_port_set_release_rights(&port_set);
+		goto out;
 	}
 
 	mach_port_t rport = xo->xo_rport;
 	mach_port_type_t rtype = 0;
-	xpc_assert(rport != MACH_PORT_NULL, "reply dictionary has no remote port");
 	/* xpc_pipe_routine sends a send-once reply right; older clients a send right. */
 	(void)mach_port_type(mach_task_self(), rport, &rtype);
+	bool is_send_once = (rtype & MACH_PORT_TYPE_SEND_ONCE) != 0;
 	message->header.msgh_size = (mach_msg_size_t)msg_size;
-	message->header.msgh_bits = MACH_MSGH_BITS((rtype & MACH_PORT_TYPE_SEND_ONCE) ?
+	message->header.msgh_bits = MACH_MSGH_BITS(is_send_once ?
 	    MACH_MSG_TYPE_MOVE_SEND_ONCE : MACH_MSG_TYPE_COPY_SEND,
 	    MACH_MSG_TYPE_MAKE_SEND) | MACH_MSGH_BITS_COMPLEX;
 	message->header.msgh_remote_port = rport;
 	message->header.msgh_local_port = MACH_PORT_NULL;
 	message->id = xo->xo_seqid;
-	xpc_assert(message->id != 0, "reply dictionary has no sequence number");
 
 	/* Designated: on LP64 size/count follow the bitfields, not the address. */
 	const mach_msg_ool_descriptor_t ool_data = {
@@ -345,13 +424,20 @@ xpc_pipe_routine_reply(xpc_object_t xobj)
 			    kr, message->header.msgh_bits, message->header.msgh_remote_port);
 			close(fd);
 		}
+		xpc_port_set_release_rights(&port_set);
 		err = (kr == KERN_INVALID_TASK || kr == MACH_SEND_INVALID_DEST) ? EPIPE : EINVAL;
-	} else
+	} else {
+		if (is_send_once)
+			xo->xo_rport = MACH_PORT_NULL;
 		err = 0;
+	}
+
+out:
 	free(message);
 	free(packed);
 	free(port_set.buffer);
-	nvlist_destroy(nvlist);
+	if (nvlist != NULL)
+		nvlist_destroy(nvlist);
 	return (err);
 }
 
@@ -369,43 +455,48 @@ xpc_pipe_send_local(xpc_object_t xobj, mach_port_t dst, mach_port_t local,
 {
 	struct xpc_object *xo;
 	size_t size, msg_size;
-	struct xpc_message *message;
+	struct xpc_message *message = NULL;
+	void *packed = NULL;
+	nvlist_t *nvl = NULL;
 	kern_return_t kr;
-	int err;
-
-	__block struct xpc_port_set port_set;
-	port_set.buffer = calloc(16, sizeof(mach_port_t));
-	port_set.buffer_size = 16;
-	port_set.port_count = 0;
+	int err = 0;
 
 	xo = xobj;
 	xpc_assert(xo->xo_xpc_type == XPC_TYPE_DICTIONARY, "xpc_object_t not of %s type", "dictionary");
 
-	nvlist_t *nvl = xpc2nv(xobj, ^(mach_port_t port) {
-		int64_t port_index = port_set.port_count++;
+	__block struct xpc_port_set port_set;
+	port_set.buffer = calloc(16, sizeof(mach_port_t));
+	if (port_set.buffer == NULL)
+		return (ENOMEM);
+	port_set.buffer_size = 16;
+	port_set.port_count = 0;
+	port_set.error = 0;
 
-		if (port_index >= port_set.buffer_size) {
-			port_set.buffer_size *= 2;
-			port_set.buffer = realloc(port_set.buffer, port_set.buffer_size * sizeof(mach_port_t));
-		}
-
-		xpc_prepare_send_right(port);
-		port_set.buffer[port_index] = port;
-		return port_index;
+	nvl = xpc2nv(xobj, ^(mach_port_t port) {
+		return xpc_port_set_append(&port_set, port);
 	});
+
+	if (nvl == NULL || port_set.error != 0 || nvlist_error(nvl) != 0) {
+		err = port_set.error ? port_set.error : EINVAL;
+		xpc_port_set_release_rights(&port_set);
+		goto out;
+	}
 
 	size = nvlist_size(nvl);
 
 	msg_size = __DARWIN_ALIGN(sizeof(struct xpc_message));
-	if ((message = calloc(msg_size, 1)) == NULL)
-		return (ENOMEM);
+	if ((message = calloc(msg_size, 1)) == NULL) {
+		err = ENOMEM;
+		xpc_port_set_release_rights(&port_set);
+		goto out;
+	}
 
-	void *packed = nvlist_pack_buffer(nvl, NULL, &size);
+	packed = nvlist_pack_buffer(nvl, NULL, &size);
 	if (packed == NULL) {
 		debugf("Could not pack XPC message for transport");
-		free(message);
-		nvlist_destroy(nvl);
-		return (EINVAL);
+		err = EINVAL;
+		xpc_port_set_release_rights(&port_set);
+		goto out;
 	}
 
 	message->header.msgh_size = (mach_msg_size_t)msg_size;
@@ -440,14 +531,19 @@ xpc_pipe_send_local(xpc_object_t xobj, mach_port_t dst, mach_port_t local,
 	kr = mach_msg_send(&message->header);
 	if (kr != KERN_SUCCESS) {
 		debugf("mach_msg_send() failed, kr=0x%X", kr);
+		xpc_port_set_release_rights(&port_set);
 		/* The service died or the port was never valid: callers retry on EPIPE. */
 		err = (kr == KERN_INVALID_TASK || kr == MACH_SEND_INVALID_DEST) ? EPIPE : EINVAL;
-	} else
+	} else {
 		err = 0;
+	}
+
+out:
 	free(packed);
 	free(message);
 	free(port_set.buffer);
-	nvlist_destroy(nvl);
+	if (nvl != NULL)
+		nvlist_destroy(nvl);
 	return (err);
 }
 
@@ -642,7 +738,7 @@ xpc_pipe_try_receive(mach_port_t portset, xpc_object_t *requestobj, mach_port_t 
 
 
 static xpc_object_t
-xpc_copy_depth(xpc_object_t obj, int depth)
+xpc_copy_depth(xpc_object_t obj, const void **ancestors, int depth)
 {
 	struct xpc_object *xo;
 	xpc_type_t type;
@@ -654,33 +750,59 @@ xpc_copy_depth(xpc_object_t obj, int depth)
 	type = xo->xo_xpc_type;
 
 	if (type == XPC_TYPE_DICTIONARY) {
+		for (int i = 0; i < depth; i++) {
+			if (ancestors[i] == obj)
+				return (NULL);
+		}
+		ancestors[depth] = obj;
 		xpc_object_t copy = xpc_dictionary_create(NULL, NULL, 0);
 		if (copy == NULL)
 			return (NULL);
+		__block bool failed = false;
 		xpc_dictionary_apply(obj, ^(const char *k, xpc_object_t v) {
-			xpc_object_t vc = xpc_copy_depth(v, depth + 1);
-			if (vc != NULL) {
-				xpc_dictionary_set_value(copy, k, vc);
-				xpc_release(vc);
+			xpc_object_t vc = xpc_copy_depth(v, ancestors, depth + 1);
+			if (vc == NULL) {
+				failed = true;
+				return ((bool)false);
 			}
+			xpc_dictionary_set_value(copy, k, vc);
+			xpc_release(vc);
 			return ((bool)true);
 		});
+		if (failed) {
+			xpc_release(copy);
+			return (NULL);
+		}
 		return (copy);
 	}
 	if (type == XPC_TYPE_ARRAY) {
+		for (int i = 0; i < depth; i++) {
+			if (ancestors[i] == obj)
+				return (NULL);
+		}
+		ancestors[depth] = obj;
 		xpc_object_t copy = xpc_array_create(NULL, 0);
 		if (copy == NULL)
 			return (NULL);
+		__block bool failed = false;
 		xpc_array_apply(obj, ^(size_t idx __unused, xpc_object_t v) {
-			xpc_object_t vc = xpc_copy_depth(v, depth + 1);
-			if (vc != NULL) {
-				xpc_array_append_value(copy, vc);
-				xpc_release(vc);
+			xpc_object_t vc = xpc_copy_depth(v, ancestors, depth + 1);
+			if (vc == NULL) {
+				failed = true;
+				return ((bool)false);
 			}
+			xpc_array_append_value(copy, vc);
+			xpc_release(vc);
 			return ((bool)true);
 		});
+		if (failed) {
+			xpc_release(copy);
+			return (NULL);
+		}
 		return (copy);
 	}
+	if (type == XPC_TYPE_ERROR)
+		return (xpc_retain(obj));
 	if (type == XPC_TYPE_NULL)
 		return (xpc_null_create());
 	if (type == XPC_TYPE_BOOL)
@@ -711,10 +833,12 @@ xpc_copy_depth(xpc_object_t obj, int depth)
 	if (type == XPC_TYPE_ENDPOINT) {
 		xpc_u val;
 		val.port = xo->xo_port;
-		if (MACH_PORT_VALID(val.port))
-			(void)mach_port_mod_refs(mach_task_self(), val.port,
-			    MACH_PORT_RIGHT_SEND, 1);
-		return (_xpc_prim_create(XPC_TYPE_ENDPOINT, val, 0));
+		if (_xpc_retain_send_right(&val.port) != 0)
+			return (NULL);
+		struct xpc_object *ep = _xpc_prim_create(XPC_TYPE_ENDPOINT, val, 0);
+		if (ep == NULL && MACH_PORT_VALID(val.port))
+			(void)mach_port_deallocate(mach_task_self(), val.port);
+		return (ep);
 	}
 	return (NULL);
 }
@@ -722,7 +846,8 @@ xpc_copy_depth(xpc_object_t obj, int depth)
 xpc_object_t
 xpc_copy(xpc_object_t obj)
 {
-	return (xpc_copy_depth(obj, 0));
+	const void *ancestors[65];
+	return (xpc_copy_depth(obj, ancestors, 0));
 }
 
 int

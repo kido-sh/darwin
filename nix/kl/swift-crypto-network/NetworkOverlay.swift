@@ -10,6 +10,24 @@ import Darwin
 import Foundation
 import KidoNetworkShim
 
+private final class _NWLock {
+  private let handle: UnsafeMutableRawPointer
+
+  init() {
+    self.handle = kido_nw_lock_create()
+  }
+
+  deinit {
+    kido_nw_lock_destroy(handle)
+  }
+
+  func withLock<R>(_ body: () -> R) -> R {
+    kido_nw_lock_lock(handle)
+    defer { kido_nw_lock_unlock(handle) }
+    return body()
+  }
+}
+
 public enum NWError: Error, Equatable {
   case posix(POSIXErrorCode)
   case dns(Int32)
@@ -145,6 +163,7 @@ public enum NWEndpoint: Equatable, Hashable {
     }
 
     public init?(rawValue: UInt16) {
+      guard rawValue != 0 else { return nil }
       self.rawValue = rawValue
     }
 
@@ -204,27 +223,38 @@ public struct NWPath: Equatable {
 }
 
 public final class NWPathMonitor {
-  public var pathUpdateHandler: ((NWPath) -> Void)?
-  private var isCancelled = false
+  private let _lock = _NWLock()
+  private var _pathUpdateHandler: ((NWPath) -> Void)? = nil
+  private var _isCancelled = false
+
+  public var pathUpdateHandler: ((NWPath) -> Void)? {
+    get { _lock.withLock { _pathUpdateHandler } }
+    set { _lock.withLock { _pathUpdateHandler = newValue } }
+  }
 
   public init() {}
 
   public func start(queue: OS_dispatch_queue) {
-    let handler = pathUpdateHandler
+    let shouldDispatch = _lock.withLock { !_isCancelled }
+    guard shouldDispatch else { return }
     let path = NWPath(
       status: .satisfied,
       availableInterfaces: [NWInterface(name: "lo0", type: .loopback, index: 1)]
     )
     kido_nw_dispatch_async(queue) {
-      if !self.isCancelled {
-        handler?(path)
+      let handler: ((NWPath) -> Void)? = self._lock.withLock {
+        self._isCancelled ? nil : self._pathUpdateHandler
       }
+      handler?(path)
     }
   }
 
   public func cancel() {
-    isCancelled = true
-    pathUpdateHandler = nil
+    _lock.withLock {
+      guard !_isCancelled else { return }
+      _isCancelled = true
+      _pathUpdateHandler = nil
+    }
   }
 }
 
@@ -311,7 +341,7 @@ public final class NWParameters {
 }
 
 public final class NWConnection {
-  public enum State {
+  public enum State: Equatable {
     case setup
     case waiting(NWError)
     case preparing
@@ -331,11 +361,21 @@ public final class NWConnection {
   }
 
   public let endpoint: NWEndpoint
-  public var stateUpdateHandler: ((State) -> Void)?
-  public var currentPath: NWPath? = nil
+  private let _lock = _NWLock()
+  private var _stateUpdateHandler: ((State) -> Void)? = nil
+  private var _currentPath: NWPath? = nil
+  private var _queue: OS_dispatch_queue? = nil
+  private var _isCancelled = false
 
-  private var queue: OS_dispatch_queue? = nil
-  private var isCancelled = false
+  public var stateUpdateHandler: ((State) -> Void)? {
+    get { _lock.withLock { _stateUpdateHandler } }
+    set { _lock.withLock { _stateUpdateHandler = newValue } }
+  }
+
+  public var currentPath: NWPath? {
+    get { _lock.withLock { _currentPath } }
+    set { _lock.withLock { _currentPath = newValue } }
+  }
 
   public init(to endpoint: NWEndpoint, using parameters: NWParameters) {
     _ = parameters
@@ -351,22 +391,32 @@ public final class NWConnection {
   }
 
   public func start(queue: OS_dispatch_queue) {
-    self.queue = queue
-    let handler = stateUpdateHandler
+    let shouldStart = _lock.withLock { () -> Bool in
+      guard !_isCancelled else { return false }
+      _queue = queue
+      return true
+    }
+    guard shouldStart else { return }
     kido_nw_dispatch_async(queue) {
-      if !self.isCancelled {
-        handler?(.failed(.posix(.ECONNREFUSED)))
+      let handler: ((State) -> Void)? = self._lock.withLock {
+        self._isCancelled ? nil : self._stateUpdateHandler
       }
+      handler?(.failed(.posix(.ECONNREFUSED)))
     }
   }
 
   public func cancel() {
-    isCancelled = true
-    let handler = stateUpdateHandler
-    stateUpdateHandler = nil
-    if let q = queue {
+    let (handler, q): (((State) -> Void)?, OS_dispatch_queue?) = _lock.withLock {
+      guard !_isCancelled else { return (nil, nil) }
+      _isCancelled = true
+      let h = _stateUpdateHandler
+      let queue = _queue
+      _stateUpdateHandler = nil
+      return (h, queue)
+    }
+    if let q = q, let handler = handler {
       kido_nw_dispatch_async(q) {
-        handler?(.cancelled)
+        handler(.cancelled)
       }
     }
   }
@@ -385,7 +435,8 @@ public final class NWConnection {
     _ = contentContext
     _ = isComplete
     if case let .contentProcessed(cb) = completion {
-      if let q = queue {
+      let q = _lock.withLock { _queue }
+      if let q = q {
         kido_nw_dispatch_async(q) {
           cb(.posix(.ENOTCONN))
         }
@@ -402,7 +453,8 @@ public final class NWConnection {
   ) {
     _ = minimumIncompleteLength
     _ = maximumLength
-    if let q = queue {
+    let q = _lock.withLock { _queue }
+    if let q = q {
       kido_nw_dispatch_async(q) {
         completion(nil, nil, true, .posix(.ENOTCONN))
       }
@@ -418,7 +470,7 @@ public final class NWConnection {
 }
 
 public final class NWListener {
-  public enum State {
+  public enum State: Equatable {
     case setup
     case waiting(NWError)
     case ready
@@ -445,44 +497,74 @@ public final class NWListener {
     }
   }
 
-  public var stateUpdateHandler: ((State) -> Void)?
-  public var newConnectionHandler: ((NWConnection) -> Void)?
-  public var service: Service? = nil
-  public var port: NWEndpoint.Port?
+  private let _lock = _NWLock()
+  private var _stateUpdateHandler: ((State) -> Void)? = nil
+  private var _newConnectionHandler: ((NWConnection) -> Void)? = nil
+  private var _service: Service? = nil
+  private var _port: NWEndpoint.Port?
+  private var _queue: OS_dispatch_queue? = nil
+  private var _isCancelled = false
 
-  private var queue: OS_dispatch_queue? = nil
-  private var isCancelled = false
+  public var stateUpdateHandler: ((State) -> Void)? {
+    get { _lock.withLock { _stateUpdateHandler } }
+    set { _lock.withLock { _stateUpdateHandler = newValue } }
+  }
+
+  public var newConnectionHandler: ((NWConnection) -> Void)? {
+    get { _lock.withLock { _newConnectionHandler } }
+    set { _lock.withLock { _newConnectionHandler = newValue } }
+  }
+
+  public var service: Service? {
+    get { _lock.withLock { _service } }
+    set { _lock.withLock { _service = newValue } }
+  }
+
+  public var port: NWEndpoint.Port? {
+    get { _lock.withLock { _port } }
+    set { _lock.withLock { _port = newValue } }
+  }
 
   public init(using parameters: NWParameters, on port: NWEndpoint.Port = .any) throws {
     _ = parameters
-    self.port = port
+    self._port = port
   }
 
   public func start(queue: OS_dispatch_queue) {
-    self.queue = queue
-    let handler = stateUpdateHandler
+    let shouldStart = _lock.withLock { () -> Bool in
+      guard !_isCancelled else { return false }
+      _queue = queue
+      return true
+    }
+    guard shouldStart else { return }
     kido_nw_dispatch_async(queue) {
-      if !self.isCancelled {
-        handler?(.failed(.posix(.ENOSYS)))
+      let handler: ((State) -> Void)? = self._lock.withLock {
+        self._isCancelled ? nil : self._stateUpdateHandler
       }
+      handler?(.failed(.posix(.ENOSYS)))
     }
   }
 
   public func cancel() {
-    isCancelled = true
-    let handler = stateUpdateHandler
-    stateUpdateHandler = nil
-    newConnectionHandler = nil
-    if let q = queue {
+    let (handler, q): (((State) -> Void)?, OS_dispatch_queue?) = _lock.withLock {
+      guard !_isCancelled else { return (nil, nil) }
+      _isCancelled = true
+      let h = _stateUpdateHandler
+      let queue = _queue
+      _stateUpdateHandler = nil
+      _newConnectionHandler = nil
+      return (h, queue)
+    }
+    if let q = q, let handler = handler {
       kido_nw_dispatch_async(q) {
-        handler?(.cancelled)
+        handler(.cancelled)
       }
     }
   }
 }
 
 public final class NWBrowser {
-  public enum State {
+  public enum State: Equatable {
     case setup
     case ready
     case failed(NWError)
@@ -502,10 +584,23 @@ public final class NWBrowser {
     }
 
     public enum Change: Hashable {
+      public struct Flags: OptionSet, Hashable {
+        public let rawValue: UInt8
+
+        public init(rawValue: UInt8) {
+          self.rawValue = rawValue
+        }
+
+        public static let identical = Flags(rawValue: 0x01)
+        public static let metadataChanged = Flags(rawValue: 0x02)
+        public static let interfaceAdded = Flags(rawValue: 0x04)
+        public static let interfaceRemoved = Flags(rawValue: 0x08)
+      }
+
       case identical
       case added(Result)
       case removed(Result)
-      case changed(old: Result, new: Result, flags: Int)
+      case changed(old: Result, new: Result, flags: Flags)
     }
 
     public let endpoint: NWEndpoint
@@ -517,11 +612,21 @@ public final class NWBrowser {
     }
   }
 
-  public var stateUpdateHandler: ((State) -> Void)?
-  public var browseResultsChangedHandler: ((Set<Result>, Set<Result.Change>) -> Void)?
+  private let _lock = _NWLock()
+  private var _stateUpdateHandler: ((State) -> Void)? = nil
+  private var _browseResultsChangedHandler: ((Set<Result>, Set<Result.Change>) -> Void)? = nil
+  private var _queue: OS_dispatch_queue? = nil
+  private var _isCancelled = false
 
-  private var queue: OS_dispatch_queue? = nil
-  private var isCancelled = false
+  public var stateUpdateHandler: ((State) -> Void)? {
+    get { _lock.withLock { _stateUpdateHandler } }
+    set { _lock.withLock { _stateUpdateHandler = newValue } }
+  }
+
+  public var browseResultsChangedHandler: ((Set<Result>, Set<Result.Change>) -> Void)? {
+    get { _lock.withLock { _browseResultsChangedHandler } }
+    set { _lock.withLock { _browseResultsChangedHandler = newValue } }
+  }
 
   public init(for descriptor: Descriptor, using parameters: NWParameters) {
     _ = descriptor
@@ -529,23 +634,33 @@ public final class NWBrowser {
   }
 
   public func start(queue: OS_dispatch_queue) {
-    self.queue = queue
-    let handler = stateUpdateHandler
+    let shouldStart = _lock.withLock { () -> Bool in
+      guard !_isCancelled else { return false }
+      _queue = queue
+      return true
+    }
+    guard shouldStart else { return }
     kido_nw_dispatch_async(queue) {
-      if !self.isCancelled {
-        handler?(.failed(.posix(.ENOSYS)))
+      let handler: ((State) -> Void)? = self._lock.withLock {
+        self._isCancelled ? nil : self._stateUpdateHandler
       }
+      handler?(.failed(.posix(.ENOSYS)))
     }
   }
 
   public func cancel() {
-    isCancelled = true
-    let handler = stateUpdateHandler
-    stateUpdateHandler = nil
-    browseResultsChangedHandler = nil
-    if let q = queue {
+    let (handler, q): (((State) -> Void)?, OS_dispatch_queue?) = _lock.withLock {
+      guard !_isCancelled else { return (nil, nil) }
+      _isCancelled = true
+      let h = _stateUpdateHandler
+      let queue = _queue
+      _stateUpdateHandler = nil
+      _browseResultsChangedHandler = nil
+      return (h, queue)
+    }
+    if let q = q, let handler = handler {
       kido_nw_dispatch_async(q) {
-        handler?(.cancelled)
+        handler(.cancelled)
       }
     }
   }
