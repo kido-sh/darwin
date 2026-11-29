@@ -33,6 +33,18 @@ public struct ObjCBool: ExpressibleByBooleanLiteral, CustomStringConvertible {
   }
 }
 
+@_semantics("convertToObjectiveC")
+@inlinable
+public func _convertBoolToObjCBool(_ x: Bool) -> ObjCBool {
+  return ObjCBool(x)
+}
+
+@_semantics("convertFromObjectiveC")
+@inlinable
+public func _convertObjCBoolToBool(_ x: ObjCBool) -> Bool {
+  return x.boolValue
+}
+
 @frozen
 public struct Selector: ExpressibleByStringLiteral, Equatable, Hashable, CustomStringConvertible {
   @usableFromInline

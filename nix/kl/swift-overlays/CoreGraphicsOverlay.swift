@@ -34,6 +34,111 @@ public struct CGFloat: Sendable {
   public init(_ value: UInt) {
     self.native = Double(value)
   }
+
+  @inlinable
+  public init(_ value: CGFloat) {
+    self.native = value.native
+  }
+
+  @inlinable
+  public static var infinity: CGFloat {
+    return CGFloat(Double.infinity)
+  }
+
+  @inlinable
+  public static var greatestFiniteMagnitude: CGFloat {
+    return CGFloat(Double.greatestFiniteMagnitude)
+  }
+
+  @inlinable
+  public var isFinite: Bool {
+    return native.isFinite
+  }
+
+  @inlinable
+  public var isNaN: Bool {
+    return native.isNaN
+  }
+
+  @inlinable
+  public static prefix func - (x: CGFloat) -> CGFloat {
+    return CGFloat(-x.native)
+  }
+
+  @inlinable
+  public static func * (lhs: CGFloat, rhs: CGFloat) -> CGFloat {
+    return CGFloat(lhs.native * rhs.native)
+  }
+
+  @inlinable
+  public static func / (lhs: CGFloat, rhs: CGFloat) -> CGFloat {
+    return CGFloat(lhs.native / rhs.native)
+  }
+
+  @inlinable
+  public static func *= (lhs: inout CGFloat, rhs: CGFloat) {
+    lhs.native *= rhs.native
+  }
+
+  @inlinable
+  public static func /= (lhs: inout CGFloat, rhs: CGFloat) {
+    lhs.native /= rhs.native
+  }
+}
+
+extension CGFloat: AdditiveArithmetic {
+  @inlinable
+  public static var zero: CGFloat {
+    return CGFloat(0.0)
+  }
+
+  @inlinable
+  public static func + (lhs: CGFloat, rhs: CGFloat) -> CGFloat {
+    return CGFloat(lhs.native + rhs.native)
+  }
+
+  @inlinable
+  public static func - (lhs: CGFloat, rhs: CGFloat) -> CGFloat {
+    return CGFloat(lhs.native - rhs.native)
+  }
+
+  @inlinable
+  public static func += (lhs: inout CGFloat, rhs: CGFloat) {
+    lhs.native += rhs.native
+  }
+
+  @inlinable
+  public static func -= (lhs: inout CGFloat, rhs: CGFloat) {
+    lhs.native -= rhs.native
+  }
+}
+
+extension Double {
+  @inlinable
+  public init(_ value: CGFloat) {
+    self = value.native
+  }
+}
+
+extension CGPoint: Equatable {
+  @inlinable
+  public static func == (lhs: CGPoint, rhs: CGPoint) -> Bool {
+    return lhs.x == rhs.x && lhs.y == rhs.y
+  }
+}
+
+extension CGSize: Equatable {
+  @inlinable
+  public static func == (lhs: CGSize, rhs: CGSize) -> Bool {
+    return lhs.width == rhs.width && lhs.height == rhs.height
+  }
+}
+
+extension CGRect: Equatable {
+  @inlinable
+  public static func == (lhs: CGRect, rhs: CGRect) -> Bool {
+    return lhs.origin == rhs.origin && lhs.size == rhs.size
+  }
 }
 
 extension CGFloat: Equatable {

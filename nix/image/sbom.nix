@@ -483,6 +483,24 @@ let
       where = "/System/iOSSupport/usr/lib/swift/libswiftUIKit.dylib";
     }
     {
+      name = "libswiftAppKit";
+      version = inTreeVersion;
+      spdx = "Apache-2.0";
+      purpose = "LIBRARY";
+      downloadLocation = "https://github.com/kido-sh/darwin";
+      supplier = "Organization: The kido authors";
+      where = "/usr/lib/swift/libswiftAppKit.dylib";
+    }
+    {
+      name = "SwiftUI";
+      version = inTreeVersion;
+      spdx = "Apache-2.0";
+      purpose = "FRAMEWORK";
+      downloadLocation = "https://github.com/kido-sh/darwin";
+      supplier = "Organization: The kido authors";
+      where = "/System/Library/Frameworks/SwiftUI.framework, /System/iOSSupport/System/Library/Frameworks/SwiftUI.framework";
+    }
+    {
       name = "compat-stubs";
       version = inTreeVersion;
       spdx = "Apache-2.0";

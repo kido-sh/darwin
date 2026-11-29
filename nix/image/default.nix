@@ -191,8 +191,8 @@ EOF
   };
   # Desktop image layer: stacks Swift 5 runtime/overlays, HarfBuzz 15+ Slug,
   # SIL OFL 1.1 EN/ZH/JA fonts, IOSurface, Suisei, Yozora, SkyLight,
-  # CoreGraphics, CoreText, AppKit, Minato compositor, and Mio MCP server
-  # without bloating the slim base darwin:26.5 image.
+  # CoreGraphics, CoreText, AppKit, libswiftAppKit, SwiftUI, Minato compositor,
+  # and Mio MCP server without bloating the slim base darwin:26.5 image.
   desktopExtraPackages = swiftExtraPackages ++ [
     harfbuzzArm64Build
     desktopFontsBuild
@@ -205,6 +205,9 @@ EOF
     appKitArm64Build
     minatoArm64Build
     mioArm64Build
+  ] ++ pkgs.lib.optionals (kl != null) [
+    kl.arm64.libswiftAppKit
+    kl.arm64.swiftui
   ];
   desktopNotices = pkgs.runCommand "kido-desktop-notices" { } ''
     cp -a ${notices} $out

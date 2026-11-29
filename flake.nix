@@ -65,6 +65,8 @@
         uikit = darwin.uiKitArm64Build;
         combine = kl.arm64.combine;
         libswiftUIKit = kl.arm64.libswiftUIKit;
+        libswiftAppKit = kl.arm64.libswiftAppKit;
+        swiftui = kl.arm64.swiftui;
         arm64e-tests = darwin.arm64eTestsBuild;
         curl = darwin.curlArm64Build;
         libressl = darwin.libresslArm64eBuild;
