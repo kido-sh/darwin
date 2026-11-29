@@ -94,6 +94,8 @@ static void kak_draw_ct_text(CGContextRef ctx,
 
 - (void)dealloc
 {
+    if (_window)
+        [_window kidoWillRemoveView:self];
     if (_layer && [_layer isKindOfClass:[CAMetalLayer class]])
         [KidoAKMetalHost unbindLayer:(CAMetalLayer *)_layer];
     for (NSView *sub in _subviews) {
@@ -141,6 +143,9 @@ static void kak_draw_ct_text(CGContextRef ctx,
 
 - (void)kidoSetWindow:(NSWindow *)win
 {
+    NSWindow *oldWin = _window;
+    if (oldWin && oldWin != win)
+        [oldWin kidoWillRemoveView:self];
     _window = win;
     if (_layer && [_layer isKindOfClass:[CAMetalLayer class]]) {
         if (win)
@@ -317,6 +322,8 @@ static void kak_draw_ct_text(CGContextRef ctx,
         CGContextScaleCTM(ctx, 1.0, -1.0);
     }
 
+    NSGraphicsContext *prevGC = [NSGraphicsContext currentContext];
+    prevGC = prevGC ? KAK_RETAIN(prevGC) : nil;
     NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:[self isFlipped]];
     [NSGraphicsContext setCurrentContext:gc];
     [self drawRect:_bounds];
@@ -325,6 +332,8 @@ static void kak_draw_ct_text(CGContextRef ctx,
     for (NSView *sub in _subviews)
         [sub kidoDrawRecursiveInContext:ctx];
 
+    [NSGraphicsContext setCurrentContext:prevGC];
+    if (prevGC) KAK_RELEASE(prevGC);
     CGContextRestoreGState(ctx);
 }
 

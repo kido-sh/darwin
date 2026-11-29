@@ -46,6 +46,31 @@ static size_t gKctSearchDirCount = 0u;
 static kct_cached_face_t gKctFaces[32];
 static size_t gKctFaceCount = 0u;
 static uint32_t gKctNextFaceKey = 1u;
+static BOOL gKctSlotPathCached[KCT_SLOT_COUNT];
+static BOOL gKctSlotPathFound[KCT_SLOT_COUNT];
+static char gKctSlotPaths[KCT_SLOT_COUNT][512];
+static NSMutableDictionary *gKctSlotFontCache = nil;
+
+@interface NSObject (KidoCTBridgedFont)
+- (CTFontRef)kidoCTFontRef;
+@end
+
+KidoCTFont *KidoCTUnwrapFont(CTFontRef font)
+{
+    if (!font) return nil;
+    id obj = KCT_BRIDGE(id, font);
+    if ([obj isKindOfClass:[KidoCTFont class]])
+        return (KidoCTFont *)obj;
+    if ([obj respondsToSelector:@selector(kidoCTFontRef)]) {
+        CTFontRef inner = [obj kidoCTFontRef];
+        if (inner && inner != font) {
+            id innerObj = KCT_BRIDGE(id, inner);
+            if ([innerObj isKindOfClass:[KidoCTFont class]])
+                return (KidoCTFont *)innerObj;
+        }
+    }
+    return nil;
+}
 
 void KidoCTRegisterFontSearchDir(const char *dirPath)
 {
@@ -57,8 +82,11 @@ void KidoCTRegisterFontSearchDir(const char *dirPath)
             return;
         }
     }
-    if (gKctSearchDirCount < kKctMaxSearchDirs)
+    if (gKctSearchDirCount < kKctMaxSearchDirs) {
         gKctSearchDirs[gKctSearchDirCount++] = strdup(dirPath);
+        memset(gKctSlotPathCached, 0, sizeof(gKctSlotPathCached));
+        [gKctSlotFontCache removeAllObjects];
+    }
     pthread_mutex_unlock(&gKctFontLock);
 }
 
@@ -89,21 +117,41 @@ static BOOL kct_locate_slot_path_locked(kct_font_slot_t slot, char *outBuf, size
 {
     if (slot < 0 || slot >= KCT_SLOT_COUNT) slot = KCT_SLOT_SANS;
 
-    for (size_t fi = 0; kSlotFiles[slot][fi] != NULL; fi++) {
+    if (gKctSlotPathCached[slot]) {
+        if (!gKctSlotPathFound[slot])
+            return NO;
+        strncpy(outBuf, gKctSlotPaths[slot], outCap - 1u);
+        outBuf[outCap - 1u] = '\0';
+        return YES;
+    }
+
+    BOOL found = NO;
+    char foundBuf[512];
+    foundBuf[0] = '\0';
+    for (size_t fi = 0; !found && kSlotFiles[slot][fi] != NULL; fi++) {
         const char *fn = kSlotFiles[slot][fi];
-        for (size_t di = 0; di < gKctSearchDirCount; di++) {
-            if (kct_try_find_file_locked(gKctSearchDirs[di], fn, outBuf, outCap))
-                return YES;
+        for (size_t di = 0; !found && di < gKctSearchDirCount; di++) {
+            if (kct_try_find_file_locked(gKctSearchDirs[di], fn, foundBuf, sizeof(foundBuf)))
+                found = YES;
         }
         const char *envDir = getenv("KIDO_FONT_DIR");
-        if (envDir && envDir[0] && kct_try_find_file_locked(envDir, fn, outBuf, outCap))
-            return YES;
-        for (size_t di = 0; kDefaultFontDirs[di] != NULL; di++) {
-            if (kct_try_find_file_locked(kDefaultFontDirs[di], fn, outBuf, outCap))
-                return YES;
+        if (!found && envDir && envDir[0] && kct_try_find_file_locked(envDir, fn, foundBuf, sizeof(foundBuf)))
+            found = YES;
+        for (size_t di = 0; !found && kDefaultFontDirs[di] != NULL; di++) {
+            if (kct_try_find_file_locked(kDefaultFontDirs[di], fn, foundBuf, sizeof(foundBuf)))
+                found = YES;
         }
     }
-    return NO;
+
+    gKctSlotPathCached[slot] = YES;
+    gKctSlotPathFound[slot] = found;
+    if (found) {
+        strncpy(gKctSlotPaths[slot], foundBuf, sizeof(gKctSlotPaths[slot]) - 1u);
+        gKctSlotPaths[slot][sizeof(gKctSlotPaths[slot]) - 1u] = '\0';
+        strncpy(outBuf, foundBuf, outCap - 1u);
+        outBuf[outCap - 1u] = '\0';
+    }
+    return found;
 }
 
 static hb_face_t *kct_load_face_for_path_locked(const char *path, kct_font_slot_t slot, uint32_t *outKey)
@@ -368,9 +416,23 @@ static void kct_classify_name(NSString *name, kct_font_slot_t *outSlot, float *o
 
 KidoCTFont *KidoCTFontCreateForSlot(kct_font_slot_t slot, CGFloat size, float weight)
 {
+    CGFloat normSize = size > 0.0 ? size : 13.0;
+    uint32_t wBucket = (uint32_t)llround(weight > 0.0f ? weight : (float)kKctDefWeight);
+    uint32_t szTenths = (uint32_t)llround(normSize * 10.0);
+    uint64_t cacheKey = (((uint64_t)(uint32_t)slot & 0xFu) << 48) |
+                        (((uint64_t)wBucket & 0xFFFFu) << 32) |
+                        (uint64_t)szTenths;
+    NSNumber *keyObj = @(cacheKey);
+
     char path[512];
     uint32_t faceKey = 0u;
     pthread_mutex_lock(&gKctFontLock);
+    KidoCTFont *cached = gKctSlotFontCache ? gKctSlotFontCache[keyObj] : nil;
+    if (cached) {
+        KidoCTFont *ret = KCT_RETAIN(cached);
+        pthread_mutex_unlock(&gKctFontLock);
+        return ret;
+    }
     hb_face_t *face = kct_face_for_slot_locked(slot, path, sizeof(path), &faceKey);
     pthread_mutex_unlock(&gKctFontLock);
 
@@ -379,10 +441,20 @@ KidoCTFont *KidoCTFontCreateForSlot(kct_font_slot_t slot, CGFloat size, float we
                                                 faceKey:faceKey
                                                    slot:slot
                                                filePath:nsPath
-                                                   size:size
-                                                 weight:weight
+                                                   size:normSize
+                                                 weight:(float)wBucket
                                                  matrix:NULL];
     if (face) hb_face_destroy(face);
+
+    if (font) {
+        pthread_mutex_lock(&gKctFontLock);
+        if (!gKctSlotFontCache)
+            gKctSlotFontCache = [[NSMutableDictionary alloc] init];
+        if (gKctSlotFontCache.count >= 64u)
+            [gKctSlotFontCache removeAllObjects];
+        gKctSlotFontCache[keyObj] = font;
+        pthread_mutex_unlock(&gKctFontLock);
+    }
     return font; /* returns +1 owned */
 }
 
@@ -468,10 +540,11 @@ KidoCTFont *KidoCTFontForCGFont(CGFontRef cgFont, CGFloat size)
         }
     }
     CFStringRef ps = CGFontCopyPostScriptName(cgFont);
-    NSString *ns = ps ? KCT_BRIDGE_TRANSFER(NSString *, ps) : @"Inter";
+    NSString *ns = ps ? KCT_BRIDGE(NSString *, ps) : @"Inter";
     kct_font_slot_t slot = KCT_SLOT_SANS;
     float weight = (float)kKctDefWeight;
     kct_classify_name(ns, &slot, &weight);
+    if (ps) CFRelease(ps);
     return KidoCTFontCreateForSlot(slot, size, weight);
 }
 
@@ -564,7 +637,7 @@ CTFontRef CTFontCreateCopyWithAttributes(CTFontRef font,
                                          const CGAffineTransform *matrix,
                                          CTFontDescriptorRef attributes)
 {
-    KidoCTFont *src = KCT_BRIDGE(KidoCTFont *, font);
+    KidoCTFont *src = KidoCTUnwrapFont(font);
     if (!src)
         return CTFontCreateWithFontDescriptor(attributes, size, matrix);
     CGFloat nsz = size > 0.0 ? size : src->_size;
@@ -580,14 +653,14 @@ CTFontRef CTFontCreateCopyWithAttributes(CTFontRef font,
 
 CTFontRef CTFontCreateForString(CTFontRef currentFont, CFStringRef string, CFRange range)
 {
-    KidoCTFont *base = KCT_BRIDGE(KidoCTFont *, currentFont);
+    KidoCTFont *base = KidoCTUnwrapFont(currentFont);
     if (!string)
         return base ? (CTFontRef)CFRetain(currentFont) : CTFontCreateWithName(CFSTR("Inter"), 13.0, NULL);
 
     NSString *ns = KCT_BRIDGE(NSString *, string);
     NSUInteger len = ns.length;
     NSUInteger loc = (range.location >= 0 && (NSUInteger)range.location < len) ? (NSUInteger)range.location : 0u;
-    NSUInteger rlen = (range.length > 0 && loc + (NSUInteger)range.length <= len) ? (NSUInteger)range.length : (len - loc);
+    NSUInteger rlen = (range.length > 0 && (NSUInteger)range.length <= len - loc) ? (NSUInteger)range.length : (len - loc);
     if (rlen == 0u)
         return base ? (CTFontRef)CFRetain(currentFont) : CTFontCreateWithName(CFSTR("Inter"), 13.0, NULL);
 
@@ -616,32 +689,32 @@ CTFontRef CTFontCreateForString(CTFontRef currentFont, CFStringRef string, CFRan
     return (CTFontRef)KCT_BRIDGE_RETAIN(resolved);
 }
 
-CGFloat CTFontGetSize(CTFontRef font) { KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font); return f ? f->_size : 0.0; }
-CGAffineTransform CTFontGetMatrix(CTFontRef font) { KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font); return f ? f->_matrix : CGAffineTransformIdentity; }
-CGFloat CTFontGetAscent(CTFontRef font) { KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font); return f ? f->_ascent : 0.0; }
-CGFloat CTFontGetDescent(CTFontRef font) { KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font); return f ? f->_descent : 0.0; }
-CGFloat CTFontGetLeading(CTFontRef font) { KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font); return f ? f->_leading : 0.0; }
-CGFloat CTFontGetCapHeight(CTFontRef font) { KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font); return f ? f->_capHeight : 0.0; }
-CGFloat CTFontGetXHeight(CTFontRef font) { KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font); return f ? f->_xHeight : 0.0; }
-unsigned CTFontGetUnitsPerEm(CTFontRef font) { KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font); return f ? f->_upem : 0u; }
-CGRect CTFontGetBoundingBox(CTFontRef font) { KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font); return f ? f->_bbox : CGRectZero; }
-CFIndex CTFontGetGlyphCount(CTFontRef font) { KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font); return (f && f->_hbFace) ? (CFIndex)hb_face_get_glyph_count(f->_hbFace) : 0; }
+CGFloat CTFontGetSize(CTFontRef font) { KidoCTFont *f = KidoCTUnwrapFont(font); return f ? f->_size : 0.0; }
+CGAffineTransform CTFontGetMatrix(CTFontRef font) { KidoCTFont *f = KidoCTUnwrapFont(font); return f ? f->_matrix : CGAffineTransformIdentity; }
+CGFloat CTFontGetAscent(CTFontRef font) { KidoCTFont *f = KidoCTUnwrapFont(font); return f ? f->_ascent : 0.0; }
+CGFloat CTFontGetDescent(CTFontRef font) { KidoCTFont *f = KidoCTUnwrapFont(font); return f ? f->_descent : 0.0; }
+CGFloat CTFontGetLeading(CTFontRef font) { KidoCTFont *f = KidoCTUnwrapFont(font); return f ? f->_leading : 0.0; }
+CGFloat CTFontGetCapHeight(CTFontRef font) { KidoCTFont *f = KidoCTUnwrapFont(font); return f ? f->_capHeight : 0.0; }
+CGFloat CTFontGetXHeight(CTFontRef font) { KidoCTFont *f = KidoCTUnwrapFont(font); return f ? f->_xHeight : 0.0; }
+unsigned CTFontGetUnitsPerEm(CTFontRef font) { KidoCTFont *f = KidoCTUnwrapFont(font); return f ? f->_upem : 0u; }
+CGRect CTFontGetBoundingBox(CTFontRef font) { KidoCTFont *f = KidoCTUnwrapFont(font); return f ? f->_bbox : CGRectZero; }
+CFIndex CTFontGetGlyphCount(CTFontRef font) { KidoCTFont *f = KidoCTUnwrapFont(font); return (f && f->_hbFace) ? (CFIndex)hb_face_get_glyph_count(f->_hbFace) : 0; }
 
 CFStringRef CTFontCopyPostScriptName(CTFontRef font)
 {
-    KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font);
+    KidoCTFont *f = KidoCTUnwrapFont(font);
     return (f && f->_psName) ? CFStringCreateCopy(kCFAllocatorDefault, KCT_BRIDGE(CFStringRef, f->_psName)) : NULL;
 }
 
 CFStringRef CTFontCopyFamilyName(CTFontRef font)
 {
-    KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font);
+    KidoCTFont *f = KidoCTUnwrapFont(font);
     return (f && f->_familyName) ? CFStringCreateCopy(kCFAllocatorDefault, KCT_BRIDGE(CFStringRef, f->_familyName)) : NULL;
 }
 
 CFStringRef CTFontCopyFullName(CTFontRef font)
 {
-    KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font);
+    KidoCTFont *f = KidoCTUnwrapFont(font);
     return (f && f->_fullName) ? CFStringCreateCopy(kCFAllocatorDefault, KCT_BRIDGE(CFStringRef, f->_fullName)) : NULL;
 }
 
@@ -650,35 +723,49 @@ CFStringRef CTFontCopyDisplayName(CTFontRef font) { return CTFontCopyFullName(fo
 CGFontRef CTFontCopyGraphicsFont(CTFontRef font, CTFontDescriptorRef *attributes)
 {
     if (attributes) *attributes = NULL;
-    KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font);
+    KidoCTFont *f = KidoCTUnwrapFont(font);
     if (!f) return NULL;
-    if (!f->_cgFont) {
-        if (f->_filePath.length > 0u) {
-            CGDataProviderRef prov = CGDataProviderCreateWithFilename(f->_filePath.UTF8String);
-            if (prov) {
-                f->_cgFont = CGFontCreateWithDataProvider(prov);
-                CGDataProviderRelease(prov);
-            }
-        }
-        if (!f->_cgFont)
-            f->_cgFont = CGFontCreateWithFontName(KCT_BRIDGE(CFStringRef, f->_psName));
-        if (f->_cgFont && f->_hbFace) {
-            double inv = (f->_size > 0.0) ? ((double)f->_upem / (double)f->_size) : 1.0;
-            KidoCGFontSetMetrics(f->_cgFont, (int)f->_upem,
-                                 (int)llround(f->_ascent * inv),
-                                 -(int)llround(f->_descent * inv),
-                                 (int)llround(f->_leading * inv),
-                                 (size_t)hb_face_get_glyph_count(f->_hbFace),
-                                 KCT_BRIDGE(CFStringRef, f->_psName),
-                                 KCT_BRIDGE(CFStringRef, f->_fullName));
+
+    pthread_mutex_lock(&gKctFontLock);
+    CGFontRef existing = f->_cgFont ? CGFontRetain(f->_cgFont) : NULL;
+    pthread_mutex_unlock(&gKctFontLock);
+    if (existing) return existing;
+
+    CGFontRef built = NULL;
+    if (f->_filePath.length > 0u) {
+        CGDataProviderRef prov = CGDataProviderCreateWithFilename(f->_filePath.UTF8String);
+        if (prov) {
+            built = CGFontCreateWithDataProvider(prov);
+            CGDataProviderRelease(prov);
         }
     }
-    return f->_cgFont ? CGFontRetain(f->_cgFont) : NULL;
+    if (!built)
+        built = CGFontCreateWithFontName(KCT_BRIDGE(CFStringRef, f->_psName));
+    if (built && f->_hbFace) {
+        double inv = (f->_size > 0.0) ? ((double)f->_upem / (double)f->_size) : 1.0;
+        KidoCGFontSetMetrics(built, (int)f->_upem,
+                             (int)llround(f->_ascent * inv),
+                             -(int)llround(f->_descent * inv),
+                             (int)llround(f->_leading * inv),
+                             (size_t)hb_face_get_glyph_count(f->_hbFace),
+                             KCT_BRIDGE(CFStringRef, f->_psName),
+                             KCT_BRIDGE(CFStringRef, f->_fullName));
+    }
+
+    pthread_mutex_lock(&gKctFontLock);
+    if (!f->_cgFont && built) {
+        f->_cgFont = built;
+        built = NULL;
+    }
+    CGFontRef ret = f->_cgFont ? CGFontRetain(f->_cgFont) : NULL;
+    pthread_mutex_unlock(&gKctFontLock);
+    if (built) CGFontRelease(built);
+    return ret;
 }
 
 bool CTFontGetGlyphsForCharacters(CTFontRef font, const UniChar *characters, CGGlyph *glyphs, CFIndex count)
 {
-    KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font);
+    KidoCTFont *f = KidoCTUnwrapFont(font);
     if (!f || !f->_hbFont || !characters || !glyphs || count <= 0) return false;
     bool allFound = true;
     for (CFIndex i = 0; i < count; i++) {
@@ -700,7 +787,7 @@ double CTFontGetAdvancesForGlyphs(CTFontRef font,
                                   CFIndex count)
 {
     (void)orientation;
-    KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font);
+    KidoCTFont *f = KidoCTUnwrapFont(font);
     if (!f || !f->_hbFont || !glyphs || count <= 0) return 0.0;
     double scale = (double)[f scaleToPoints];
     double total = 0.0;
@@ -720,7 +807,7 @@ CGRect CTFontGetBoundingRectsForGlyphs(CTFontRef font,
                                        CFIndex count)
 {
     (void)orientation;
-    KidoCTFont *f = KCT_BRIDGE(KidoCTFont *, font);
+    KidoCTFont *f = KidoCTUnwrapFont(font);
     if (!f || !f->_hbFont || !glyphs || count <= 0) return CGRectNull;
     double scale = (double)[f scaleToPoints];
     CGRect total = CGRectNull;

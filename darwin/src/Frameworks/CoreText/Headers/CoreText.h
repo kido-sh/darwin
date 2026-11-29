@@ -207,6 +207,9 @@ KCT_EXPORT bool KidoCTVerifyHarfBuzzSlugShader(void);
 @property (nonatomic, readonly) id device;
 @property (nonatomic, readonly) NSUInteger cachedGlyphCount;
 @property (nonatomic, readonly) NSUInteger atlasTexelsUsed;
+@property (nonatomic, readonly) NSUInteger atlasCapacityTexels;
+@property (nonatomic, readonly) BOOL atlasResetPending;
+@property (nonatomic, readonly) uint32_t vertexBufferRingSlot;
 @property (nonatomic, readonly) NSUInteger queuedVertexCount;
 
 - (instancetype)initWithDevice:(id)mtlDevice pixelFormat:(NSUInteger)pixelFormat;
@@ -219,6 +222,7 @@ KCT_EXPORT bool KidoCTVerifyHarfBuzzSlugShader(void);
            clipRect:(CGRect)devClipRect;
 - (BOOL)encodeIntoRenderEncoder:(id)renderEncoder;
 - (void)clearFrame;
+- (void)setAtlasCapacityTexelsForTesting:(uint32_t)capTexels;
 @end
 
 /* Lightweight per-frame sink attached to a CGContext so CTLineDraw routes to GPU Slug! */

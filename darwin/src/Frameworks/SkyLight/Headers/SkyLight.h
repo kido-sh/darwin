@@ -195,6 +195,17 @@ KSL_EXPORT double CGDisplayBackingScaleFactor(CGDirectDisplayID display);
 
 /* --- Kido Internal Bridge Helpers (Used by AppKit / Tests) --- */
 
+KSL_EXPORT CGError KidoSkyLightBindSurfaceWithSync(CGSConnectionID cid,
+                                                   CGSWindowID wid,
+                                                   CGSSurfaceID sid,
+                                                   uint32_t width,
+                                                   uint32_t height,
+                                                   uint32_t pixelFormat,
+                                                   uint32_t bytesPerRow,
+                                                   uint32_t scale120,
+                                                   const uint8_t token[16],
+                                                   uint64_t acquireEventID,
+                                                   uint64_t acquireValue);
 KSL_EXPORT CGError KidoSkyLightSetWindowStyle(CGSConnectionID cid,
                                               CGSWindowID wid,
                                               uint32_t styleMask,

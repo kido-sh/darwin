@@ -11,6 +11,7 @@
 #import <Metal/Metal.h>
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,9 +19,14 @@
 enum {
     kSlugTexelBytes   = 8u,              /* sizeof(int16_t[4]) == short4 */
     kSlugAtlasTexels  = 256u * 1024u,    /* 2 MiB shared Metal atlas buffer */
+    kSlugVertRingCnt  = 3u,
     kSlugInitVertCap  = 2048u,
     kSlugInitBatchCap = 64u,
+    kSlugMaxVertCap   = 1048576u,
 };
+
+static pthread_mutex_t gSlugPsoLock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary *gSlugPsoCache = nil;
 
 typedef struct kct_slug_vert {
     float x, y;
@@ -116,15 +122,17 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
     uint8_t *_atlasCPU;
     uint32_t _atlasCapTexels;
     uint32_t _atlasCursor;
-    BOOL _atlasDirty;
+    uint32_t _atlasUploaded;
+    BOOL _atlasResetPending;
     hb_gpu_draw_t *_gpuDraw;
     NSMutableDictionary *_glyphCache; /* @(uint64_t key) -> NSData(kct_slug_glyph_t) */
 
     kct_slug_vert_t *_verts;
     uint32_t _vertCount;
     uint32_t _vertCap;
-    id<MTLBuffer> _vertBuf;
-    uint32_t _vertBufCap;
+    id<MTLBuffer> _vertBufs[kSlugVertRingCnt];
+    uint32_t _vertBufCaps[kSlugVertRingCnt];
+    uint32_t _vertSlot;
 
     kct_slug_batch_t *_batches;
     uint32_t _batchCount;
@@ -147,7 +155,9 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
         _atlasCapTexels = kSlugAtlasTexels;
         _atlasCPU = (uint8_t *)calloc(_atlasCapTexels, kSlugTexelBytes);
         _atlasCursor = 0u;
-        _atlasDirty = NO;
+        _atlasUploaded = 0u;
+        _atlasResetPending = NO;
+        _vertSlot = 0u;
 
         if (_device) {
             _atlasBuf = [_device newBufferWithLength:(NSUInteger)_atlasCapTexels * kSlugTexelBytes
@@ -168,7 +178,8 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
     free(_verts);
     free(_batches);
     KCT_RELEASE(_glyphCache);
-    KCT_RELEASE(_vertBuf);
+    for (uint32_t i = 0u; i < kSlugVertRingCnt; i++)
+        KCT_RELEASE(_vertBufs[i]);
     KCT_RELEASE(_atlasBuf);
     KCT_RELEASE(_pso);
     KCT_RELEASE(_device);
@@ -178,10 +189,35 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
 - (id)device { return _device; }
 - (NSUInteger)cachedGlyphCount { return _glyphCache.count; }
 - (NSUInteger)atlasTexelsUsed { return (NSUInteger)_atlasCursor; }
+- (NSUInteger)atlasCapacityTexels { return (NSUInteger)_atlasCapTexels; }
+- (BOOL)atlasResetPending { return _atlasResetPending; }
+- (uint32_t)vertexBufferRingSlot { return _vertSlot; }
 - (NSUInteger)queuedVertexCount { return (NSUInteger)_vertCount; }
+
+- (void)setAtlasCapacityTexelsForTesting:(uint32_t)capTexels
+{
+    if (capTexels == 0u || capTexels > kSlugAtlasTexels)
+        return;
+    _atlasCapTexels = capTexels;
+    if (_atlasCursor > _atlasCapTexels)
+        _atlasCursor = _atlasCapTexels;
+    if (_atlasUploaded > _atlasCursor)
+        _atlasUploaded = _atlasCursor;
+}
 
 - (BOOL)buildPipelineWithPixelFormat:(MTLPixelFormat)pf
 {
+    MTLPixelFormat usePf = pf ? pf : MTLPixelFormatBGRA8Unorm;
+    NSString *cacheKey = [NSString stringWithFormat:@"%p_%lu", (__bridge void *)_device, (unsigned long)usePf];
+    pthread_mutex_lock(&gSlugPsoLock);
+    id<MTLRenderPipelineState> cached = gSlugPsoCache ? gSlugPsoCache[cacheKey] : nil;
+    if (cached) {
+        _pso = KCT_RETAIN(cached);
+        pthread_mutex_unlock(&gSlugPsoLock);
+        return YES;
+    }
+    pthread_mutex_unlock(&gSlugPsoLock);
+
     const char *vc = hb_gpu_shader_source(HB_GPU_SHADER_STAGE_VERTEX, HB_GPU_SHADER_LANG_MSL);
     const char *vd = hb_gpu_draw_shader_source(HB_GPU_SHADER_STAGE_VERTEX, HB_GPU_SHADER_LANG_MSL);
     const char *fc = hb_gpu_shader_source(HB_GPU_SHADER_STAGE_FRAGMENT, HB_GPU_SHADER_LANG_MSL);
@@ -203,7 +239,7 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
     MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
     desc.vertexFunction = vs;
     desc.fragmentFunction = fs;
-    desc.colorAttachments[0].pixelFormat = pf ? pf : MTLPixelFormatBGRA8Unorm;
+    desc.colorAttachments[0].pixelFormat = usePf;
     desc.colorAttachments[0].blendingEnabled = YES;
     desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
     desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
@@ -220,6 +256,12 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
                 err ? err.localizedDescription.UTF8String : "unknown");
         return NO;
     }
+
+    pthread_mutex_lock(&gSlugPsoLock);
+    if (!gSlugPsoCache)
+        gSlugPsoCache = [[NSMutableDictionary alloc] init];
+    gSlugPsoCache[cacheKey] = _pso;
+    pthread_mutex_unlock(&gSlugPsoLock);
     return YES;
 }
 
@@ -229,6 +271,13 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
     _vpH = vpH > 0u ? vpH : 1u;
     _vertCount = 0u;
     _batchCount = 0u;
+    if (_atlasResetPending) {
+        /* Deferred atlas reset at clean frame boundary (never mid-frame). */
+        [_glyphCache removeAllObjects];
+        _atlasCursor = 0u;
+        _atlasUploaded = 0u;
+        _atlasResetPending = NO;
+    }
 }
 
 - (void)clearFrame
@@ -267,36 +316,47 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
     info.upem = (float)(font->_upem > 0u ? font->_upem : 1000u);
     info.empty = (texels == 0u);
 
+    BOOL skippedFull = NO;
     if (!info.empty) {
-        if (_atlasCursor + texels > _atlasCapTexels) {
-            /* Reset cache cleanly if atlas fills. */
-            [_glyphCache removeAllObjects];
-            _atlasCursor = 0u;
-        }
-        if (_atlasCursor + texels <= _atlasCapTexels) {
-            const char *data = hb_blob_get_data(blob, NULL);
-            memcpy(_atlasCPU + (size_t)_atlasCursor * kSlugTexelBytes, data, (size_t)texels * kSlugTexelBytes);
-            info.atlasOffset = _atlasCursor;
-            _atlasCursor += texels;
-            _atlasDirty = YES;
-        } else {
+        if (!_atlasCPU || texels > _atlasCapTexels || texels > _atlasCapTexels - _atlasCursor) {
+            /* Never reset mid-frame: earlier vertices still reference [0.._atlasCursor). */
+            _atlasResetPending = YES;
             info.empty = YES;
+            skippedFull = YES;
+        } else {
+            const char *data = hb_blob_get_data(blob, NULL);
+            if (data) {
+                memcpy(_atlasCPU + (size_t)_atlasCursor * kSlugTexelBytes,
+                       data, (size_t)texels * kSlugTexelBytes);
+                info.atlasOffset = _atlasCursor;
+                _atlasCursor += texels;
+            } else {
+                info.empty = YES;
+            }
         }
     }
 
     if (blob)
         hb_gpu_draw_recycle_blob(_gpuDraw, blob);
 
-    _glyphCache[keyNum] = [NSData dataWithBytes:&info length:sizeof(info)];
+    if (!skippedFull)
+        _glyphCache[keyNum] = [NSData dataWithBytes:&info length:sizeof(info)];
     *outInfo = info;
     return YES;
 }
 
 - (void)pushVertex:(kct_slug_vert_t)v
 {
+    if (_vertCount >= kSlugMaxVertCap)
+        return;
     if (_vertCount == _vertCap) {
         uint32_t nc = _vertCap ? (_vertCap * 2u) : kSlugInitVertCap;
-        kct_slug_vert_t *nv = (kct_slug_vert_t *)realloc(_verts, (size_t)nc * sizeof(kct_slug_vert_t));
+        if (nc > kSlugMaxVertCap) nc = kSlugMaxVertCap;
+        if (nc <= _vertCount) return;
+        size_t bytes = 0u;
+        if (__builtin_mul_overflow((size_t)nc, sizeof(kct_slug_vert_t), &bytes))
+            return;
+        kct_slug_vert_t *nv = (kct_slug_vert_t *)realloc(_verts, bytes);
         if (!nv) return;
         _verts = nv;
         _vertCap = nc;
@@ -315,14 +375,18 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
     if (!l || !rgba || _vpW == 0u || _vpH == 0u) return;
     if (scaleFactor <= 0.0f) scaleFactor = 1.0f;
 
+    /* Empty or non-finite clip rect clips everything (never expand to full viewport). */
+    if (CGRectIsNull(devClipRect) ||
+        !isfinite(devClipRect.origin.x) || !isfinite(devClipRect.origin.y) ||
+        !isfinite(devClipRect.size.width) || !isfinite(devClipRect.size.height) ||
+        devClipRect.size.width <= 0.0 || devClipRect.size.height <= 0.0)
+        return;
+
     /* Clamp scissor rect strictly inside viewport bounds. */
     int32_t sx0 = (int32_t)floor(devClipRect.origin.x);
     int32_t sy0 = (int32_t)floor(devClipRect.origin.y);
     int32_t sx1 = (int32_t)ceil(devClipRect.origin.x + devClipRect.size.width);
     int32_t sy1 = (int32_t)ceil(devClipRect.origin.y + devClipRect.size.height);
-    if (devClipRect.size.width <= 0.0 || devClipRect.size.height <= 0.0) {
-        sx0 = 0; sy0 = 0; sx1 = (int32_t)_vpW; sy1 = (int32_t)_vpH;
-    }
     if (sx0 < 0) sx0 = 0;
     if (sy0 < 0) sy0 = 0;
     if (sx1 > (int32_t)_vpW) sx1 = (int32_t)_vpW;
@@ -426,20 +490,27 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
     if (!renderEncoder || !_pso || !_atlasBuf || _vertCount == 0u || _batchCount == 0u)
         return NO;
 
-    if (_atlasDirty && _atlasCursor > 0u) {
-        memcpy([_atlasBuf contents], _atlasCPU, (size_t)_atlasCursor * kSlugTexelBytes);
-        _atlasDirty = NO;
+    /* Upload ONLY newly appended atlas slice [_atlasUploaded.._atlasCursor). */
+    if (_atlasCursor > _atlasUploaded && _atlasCPU) {
+        size_t offBytes = (size_t)_atlasUploaded * kSlugTexelBytes;
+        size_t lenBytes = (size_t)(_atlasCursor - _atlasUploaded) * kSlugTexelBytes;
+        memcpy((uint8_t *)[_atlasBuf contents] + offBytes, _atlasCPU + offBytes, lenBytes);
+        _atlasUploaded = _atlasCursor;
     }
 
-    if (!_vertBuf || _vertBufCap < _vertCount) {
-        KCT_RELEASE(_vertBuf);
+    /* Triple-buffered vertex buffer ring so in-flight GPU reads never race CPU writes. */
+    uint32_t slot = _vertSlot % kSlugVertRingCnt;
+    _vertSlot = (slot + 1u) % kSlugVertRingCnt;
+    if (!_vertBufs[slot] || _vertBufCaps[slot] < _vertCount) {
+        KCT_RELEASE(_vertBufs[slot]);
         uint32_t cap = _vertCount > kSlugInitVertCap ? _vertCount : kSlugInitVertCap;
-        _vertBuf = [_device newBufferWithLength:(NSUInteger)cap * sizeof(kct_slug_vert_t)
-                                        options:MTLResourceStorageModeShared];
-        _vertBufCap = _vertBuf ? cap : 0u;
+        _vertBufs[slot] = [_device newBufferWithLength:(NSUInteger)cap * sizeof(kct_slug_vert_t)
+                                               options:MTLResourceStorageModeShared];
+        _vertBufCaps[slot] = _vertBufs[slot] ? cap : 0u;
     }
-    if (!_vertBuf) return NO;
-    memcpy([_vertBuf contents], _verts, (size_t)_vertCount * sizeof(kct_slug_vert_t));
+    id<MTLBuffer> vbuf = _vertBufs[slot];
+    if (!vbuf) return NO;
+    memcpy([vbuf contents], _verts, (size_t)_vertCount * sizeof(kct_slug_vert_t));
 
     /* Column-major orthographic matrix mapping top-left pixels [0..vpW]x[0..vpH] -> Metal NDC. */
     kct_slug_uniforms_t u;
@@ -457,7 +528,7 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
     id<MTLRenderCommandEncoder> enc = (id<MTLRenderCommandEncoder>)renderEncoder;
     [enc setRenderPipelineState:_pso];
     [enc setViewport:(MTLViewport){ 0.0, 0.0, (double)_vpW, (double)_vpH, 0.0, 1.0 }];
-    [enc setVertexBuffer:_vertBuf offset:0 atIndex:0];
+    [enc setVertexBuffer:vbuf offset:0 atIndex:0];
     [enc setVertexBytes:&u length:sizeof(u) atIndex:1];
     [enc setFragmentBuffer:_atlasBuf offset:0 atIndex:0];
     [enc setFragmentBytes:&u length:sizeof(u) atIndex:1];

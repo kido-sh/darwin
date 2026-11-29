@@ -128,5 +128,10 @@ typedef struct kcg_path_op {
     KidoCGPath *_path;
     CGAffineTransform _textMatrix;
     id _metalTextSink;
+    BOOL _hasDirtyRect;
+    int32_t _dirtyX0;
+    int32_t _dirtyY0;
+    int32_t _dirtyX1;
+    int32_t _dirtyY1;
 }
 @end

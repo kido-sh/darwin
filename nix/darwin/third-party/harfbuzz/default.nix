@@ -48,7 +48,7 @@ stdenv.mkDerivation {
       -fno-exceptions -fno-rtti -fno-threadsafe-statics \
       -DHAVE_PTHREAD=1 -DHAVE_STDBOOL_H=1 -DHAVE_UNISTD_H=1 \
       -DHAVE_SYS_MMAN_H=1 -DHAVE_MPROTECT=1 -DHAVE_MMAP=1 -DHAVE_ISATTY=1 \
-      -DHB_NO_MT=0 -Isrc"
+      -Isrc"
 
     mkdir -p build
     for u in ${lib.concatStringsSep " " units}; do

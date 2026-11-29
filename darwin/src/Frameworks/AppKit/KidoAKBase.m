@@ -414,6 +414,7 @@ static NSString *kak_ascii_for_keycode(uint16_t code, BOOL shift)
     return [[NSFont allocWithZone:zone] initWithCTFont:_ctFont];
 }
 
+- (CFTypeID)_cfTypeID { return CTFontGetTypeID(); }
 - (CTFontRef)kidoCTFontRef { return _ctFont; }
 - (NSString *)fontName { return _fontName; }
 - (NSString *)familyName { return _familyName; }
@@ -593,7 +594,9 @@ static NSAppearance *gCurrentAppearance = nil;
 - (BOOL)setString:(NSString *)string forType:(NSString *)dataType
 {
     if (!string || !dataType) return NO;
-    _store[dataType] = [string copy];
+    NSString *cp = [string copy];
+    _store[dataType] = cp;
+    KAK_RELEASE(cp);
     _changeCount++;
     YozoraClient *cli = KidoSkyLightGetYozoraClient(CGSMainConnectionID());
     if (cli && cli.connected) {

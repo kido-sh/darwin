@@ -433,6 +433,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
     id<MTLRenderPipelineState> _cursorPSO;
     id<MTLSamplerState> _sampler;
     id<MTLTexture> _fallbackTex;
+    NSMutableDictionary *_importCache; /* NSData(16B IOSurface token) -> id<MTLTexture> */
     id<MTLCommandBuffer> _lastCB;
     BOOL _headlessMode;
     uint32_t _physWidth;
@@ -568,6 +569,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
         uint32_t px[16];
         for (int i = 0; i < 16; i++) px[i] = 0xFF282018u;
         [_fallbackTex replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:px bytesPerRow:16];
+        _importCache = [[NSMutableDictionary alloc] init];
     }
     return self;
 }
@@ -575,6 +577,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
 - (void)dealloc
 {
     [self waitIdle];
+    MNR_RELEASE(_importCache);
     MNR_RELEASE(_lastCB);
     MNR_RELEASE(_fallbackTex);
     MNR_RELEASE(_sampler);
@@ -629,12 +632,22 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
             continue;
         if (w.importedTexture && w.importedTokenVersion == w.tokenVersion)
             continue;
+        NSData *tokKey = [NSData dataWithBytes:[w surfaceTokenBytes] length:YZ_TOKEN_LEN];
+        id cachedTex = _importCache[tokKey];
+        if (cachedTex) {
+            w.importedTexture = cachedTex;
+            w.importedTokenVersion = w.tokenVersion;
+            continue;
+        }
         struct kmtl_iosurface_info info;
         memset(&info, 0, sizeof(info));
         id tex = [(id)_device kidoImportIOSurfaceToken:[w surfaceTokenBytes]
                                                  usage:MTLTextureUsageShaderRead
                                                outInfo:&info];
         if (tex) {
+            if (_importCache.count >= 32u)
+                [_importCache removeAllObjects];
+            _importCache[tokKey] = tex;
             w.importedTexture = tex;
             w.importedTokenVersion = w.tokenVersion;
             MNR_RELEASE(tex);

@@ -6,12 +6,13 @@
  */
 #import "KidoAppKitInternal.h"
 
+#include <math.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 
 enum {
-    kAkPollSliceMs = 8,
+    kAkPollSliceMs = 2,
 };
 
 NSApplication *NSApp = nil;
@@ -26,7 +27,7 @@ static void kak_on_signal(int sig)
 @implementation NSApplication {
     __unsafe_unretained id<NSApplicationDelegate> _delegate;
     NSMenu *_mainMenu;
-    NSMutableArray *_windows;
+    NSMutableArray *_windowRefs; /* Non-retaining NSValue(pointer) list so unclosed windows do not leak */
     NSMutableArray *_eventQueue;
     __unsafe_unretained NSWindow *_keyWindow;
     __unsafe_unretained NSWindow *_mainWindow;
@@ -36,6 +37,7 @@ static void kak_on_signal(int sig)
     BOOL _active;
     BOOL _didFinishLaunching;
     BOOL _callbacksBound;
+    BOOL _frameDoneWoke;
 }
 
 @synthesize delegate = _delegate;
@@ -58,7 +60,7 @@ static void kak_on_signal(int sig)
 {
     self = [super init];
     if (self) {
-        _windows = [[NSMutableArray alloc] init];
+        _windowRefs = [[NSMutableArray alloc] init];
         _eventQueue = [[NSMutableArray alloc] init];
         _appearance = KAK_RETAIN([NSAppearance currentAppearance]);
         _activationPolicy = NSApplicationActivationPolicyRegular;
@@ -72,7 +74,7 @@ static void kak_on_signal(int sig)
 - (void)dealloc
 {
     KAK_RELEASE(_mainMenu);
-    KAK_RELEASE(_windows);
+    KAK_RELEASE(_windowRefs);
     KAK_RELEASE(_eventQueue);
     KAK_RELEASE(_appearance);
     KAK_SUPER_DEALLOC();
@@ -92,7 +94,16 @@ static void kak_on_signal(int sig)
     _active = YES;
 }
 
-- (NSArray *)windows { return [NSArray arrayWithArray:_windows]; }
+- (NSArray *)windows
+{
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:_windowRefs.count];
+    for (NSValue *v in _windowRefs) {
+        NSWindow *w = (__bridge NSWindow *)[v pointerValue];
+        if (w) [out addObject:w];
+    }
+    return out;
+}
+
 - (NSMenu *)mainMenu { return _mainMenu; }
 
 - (void)setMainMenu:(NSMenu *)mainMenu
@@ -100,7 +111,7 @@ static void kak_on_signal(int sig)
     if (_mainMenu == mainMenu) return;
     KAK_RELEASE(_mainMenu);
     _mainMenu = KAK_RETAIN(mainMenu);
-    for (NSWindow *w in _windows) {
+    for (NSWindow *w in [self windows]) {
         uint32_t yzWinID = [w kidoYozoraWindowID];
         if (yzWinID != 0u)
             [self kidoSyncMainMenuToWindow:yzWinID];
@@ -158,8 +169,10 @@ static void kak_on_signal(int sig)
 
 - (void)kidoRegisterWindow:(NSWindow *)win
 {
-    if (win && ![_windows containsObject:win])
-        [_windows addObject:win];
+    if (!win) return;
+    NSValue *ref = [NSValue valueWithPointer:(__bridge const void *)win];
+    if (![_windowRefs containsObject:ref])
+        [_windowRefs addObject:ref];
 }
 
 - (void)kidoUnregisterWindow:(NSWindow *)win
@@ -167,8 +180,9 @@ static void kak_on_signal(int sig)
     if (!win) return;
     if (_keyWindow == win) _keyWindow = nil;
     if (_mainWindow == win) _mainWindow = nil;
-    [_windows removeObject:win];
-    if (_windows.count == 0u && _running) {
+    NSValue *ref = [NSValue valueWithPointer:(__bridge const void *)win];
+    [_windowRefs removeObject:ref];
+    if (_windowRefs.count == 0u && _running) {
         BOOL shouldTerm = NO;
         if (_delegate && [_delegate respondsToSelector:@selector(applicationShouldTerminateAfterLastWindowClosed:)])
             shouldTerm = [_delegate applicationShouldTerminateAfterLastWindowClosed:self];
@@ -188,11 +202,12 @@ static void kak_on_signal(int sig)
 
 - (NSWindow *)kidoWindowForYozoraID:(uint32_t)yzWinID
 {
-    for (NSWindow *w in _windows) {
+    NSArray *snap = [self windows];
+    for (NSWindow *w in snap) {
         if ([w kidoYozoraWindowID] == yzWinID)
             return w;
     }
-    return _keyWindow ?: (_windows.count > 0u ? _windows[0] : nil);
+    return _keyWindow ?: (snap.count > 0u ? snap[0] : nil);
 }
 
 - (void)kidoEnsureYozoraCallbacks
@@ -220,6 +235,8 @@ static void kak_on_signal(int sig)
     };
     cli.onFrameDone = ^(uint32_t surfID, yz_surf_frame_done_t done) {
         (void)surfID; (void)done;
+        if (weakSelf)
+            weakSelf->_frameDoneWoke = YES;
     };
 }
 
@@ -261,18 +278,26 @@ static void kak_on_signal(int sig)
             return nil;
 
         NSTimeInterval rem = expiration ? [expiration timeIntervalSinceNow] : 0.0;
+        NSRunLoop *rl = [NSRunLoop currentRunLoop];
+        NSDate *nextTimer = [rl limitDateForMode:useMode];
+        NSTimeInterval wake = rem;
+        if (nextTimer) {
+            NSTimeInterval tRem = [nextTimer timeIntervalSinceNow];
+            if (tRem < wake) wake = tRem;
+        }
         int waitMs = 0;
-        if (rem > 0.0) {
-            waitMs = (int)(rem * 1000.0);
+        if (wake > 0.0) {
+            waitMs = (int)ceil(wake * 1000.0);
             if (waitMs > kAkPollSliceMs) waitMs = kAkPollSliceMs;
             if (waitMs < 1) waitMs = 1;
         }
 
+        _frameDoneWoke = NO;
         [self kidoPumpOnceTimeoutMs:waitMs];
-        [[NSRunLoop currentRunLoop] runMode:useMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.001]];
+        [rl runMode:useMode beforeDate:[NSDate date]];
         [self updateWindows];
 
-        if (!expiration || [expiration timeIntervalSinceNow] <= 0.0) {
+        if (_frameDoneWoke || !expiration || [expiration timeIntervalSinceNow] <= 0.0) {
             for (NSUInteger i = 0u; i < _eventQueue.count; i++) {
                 NSEvent *e = _eventQueue[i];
                 unsigned long long bit = (e.type < 63u) ? (1ULL << e.type) : 0ULL;
@@ -290,14 +315,15 @@ static void kak_on_signal(int sig)
 - (void)sendEvent:(NSEvent *)event
 {
     if (!event) return;
-    NSWindow *w = event.window ?: _keyWindow ?: (_windows.count > 0u ? _windows[0] : nil);
+    NSArray *snap = [self windows];
+    NSWindow *w = event.window ?: _keyWindow ?: (snap.count > 0u ? snap[0] : nil);
     if (w)
         [w sendEvent:event];
 }
 
 - (void)updateWindows
 {
-    NSArray *snap = [NSArray arrayWithArray:_windows];
+    NSArray *snap = [self windows];
     for (NSWindow *w in snap)
         [w kidoCompositeIfNeeded];
 }

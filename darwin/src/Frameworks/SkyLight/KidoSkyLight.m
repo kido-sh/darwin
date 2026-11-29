@@ -139,16 +139,17 @@ static pthread_mutex_t gKslLock = PTHREAD_MUTEX_INITIALIZER;
 static KidoSLConnection *gKslMainConn = nil;
 static char gKslAppID[64] = "sh.kido.appkit";
 
-static void ksl_pump_handshake_locked(KidoSLConnection *conn)
+static void ksl_pump_handshake_unlocked(YozoraClient *cli)
 {
-    if (!conn || !conn.client.connected)
+    if (!cli || !cli.connected)
         return;
-    for (int i = 0; i < kKslInitPollCnt && !conn.client.hasOutputInfo; i++)
-        [conn.client pollEventsTimeoutMs:kKslInitPollMs];
+    for (int i = 0; i < kKslInitPollCnt && !cli.hasOutputInfo; i++)
+        [cli pollEventsTimeoutMs:kKslInitPollMs];
 }
 
-static KidoSLConnection *ksl_ensure_main_conn_locked(void)
+static KidoSLConnection *ksl_ensure_main_conn_locked(YozoraClient **outNeedEnvCli)
 {
+    if (outNeedEnvCli) *outNeedEnvCli = nil;
     if (!gKslMainConn) {
         NSString *appID = [NSString stringWithUTF8String:gKslAppID];
         gKslMainConn = [[KidoSLConnection alloc] initWithCID:kKslMainConnID appID:appID];
@@ -156,18 +157,24 @@ static KidoSLConnection *ksl_ensure_main_conn_locked(void)
     if (!gKslMainConn.client.connected && !gKslMainConn.attemptedEnvConnect) {
         gKslMainConn.attemptedEnvConnect = YES;
         const char *env = getenv(YZ_ENV_DISPLAY);
-        if (env && env[0]) {
-            NSError *err = nil;
-            if ([gKslMainConn.client connectFromEnvironment:&err])
-                ksl_pump_handshake_locked(gKslMainConn);
-        }
+        if (env && env[0] && outNeedEnvCli)
+            *outNeedEnvCli = KSL_RETAIN(gKslMainConn.client);
     }
     return gKslMainConn;
 }
 
+static void ksl_finish_env_connect_unlocked(YozoraClient *cli)
+{
+    if (!cli) return;
+    NSError *err = nil;
+    if ([cli connectFromEnvironment:&err])
+        ksl_pump_handshake_unlocked(cli);
+    KSL_RELEASE(cli);
+}
+
 static KidoSLConnection *ksl_lookup_conn_locked(CGSConnectionID cid)
 {
-    KidoSLConnection *conn = ksl_ensure_main_conn_locked();
+    KidoSLConnection *conn = ksl_ensure_main_conn_locked(NULL);
     if (cid == 0 || cid == conn.cid)
         return conn;
     return nil;
@@ -257,10 +264,12 @@ CGError CGSGetRegionBounds(CGSRegionObj region, CGRect *outRect)
 
 CGSConnectionID CGSMainConnectionID(void)
 {
+    YozoraClient *needEnv = nil;
     pthread_mutex_lock(&gKslLock);
-    KidoSLConnection *conn = ksl_ensure_main_conn_locked();
+    KidoSLConnection *conn = ksl_ensure_main_conn_locked(&needEnv);
     CGSConnectionID cid = conn ? conn.cid : 0;
     pthread_mutex_unlock(&gKslLock);
+    ksl_finish_env_connect_unlocked(needEnv);
     return cid;
 }
 
@@ -570,15 +579,17 @@ CGError SLSRemoveSurface(SLSConnectionID cid, SLSWindowID wid, SLSSurfaceID sid)
     return CGSRemoveSurface(cid, wid, sid);
 }
 
-CGError CGSBindSurface(CGSConnectionID cid,
-                       CGSWindowID wid,
-                       CGSSurfaceID sid,
-                       uint32_t width,
-                       uint32_t height,
-                       uint32_t pixelFormat,
-                       uint32_t bytesPerRow,
-                       uint32_t scale120,
-                       const uint8_t token[16])
+CGError KidoSkyLightBindSurfaceWithSync(CGSConnectionID cid,
+                                        CGSWindowID wid,
+                                        CGSSurfaceID sid,
+                                        uint32_t width,
+                                        uint32_t height,
+                                        uint32_t pixelFormat,
+                                        uint32_t bytesPerRow,
+                                        uint32_t scale120,
+                                        const uint8_t token[16],
+                                        uint64_t acquireEventID,
+                                        uint64_t acquireValue)
 {
     if (!token || width == 0u || height == 0u)
         return kCGErrorIllegalArgument;
@@ -612,14 +623,28 @@ CGError CGSBindSurface(CGSConnectionID cid,
                            pixelFormat:pixelFormat
                            bytesPerRow:bytesPerRow
                               scale120:surf.scale120
-                          acquireEvent:0ULL
-                          acquireValue:0ULL
+                          acquireEvent:acquireEventID
+                          acquireValue:acquireValue
                           releaseEvent:0ULL
                           releaseValue:0ULL];
         }
     }
     pthread_mutex_unlock(&gKslLock);
     return kCGErrorSuccess;
+}
+
+CGError CGSBindSurface(CGSConnectionID cid,
+                       CGSWindowID wid,
+                       CGSSurfaceID sid,
+                       uint32_t width,
+                       uint32_t height,
+                       uint32_t pixelFormat,
+                       uint32_t bytesPerRow,
+                       uint32_t scale120,
+                       const uint8_t token[16])
+{
+    return KidoSkyLightBindSurfaceWithSync(cid, wid, sid, width, height, pixelFormat,
+                                           bytesPerRow, scale120, token, 0ULL, 0ULL);
 }
 
 CGError SLSBindSurface(SLSConnectionID cid, SLSWindowID wid, SLSSurfaceID sid,
@@ -680,15 +705,20 @@ CGRect CGDisplayBounds(CGDirectDisplayID display)
     (void)display;
     uint32_t w = kKslDefDispW;
     uint32_t h = kKslDefDispH;
+    YozoraClient *needEnv = nil;
     pthread_mutex_lock(&gKslLock);
-    KidoSLConnection *conn = ksl_ensure_main_conn_locked();
-    if (conn && conn.client.hasOutputInfo) {
-        if (conn.client.outputInfo.logical_w > 0u)
-            w = conn.client.outputInfo.logical_w;
-        if (conn.client.outputInfo.logical_h > 0u)
-            h = conn.client.outputInfo.logical_h;
-    }
+    KidoSLConnection *conn = ksl_ensure_main_conn_locked(&needEnv);
+    YozoraClient *cli = conn ? KSL_RETAIN(conn.client) : nil;
     pthread_mutex_unlock(&gKslLock);
+
+    ksl_finish_env_connect_unlocked(needEnv);
+    if (cli && cli.hasOutputInfo) {
+        if (cli.outputInfo.logical_w > 0u)
+            w = cli.outputInfo.logical_w;
+        if (cli.outputInfo.logical_h > 0u)
+            h = cli.outputInfo.logical_h;
+    }
+    KSL_RELEASE(cli);
     CGRect r = { { 0.0, 0.0 }, { (CGFloat)w, (CGFloat)h } };
     return r;
 }
@@ -709,11 +739,16 @@ double CGDisplayBackingScaleFactor(CGDirectDisplayID display)
 {
     (void)display;
     uint32_t scale120 = YZ_SCALE_1X;
+    YozoraClient *needEnv = nil;
     pthread_mutex_lock(&gKslLock);
-    KidoSLConnection *conn = ksl_ensure_main_conn_locked();
-    if (conn && conn.client.hasOutputInfo && conn.client.outputInfo.scale_120 > 0u)
-        scale120 = conn.client.outputInfo.scale_120;
+    KidoSLConnection *conn = ksl_ensure_main_conn_locked(&needEnv);
+    YozoraClient *cli = conn ? KSL_RETAIN(conn.client) : nil;
     pthread_mutex_unlock(&gKslLock);
+
+    ksl_finish_env_connect_unlocked(needEnv);
+    if (cli && cli.hasOutputInfo && cli.outputInfo.scale_120 > 0u)
+        scale120 = cli.outputInfo.scale_120;
+    KSL_RELEASE(cli);
     return (double)scale120 / (double)YZ_SCALE_BASE;
 }
 
@@ -793,12 +828,15 @@ bool KidoSkyLightConnectToPath(CGSConnectionID cid, const char *socketPath)
         return true;
     }
     conn.attemptedEnvConnect = YES;
+    YozoraClient *cli = KSL_RETAIN(conn.client);
+    pthread_mutex_unlock(&gKslLock);
+
     NSError *err = nil;
     NSString *path = [NSString stringWithUTF8String:socketPath];
-    BOOL ok = [conn.client connectToPath:path error:&err];
+    BOOL ok = [cli connectToPath:path error:&err];
     if (ok)
-        ksl_pump_handshake_locked(conn);
-    pthread_mutex_unlock(&gKslLock);
+        ksl_pump_handshake_unlocked(cli);
+    KSL_RELEASE(cli);
     return ok ? true : false;
 }
 
@@ -827,7 +865,7 @@ YozoraClient *KidoSkyLightGetYozoraClient(CGSConnectionID cid)
 {
     pthread_mutex_lock(&gKslLock);
     KidoSLConnection *conn = ksl_lookup_conn_locked(cid);
-    YozoraClient *cli = conn ? conn.client : nil;
+    YozoraClient *cli = conn && conn.client ? KSL_AUTORELEASE(KSL_RETAIN(conn.client)) : nil;
     pthread_mutex_unlock(&gKslLock);
     return cli;
 }

@@ -9,13 +9,19 @@
 #import "KidoAppKitInternal.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 enum {
     kAkTitlebarH = 28,
+    kAkBackBufCnt = 2u,
 };
+
+static pthread_mutex_t gAkQuadPsoLock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary *gAkQuadPsoCache = nil;
+static NSMutableDictionary *gAkQuadSampCache = nil;
 
 typedef struct kak_quad_uniforms {
     float dstRect[4];   /* x, y, w, h in top-left physical pixels */
@@ -96,20 +102,30 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     BOOL _visible;
     BOOL _needsComposite;
     BOOL _needsRedrawUI;
-    NSView *_mouseDownView;
+    __unsafe_unretained NSView *_mouseDownView;
 
     CGSConnectionID _cid;
     CGSWindowID _cgsWinID;
     CGSSurfaceID _cgsSurfID;
 
-    /* GPU Compositing & Text State */
+    /* GPU Compositing & Text State (Double-Buffered Backing + Cross-Queue Sync) */
     id<MTLDevice> _mtlDevice;
     id<MTLCommandQueue> _mtlQueue;
     id<MTLRenderPipelineState> _quadPSO;
     id<MTLSamplerState> _sampler;
-    id<MTLTexture> _backingTex;
+    id<MTLTexture> _backingTex[kAkBackBufCnt];
     id<MTLTexture> _cgUploadTex;
-    KidoIOSurfaceRef _ioSurf;
+    KidoIOSurfaceRef _ioSurf[kAkBackBufCnt];
+    uint8_t _backingTokens[kAkBackBufCnt][YZ_TOKEN_LEN];
+    BOOL _backingHasToken[kAkBackBufCnt];
+    uint32_t _backingPxFmt[kAkBackBufCnt];
+    uint32_t _backingBPR[kAkBackBufCnt];
+    uint64_t _slotUIEpoch[kAkBackBufCnt];
+    id<MTLCommandBuffer> _slotInFlightCB[kAkBackBufCnt];
+    uint32_t _backingSlot;
+    uint64_t _uiEpoch;
+    id _presentEvent;
+    uint64_t _presentSeq;
     uint32_t _physW;
     uint32_t _physH;
     uint32_t _scale120;
@@ -192,7 +208,12 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         _cgsWinID = 0u;
     }
     if (_cgCtx) CGContextRelease(_cgCtx);
-    if (_ioSurf) KidoIOSurfaceRelease(_ioSurf);
+    for (uint32_t i = 0u; i < kAkBackBufCnt; i++) {
+        if (_ioSurf[i]) KidoIOSurfaceRelease(_ioSurf[i]);
+        KAK_RELEASE(_slotInFlightCB[i]);
+        KAK_RELEASE(_backingTex[i]);
+    }
+    KAK_RELEASE(_presentEvent);
     [_contentView kidoSetWindow:nil];
     KAK_RELEASE(_contentView);
     KAK_RELEASE(_title);
@@ -200,7 +221,6 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     KAK_RELEASE(_appearance);
     KAK_RELEASE(_slugRenderer);
     KAK_RELEASE(_cgUploadTex);
-    KAK_RELEASE(_backingTex);
     KAK_RELEASE(_sampler);
     KAK_RELEASE(_quadPSO);
     KAK_RELEASE(_mtlQueue);
@@ -217,33 +237,61 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     if (!dev) return;
     _mtlDevice = dev; /* takes +1 */
     _mtlQueue = [_mtlDevice newCommandQueue];
+    if ([(id)_mtlDevice respondsToSelector:@selector(newSharedEvent)])
+        _presentEvent = [_mtlDevice newSharedEvent];
+    else if ([(id)_mtlDevice respondsToSelector:@selector(newEvent)])
+        _presentEvent = [_mtlDevice newEvent];
 
-    NSError *err = nil;
-    id<MTLLibrary> lib = [_mtlDevice newLibraryWithSource:kAkQuadCompMSL options:nil error:&err];
-    if (lib) {
-        id<MTLFunction> vs = [lib newFunctionWithName:@"ak_quad_vs"];
-        id<MTLFunction> fs = [lib newFunctionWithName:@"ak_quad_fs"];
-        MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
-        desc.vertexFunction = vs;
-        desc.fragmentFunction = fs;
-        desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
-        desc.colorAttachments[0].blendingEnabled = YES;
-        desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
-        desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
-        desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
-        _quadPSO = [_mtlDevice newRenderPipelineStateWithDescriptor:desc error:&err];
-        KAK_RELEASE(desc);
-        KAK_RELEASE(vs);
-        KAK_RELEASE(fs);
-        KAK_RELEASE(lib);
+    NSString *devKey = [NSString stringWithFormat:@"%p", (__bridge void *)_mtlDevice];
+    pthread_mutex_lock(&gAkQuadPsoLock);
+    id<MTLRenderPipelineState> cachedPSO = gAkQuadPsoCache ? gAkQuadPsoCache[devKey] : nil;
+    id<MTLSamplerState> cachedSamp = gAkQuadSampCache ? gAkQuadSampCache[devKey] : nil;
+    if (cachedPSO) _quadPSO = KAK_RETAIN(cachedPSO);
+    if (cachedSamp) _sampler = KAK_RETAIN(cachedSamp);
+    pthread_mutex_unlock(&gAkQuadPsoLock);
+
+    if (!_quadPSO) {
+        NSError *err = nil;
+        id<MTLLibrary> lib = [_mtlDevice newLibraryWithSource:kAkQuadCompMSL options:nil error:&err];
+        if (lib) {
+            id<MTLFunction> vs = [lib newFunctionWithName:@"ak_quad_vs"];
+            id<MTLFunction> fs = [lib newFunctionWithName:@"ak_quad_fs"];
+            MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
+            desc.vertexFunction = vs;
+            desc.fragmentFunction = fs;
+            desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            desc.colorAttachments[0].blendingEnabled = YES;
+            desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorOne;
+            desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+            desc.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            _quadPSO = [_mtlDevice newRenderPipelineStateWithDescriptor:desc error:&err];
+            KAK_RELEASE(desc);
+            KAK_RELEASE(vs);
+            KAK_RELEASE(fs);
+            KAK_RELEASE(lib);
+        }
+        if (_quadPSO) {
+            pthread_mutex_lock(&gAkQuadPsoLock);
+            if (!gAkQuadPsoCache) gAkQuadPsoCache = [[NSMutableDictionary alloc] init];
+            gAkQuadPsoCache[devKey] = _quadPSO;
+            pthread_mutex_unlock(&gAkQuadPsoLock);
+        }
     }
 
-    MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
-    sd.minFilter = MTLSamplerMinMagFilterLinear;
-    sd.magFilter = MTLSamplerMinMagFilterLinear;
-    _sampler = [_mtlDevice newSamplerStateWithDescriptor:sd];
-    KAK_RELEASE(sd);
+    if (!_sampler) {
+        MTLSamplerDescriptor *sd = [[MTLSamplerDescriptor alloc] init];
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        _sampler = [_mtlDevice newSamplerStateWithDescriptor:sd];
+        KAK_RELEASE(sd);
+        if (_sampler) {
+            pthread_mutex_lock(&gAkQuadPsoLock);
+            if (!gAkQuadSampCache) gAkQuadSampCache = [[NSMutableDictionary alloc] init];
+            gAkQuadSampCache[devKey] = _sampler;
+            pthread_mutex_unlock(&gAkQuadPsoLock);
+        }
+    }
 
     _slugRenderer = [[KidoCTMetalSlugRenderer alloc] initWithDevice:_mtlDevice
                                                         pixelFormat:MTLPixelFormatBGRA8Unorm];
@@ -282,35 +330,55 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         ud.usage = MTLTextureUsageShaderRead;
         _cgUploadTex = [_mtlDevice newTextureWithDescriptor:ud];
 
-        KAK_RELEASE(_backingTex);
+        BOOL canIOSurf = [(id)_mtlDevice respondsToSelector:@selector(kidoSupportsIOSurface)] &&
+                         [(id)_mtlDevice kidoSupportsIOSurface];
+
         MTLTextureDescriptor *bd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                       width:_physW
                                                                                      height:_physH
                                                                                   mipmapped:NO];
         bd.storageMode = MTLStorageModePrivate;
         bd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
-        _backingTex = [_mtlDevice newTextureWithDescriptor:bd];
 
-        if (_backingTex &&
-            [(id)_mtlDevice respondsToSelector:@selector(kidoSupportsIOSurface)] &&
-            [(id)_mtlDevice kidoSupportsIOSurface]) {
-            struct kmtl_iosurface_info sinfo;
-            memset(&sinfo, 0, sizeof(sinfo));
-            if ([(id)_mtlDevice kidoExportTexture:_backingTex outInfo:&sinfo]) {
-                if (_ioSurf) KidoIOSurfaceRelease(_ioSurf);
-                _ioSurf = KidoIOSurfaceCreateWithToken(sinfo.token, sinfo.width, sinfo.height,
-                                                       sinfo.pixel_format, sinfo.bytes_per_row);
-                uint8_t tok[YZ_TOKEN_LEN];
-                if (_ioSurf && KidoIOSurfaceGetToken(_ioSurf, tok)) {
-                    CGSBindSurface(_cid, _cgsWinID, _cgsSurfID, sinfo.width, sinfo.height,
-                                   sinfo.pixel_format, sinfo.bytes_per_row, _scale120, tok);
-                } else {
-                    CGSBindSurface(_cid, _cgsWinID, _cgsSurfID, sinfo.width, sinfo.height,
-                                   sinfo.pixel_format, sinfo.bytes_per_row, _scale120, sinfo.token);
+        for (uint32_t i = 0u; i < kAkBackBufCnt; i++) {
+            if (_slotInFlightCB[i]) {
+                [_slotInFlightCB[i] waitUntilCompleted];
+                KAK_RELEASE(_slotInFlightCB[i]);
+                _slotInFlightCB[i] = nil;
+            }
+            KAK_RELEASE(_backingTex[i]);
+            _backingTex[i] = [_mtlDevice newTextureWithDescriptor:bd];
+            if (_ioSurf[i]) {
+                KidoIOSurfaceRelease(_ioSurf[i]);
+                _ioSurf[i] = NULL;
+            }
+            _backingHasToken[i] = NO;
+            _slotUIEpoch[i] = 0ULL;
+
+            if (_backingTex[i] && canIOSurf) {
+                struct kmtl_iosurface_info sinfo;
+                memset(&sinfo, 0, sizeof(sinfo));
+                if ([(id)_mtlDevice kidoExportTexture:_backingTex[i] outInfo:&sinfo]) {
+                    _ioSurf[i] = KidoIOSurfaceCreateWithToken(sinfo.token, sinfo.width, sinfo.height,
+                                                              sinfo.pixel_format, sinfo.bytes_per_row);
+                    uint8_t tok[YZ_TOKEN_LEN];
+                    if (_ioSurf[i] && KidoIOSurfaceGetToken(_ioSurf[i], tok))
+                        memcpy(_backingTokens[i], tok, YZ_TOKEN_LEN);
+                    else
+                        memcpy(_backingTokens[i], sinfo.token, YZ_TOKEN_LEN);
+                    _backingPxFmt[i] = sinfo.pixel_format;
+                    _backingBPR[i] = sinfo.bytes_per_row;
+                    _backingHasToken[i] = YES;
                 }
             }
         }
+        _backingSlot = 0u;
+        if (_backingHasToken[0]) {
+            CGSBindSurface(_cid, _cgsWinID, _cgsSurfID, _physW, _physH,
+                           _backingPxFmt[0], _backingBPR[0], _scale120, _backingTokens[0]);
+        }
     }
+    _uiEpoch++;
     _needsComposite = YES;
     _needsRedrawUI = YES;
 }
@@ -440,6 +508,8 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
 
 - (void)close
 {
+    NSWindow *keepAlive = KAK_AUTORELEASE(KAK_RETAIN(self));
+    (void)keepAlive;
     if (_delegate && [_delegate respondsToSelector:@selector(windowShouldClose:)]) {
         if (![_delegate windowShouldClose:self])
             return;
@@ -450,6 +520,15 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     [[NSNotificationCenter defaultCenter] postNotification:n];
     [self orderOut:nil];
     [NSApp kidoUnregisterWindow:self];
+}
+
+- (void)kidoWillRemoveView:(NSView *)view
+{
+    if (!view) return;
+    if (_firstResponder == view)
+        _firstResponder = self;
+    if (_mouseDownView == view)
+        _mouseDownView = nil;
 }
 
 - (void)kidoSetKeyWindowFlag:(BOOL)isKey
@@ -505,7 +584,7 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         CGContextScaleCTM(_cgCtx, scale, scale);
 
         KidoCTMetalSlugSink *sink = nil;
-        if (_slugRenderer && _backingTex && _mtlQueue && _quadPSO) {
+        if (_slugRenderer && _backingTex[0] && _mtlQueue && _quadPSO) {
             [_slugRenderer beginFrameWithViewportWidth:_physW height:_physH];
             sink = KAK_AUTORELEASE([[KidoCTMetalSlugSink alloc] initWithRenderer:_slugRenderer
                                                                      scaleFactor:(float)scale
@@ -520,48 +599,124 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         CGContextRestoreGState(_cgCtx);
 
         if (_cgUploadTex)
-            KidoCGContextUploadToMTLTexture(_cgCtx, _cgUploadTex);
+            KidoCGContextUploadDirtyToMTLTexture(_cgCtx, _cgUploadTex);
+        _uiEpoch++;
     }
 
-    /* Pass 2: Pure GPU composite pass (CoreGraphics layer + hosted CAMetalLayer subviews + Slug text). */
-    if (_mtlDevice && _mtlQueue && _backingTex && _cgUploadTex && _quadPSO) {
+    /* Pass 2: Pure GPU composite pass into double-buffered backing IOSurface. */
+    uint32_t slot = (_backingTex[1] != nil) ? (_backingSlot % kAkBackBufCnt) : 0u;
+    id<MTLTexture> dstTex = _backingTex[slot];
+    if (_mtlDevice && _mtlQueue && dstTex && _cgUploadTex && _quadPSO) {
+        NSMutableArray *metalViews = [NSMutableArray array];
+        [_contentView kidoCollectHostedMetalViews:metalViews];
+
+        BOOL needFullUI = (_slotUIEpoch[slot] != _uiEpoch);
+        if (!needFullUI && metalViews.count == 0u)
+            return;
+
+        /* Ensure this double-buffer slot's previous GPU pass (2 frames ago) is complete. */
+        if (_slotInFlightCB[slot]) {
+            [_slotInFlightCB[slot] waitUntilCompleted];
+            KAK_RELEASE(_slotInFlightCB[slot]);
+            _slotInFlightCB[slot] = nil;
+        }
+
+        NSMutableArray *readyViews = [NSMutableArray arrayWithCapacity:metalViews.count];
+        NSMutableArray *subTextures = [NSMutableArray arrayWithCapacity:metalViews.count];
+        NSMutableArray *subWaitEvents = [NSMutableArray arrayWithCapacity:metalViews.count];
+        uint64_t subWaitVals[16];
+        NSUInteger subCount = 0u;
+
+        for (NSView *mv in metalViews) {
+            if (subCount >= 16u) break;
+            id waitEv = nil;
+            uint64_t waitVal = 0ULL;
+            id<MTLTexture> subTex = [KidoAKMetalHost latestTextureForLayer:(CAMetalLayer *)mv.layer
+                                                              outWaitEvent:&waitEv
+                                                              outWaitValue:&waitVal];
+            if (!subTex) continue;
+            [readyViews addObject:mv];
+            [subTextures addObject:subTex];
+            [subWaitEvents addObject:(waitEv ?: [NSNull null])];
+            subWaitVals[subCount++] = waitVal;
+        }
+
+        if (!needFullUI && subCount == 0u)
+            return;
+
+        id<MTLCommandBuffer> cb = [_mtlQueue commandBuffer];
+        if (!cb) return;
+
+        /* Cross-queue GPU barrier: wait for every subview's MTLCommandQueue before sampling. */
+        if ([cb respondsToSelector:@selector(encodeWaitForEvent:value:)]) {
+            for (NSUInteger i = 0u; i < subCount; i++) {
+                id ev = subWaitEvents[i];
+                if (ev != [NSNull null] && subWaitVals[i] > 0ULL)
+                    [cb encodeWaitForEvent:ev value:subWaitVals[i]];
+            }
+        }
 
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
-        rpd.colorAttachments[0].texture = _backingTex;
-        rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rpd.colorAttachments[0].texture = dstTex;
+        rpd.colorAttachments[0].loadAction = needFullUI ? MTLLoadActionClear : MTLLoadActionLoad;
         rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
         rpd.colorAttachments[0].clearColor = MTLClearColorMake(bg.redComponent, bg.greenComponent,
                                                                bg.blueComponent, 1.0);
 
-        id<MTLCommandBuffer> cb = [_mtlQueue commandBuffer];
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
         [enc setViewport:(MTLViewport){ 0.0, 0.0, (double)_physW, (double)_physH, 0.0, 1.0 }];
-
-        /* 2a. Fullscreen CoreGraphics UI texture. */
         [enc setRenderPipelineState:_quadPSO];
+
         kak_quad_uniforms_t fullU = {
             { 0.0f, 0.0f, (float)_physW, (float)_physH },
             { (float)_physW, (float)_physH },
             0.0f, 0.0f
         };
-        [enc setVertexBytes:&fullU length:sizeof(fullU) atIndex:0];
-        [enc setFragmentBytes:&fullU length:sizeof(fullU) atIndex:0];
-        [enc setFragmentTexture:_cgUploadTex atIndex:0];
-        [enc setFragmentSamplerState:_sampler atIndex:0];
-        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
 
-        /* 2b. Composite any embedded CAMetalLayer subviews at their exact window frames. */
-        NSMutableArray *metalViews = [NSMutableArray array];
-        [_contentView kidoCollectHostedMetalViews:metalViews];
+        CGRect dmgRect = CGRectNull;
+        if (needFullUI) {
+            /* 2a. Fullscreen CoreGraphics UI texture. */
+            [enc setVertexBytes:&fullU length:sizeof(fullU) atIndex:0];
+            [enc setFragmentBytes:&fullU length:sizeof(fullU) atIndex:0];
+            [enc setFragmentTexture:_cgUploadTex atIndex:0];
+            [enc setFragmentSamplerState:_sampler atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+        }
+
+        /* 2b. Composite embedded CAMetalLayer subviews at their exact window frames. */
         CGFloat contentH = _contentView.bounds.size.height;
-        for (NSView *mv in metalViews) {
-            id<MTLTexture> subTex = [KidoAKMetalHost latestTextureForLayer:(CAMetalLayer *)mv.layer];
-            if (!subTex) continue;
+        for (NSUInteger i = 0u; i < subCount; i++) {
+            NSView *mv = readyViews[i];
+            id<MTLTexture> subTex = subTextures[i];
+
             NSRect winRect = [mv convertRect:mv.bounds toView:_contentView];
             float dx = (float)(winRect.origin.x * scale);
             float dy = (float)((contentH - (winRect.origin.y + winRect.size.height)) * scale);
             float dw = (float)(winRect.size.width * scale);
             float dh = (float)(winRect.size.height * scale);
+
+            if (!needFullUI) {
+                /* Scissored incremental update: restore clean card pixels under 1px rounded corners, then draw subview. */
+                int32_t sx0 = (int32_t)floorf(dx);
+                int32_t sy0 = (int32_t)floorf(dy);
+                int32_t sx1 = (int32_t)ceilf(dx + dw);
+                int32_t sy1 = (int32_t)ceilf(dy + dh);
+                if (sx0 < 0) sx0 = 0;
+                if (sy0 < 0) sy0 = 0;
+                if (sx1 > (int32_t)_physW) sx1 = (int32_t)_physW;
+                if (sy1 > (int32_t)_physH) sy1 = (int32_t)_physH;
+                if (sx1 <= sx0 || sy1 <= sy0) continue;
+                [enc setScissorRect:(MTLScissorRect){ (NSUInteger)sx0, (NSUInteger)sy0,
+                                                      (NSUInteger)(sx1 - sx0), (NSUInteger)(sy1 - sy0) }];
+                [enc setVertexBytes:&fullU length:sizeof(fullU) atIndex:0];
+                [enc setFragmentBytes:&fullU length:sizeof(fullU) atIndex:0];
+                [enc setFragmentTexture:_cgUploadTex atIndex:0];
+                [enc setFragmentSamplerState:_sampler atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                dmgRect = CGRectUnion(dmgRect, CGRectMake((CGFloat)sx0, (CGFloat)sy0,
+                                                          (CGFloat)(sx1 - sx0), (CGFloat)(sy1 - sy0)));
+            }
+
             kak_quad_uniforms_t subU = {
                 { dx, dy, dw, dh },
                 { (float)_physW, (float)_physH },
@@ -574,13 +729,33 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
         }
 
-        /* 2c. Render all CoreText EN/ZH/JA glyphs via HarfBuzz 15+ hb-gpu Slug Metal MSL! */
-        if (_slugRenderer)
-            [_slugRenderer encodeIntoRenderEncoder:enc];
+        if (!needFullUI) {
+            [enc setScissorRect:(MTLScissorRect){ 0u, 0u, (NSUInteger)_physW, (NSUInteger)_physH }];
+        } else {
+            /* 2c. Render all CoreText EN/ZH/JA glyphs via HarfBuzz 15+ hb-gpu Slug Metal MSL! */
+            if (_slugRenderer)
+                [_slugRenderer encodeIntoRenderEncoder:enc];
+            _slotUIEpoch[slot] = _uiEpoch;
+        }
 
         [enc endEncoding];
+
+        uint64_t sigVal = 0ULL;
+        if (_presentEvent && [cb respondsToSelector:@selector(encodeSignalEvent:value:)]) {
+            sigVal = ++_presentSeq;
+            [cb encodeSignalEvent:_presentEvent value:sigVal];
+        }
         [cb commit];
-        CGSFlushSurface(_cid, _cgsWinID, _cgsSurfID, NULL);
+        _slotInFlightCB[slot] = KAK_RETAIN(cb);
+
+        if (_backingHasToken[slot]) {
+            KidoSkyLightBindSurfaceWithSync(_cid, _cgsWinID, _cgsSurfID, _physW, _physH,
+                                            _backingPxFmt[slot], _backingBPR[slot], _scale120,
+                                            _backingTokens[slot], 0ULL, sigVal);
+        }
+        const CGRect *dmgPtr = (!needFullUI && !CGRectIsNull(dmgRect)) ? &dmgRect : NULL;
+        CGSFlushSurface(_cid, _cgsWinID, _cgsSurfID, dmgPtr);
+        _backingSlot = (_backingTex[1] != nil) ? (1u - slot) : 0u;
     }
 }
 

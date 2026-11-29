@@ -566,6 +566,7 @@ KCG_EXPORT void KidoCGContextSetMetalTextSink(CGContextRef c, id sink);
 KCG_EXPORT id KidoCGContextGetMetalTextSink(CGContextRef c);
 /* Upload CGBitmapContext pixels into an MTLTexture (or create one on MTLDevice). */
 KCG_EXPORT BOOL KidoCGContextUploadToMTLTexture(CGContextRef c, id mtlTexture);
+KCG_EXPORT BOOL KidoCGContextUploadDirtyToMTLTexture(CGContextRef c, id mtlTexture);
 KCG_EXPORT id KidoCGContextCreateMTLTexture(CGContextRef c, id mtlDevice);
 #endif
 

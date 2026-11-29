@@ -102,6 +102,7 @@ typedef enum kct_font_slot {
 @end
 
 /* Internal font discovery & fallback helpers shared across CoreText. */
+KidoCTFont *KidoCTUnwrapFont(CTFontRef font);
 KidoCTFont *KidoCTFontCreateForSlot(kct_font_slot_t slot, CGFloat size, float weight);
 KidoCTFont *KidoCTFontResolveFallback(KidoCTFont *baseFont, uint32_t cp, BOOL preferJP);
 KidoCTFont *KidoCTFontForCGFont(CGFontRef cgFont, CGFloat size);

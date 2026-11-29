@@ -16,7 +16,16 @@ enum {
     kKcgTypePath         = 0x4B434705u,
     kKcgTypeFont         = 0x4B434706u,
     kKcgInitPathCap      = 32u,
+    kKcgMaxDim           = 16384u,
+    kKcgMaxPathOps       = 1048576u,
+    kKcgMaxArcSteps      = 256,
 };
+
+static inline bool kcg_rect_finite_core(CGRect r)
+{
+    return isfinite(r.origin.x) && isfinite(r.origin.y) &&
+           isfinite(r.size.width) && isfinite(r.size.height);
+}
 
 /* --- Geometry Constants & Functions --- */
 
@@ -599,7 +608,14 @@ CGImageRef CGImageCreate(size_t width,
 {
     (void)decode;
     (void)intent;
-    if (width == 0u || height == 0u || !provider)
+    if (width == 0u || height == 0u || width > kKcgMaxDim || height > kKcgMaxDim ||
+        bitsPerComponent != 8u || !provider)
+        return NULL;
+    size_t minRow = 0u;
+    size_t totalBytes = 0u;
+    if (__builtin_mul_overflow(width, (size_t)4u, &minRow) ||
+        bytesPerRow < minRow ||
+        __builtin_mul_overflow(height, bytesPerRow, &totalBytes))
         return NULL;
     KidoCGImage *img = [[KidoCGImage alloc] init];
     img.width = width;
@@ -690,9 +706,16 @@ static CGPoint kcg_xf(CGPoint p, const CGAffineTransform *m)
 
 - (void)appendOp:(CGPathElementType)type p0:(CGPoint)p0 p1:(CGPoint)p1 p2:(CGPoint)p2
 {
+    if (_count >= kKcgMaxPathOps)
+        return;
     if (_count == _cap) {
         size_t ncap = _cap ? (_cap * 2u) : kKcgInitPathCap;
-        kcg_path_op_t *na = (kcg_path_op_t *)realloc(_ops, ncap * sizeof(kcg_path_op_t));
+        if (ncap > kKcgMaxPathOps) ncap = kKcgMaxPathOps;
+        if (ncap <= _count) return;
+        size_t allocBytes = 0u;
+        if (__builtin_mul_overflow(ncap, sizeof(kcg_path_op_t), &allocBytes))
+            return;
+        kcg_path_op_t *na = (kcg_path_op_t *)realloc(_ops, allocBytes);
         if (!na) return;
         _ops = na;
         _cap = ncap;
@@ -880,7 +903,7 @@ void CGPathCloseSubpath(CGMutablePathRef path)
 
 void CGPathAddRect(CGMutablePathRef path, const CGAffineTransform *m, CGRect rect)
 {
-    if (!path || CGRectIsNull(rect)) return;
+    if (!path || CGRectIsNull(rect) || !kcg_rect_finite_core(rect)) return;
     CGRect r = CGRectStandardize(rect);
     CGFloat x0 = r.origin.x, y0 = r.origin.y;
     CGFloat x1 = x0 + r.size.width, y1 = y0 + r.size.height;
@@ -894,7 +917,7 @@ void CGPathAddRect(CGMutablePathRef path, const CGAffineTransform *m, CGRect rec
 void CGPathAddRoundedRect(CGMutablePathRef path, const CGAffineTransform *m,
                           CGRect rect, CGFloat cw, CGFloat ch)
 {
-    if (!path || CGRectIsNull(rect)) return;
+    if (!path || CGRectIsNull(rect) || !kcg_rect_finite_core(rect) || !isfinite(cw) || !isfinite(ch)) return;
     CGRect r = CGRectStandardize(rect);
     if (cw <= 0.0 || ch <= 0.0) {
         CGPathAddRect(path, m, r);
@@ -922,7 +945,7 @@ void CGPathAddRoundedRect(CGMutablePathRef path, const CGAffineTransform *m,
 
 void CGPathAddEllipseInRect(CGMutablePathRef path, const CGAffineTransform *m, CGRect rect)
 {
-    if (!path || CGRectIsNull(rect)) return;
+    if (!path || CGRectIsNull(rect) || !kcg_rect_finite_core(rect)) return;
     CGRect r = CGRectStandardize(rect);
     CGPathAddRoundedRect(path, m, r, r.size.width * 0.5, r.size.height * 0.5);
 }
@@ -931,15 +954,31 @@ void CGPathAddArc(CGMutablePathRef path, const CGAffineTransform *m,
                   CGFloat x, CGFloat y, CGFloat radius,
                   CGFloat startAngle, CGFloat endAngle, bool clockwise)
 {
-    if (!path || radius <= 0.0) return;
+    if (!path || !isfinite(x) || !isfinite(y) || !isfinite(radius) ||
+        !isfinite(startAngle) || !isfinite(endAngle) || radius <= 0.0)
+        return;
+    const CGFloat twoPi = 2.0 * M_PI;
     CGFloat sweep = endAngle - startAngle;
+    if (!isfinite(sweep))
+        return;
     if (clockwise) {
-        while (sweep > 0.0) sweep -= 2.0 * M_PI;
+        if (sweep > 0.0) {
+            sweep = fmod(sweep, twoPi);
+            if (sweep > 0.0) sweep -= twoPi;
+        } else if (sweep < -twoPi) {
+            sweep = -twoPi;
+        }
     } else {
-        while (sweep < 0.0) sweep += 2.0 * M_PI;
+        if (sweep < 0.0) {
+            sweep = fmod(sweep, twoPi);
+            if (sweep < 0.0) sweep += twoPi;
+        } else if (sweep > twoPi) {
+            sweep = twoPi;
+        }
     }
     int steps = (int)ceil(fabs(sweep) / (M_PI / 16.0));
     if (steps < 1) steps = 1;
+    if (steps > kKcgMaxArcSteps) steps = kKcgMaxArcSteps;
     KidoCGPath *p = KCG_BRIDGE(KidoCGPath *, path);
     CGFloat sx = x + radius * cos(startAngle);
     CGFloat sy = y + radius * sin(startAngle);
@@ -957,27 +996,42 @@ void CGPathAddPath(CGMutablePathRef path1, const CGAffineTransform *m, CGPathRef
 {
     KidoCGPath *p1 = KCG_BRIDGE(KidoCGPath *, path1);
     KidoCGPath *p2 = KCG_BRIDGE(KidoCGPath *, path2);
-    if (!p1 || !p2) return;
-    for (size_t i = 0; i < p2->_count; i++) {
-        kcg_path_op_t *op = &p2->_ops[i];
-        switch (op->type) {
+    if (!p1 || !p2 || p2->_count == 0u) return;
+
+    size_t srcCount = p2->_count;
+    kcg_path_op_t *snap = NULL;
+    const kcg_path_op_t *srcOps = p2->_ops;
+    if (p1 == p2) {
+        size_t bytes = 0u;
+        if (__builtin_mul_overflow(srcCount, sizeof(kcg_path_op_t), &bytes))
+            return;
+        snap = (kcg_path_op_t *)malloc(bytes);
+        if (!snap) return;
+        memcpy(snap, p2->_ops, bytes);
+        srcOps = snap;
+    }
+
+    for (size_t i = 0; i < srcCount; i++) {
+        kcg_path_op_t op = srcOps[i];
+        switch (op.type) {
         case kCGPathElementMoveToPoint:
-            [p1 appendOp:op->type p0:kcg_xf(op->pts[0], m) p1:CGPointZero p2:CGPointZero];
+            [p1 appendOp:op.type p0:kcg_xf(op.pts[0], m) p1:CGPointZero p2:CGPointZero];
             break;
         case kCGPathElementAddLineToPoint:
-            [p1 appendOp:op->type p0:kcg_xf(op->pts[0], m) p1:CGPointZero p2:CGPointZero];
+            [p1 appendOp:op.type p0:kcg_xf(op.pts[0], m) p1:CGPointZero p2:CGPointZero];
             break;
         case kCGPathElementAddQuadCurveToPoint:
-            [p1 appendOp:op->type p0:kcg_xf(op->pts[0], m) p1:kcg_xf(op->pts[1], m) p2:CGPointZero];
+            [p1 appendOp:op.type p0:kcg_xf(op.pts[0], m) p1:kcg_xf(op.pts[1], m) p2:CGPointZero];
             break;
         case kCGPathElementAddCurveToPoint:
-            [p1 appendOp:op->type p0:kcg_xf(op->pts[0], m) p1:kcg_xf(op->pts[1], m) p2:kcg_xf(op->pts[2], m)];
+            [p1 appendOp:op.type p0:kcg_xf(op.pts[0], m) p1:kcg_xf(op.pts[1], m) p2:kcg_xf(op.pts[2], m)];
             break;
         case kCGPathElementCloseSubpath:
-            [p1 appendOp:op->type p0:CGPointZero p1:CGPointZero p2:CGPointZero];
+            [p1 appendOp:op.type p0:CGPointZero p1:CGPointZero p2:CGPointZero];
             break;
         }
     }
+    free(snap);
 }
 
 bool CGPathContainsPoint(CGPathRef path, const CGAffineTransform *m, CGPoint point, bool eoFill)

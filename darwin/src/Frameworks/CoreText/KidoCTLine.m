@@ -4,6 +4,7 @@
  */
 #import "KidoCTInternal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -142,13 +143,9 @@ static KidoCTFont *kct_extract_font(NSDictionary *attrs)
 {
     id fobj = attrs ? attrs[KCT_BRIDGE(NSString *, kCTFontAttributeName)] : nil;
     if (fobj) {
-        if ([fobj isKindOfClass:[KidoCTFont class]])
-            return KCT_RETAIN((KidoCTFont *)fobj);
-        if ([fobj respondsToSelector:@selector(kidoCTFontRef)]) {
-            CTFontRef r = [fobj kidoCTFontRef];
-            if (r)
-                return KCT_RETAIN(KCT_BRIDGE(KidoCTFont *, r));
-        }
+        KidoCTFont *unwrapped = KidoCTUnwrapFont(KCT_BRIDGE(CTFontRef, fobj));
+        if (unwrapped)
+            return KCT_RETAIN(unwrapped);
     }
     return KidoCTFontCreateForSlot(KCT_SLOT_SANS, 13.0, 400.0f);
 }
@@ -211,8 +208,13 @@ static KidoCTRun *kct_shape_subrun(NSString *fullStr,
 {
     if (!font || !font->_hbFont || subRange.length == 0u)
         return nil;
+    if (subRange.length > (NSUInteger)INT_MAX)
+        subRange.length = (NSUInteger)INT_MAX;
 
-    unichar *u16 = (unichar *)malloc(subRange.length * sizeof(unichar));
+    size_t u16Bytes = 0u;
+    if (__builtin_mul_overflow(subRange.length, sizeof(unichar), &u16Bytes))
+        return nil;
+    unichar *u16 = (unichar *)malloc(u16Bytes);
     if (!u16) return nil;
     [fullStr getCharacters:u16 range:subRange];
 
@@ -249,6 +251,12 @@ static KidoCTRun *kct_shape_subrun(NSString *fullStr,
         run->_positions = (CGPoint *)calloc(gcount, sizeof(CGPoint));
         run->_advances = (CGSize *)calloc(gcount, sizeof(CGSize));
         run->_stringIndices = (CFIndex *)calloc(gcount, sizeof(CFIndex));
+        if (!run->_glyphs || !run->_positions || !run->_advances || !run->_stringIndices) {
+            run->_glyphCount = 0;
+            hb_buffer_destroy(buf);
+            KCT_RELEASE(run);
+            return nil;
+        }
         for (unsigned int i = 0u; i < gcount; i++) {
             run->_glyphs[i] = (CGGlyph)infos[i].codepoint;
             double ox = (double)poss[i].x_offset * scale;
@@ -298,9 +306,10 @@ const CGGlyph *CTRunGetGlyphsPtr(CTRunRef run)
 
 static void kct_clamp_range(CFIndex total, CFRange *r)
 {
+    if (total < 0) total = 0;
     if (r->location < 0) r->location = 0;
     if (r->location > total) r->location = total;
-    if (r->length <= 0 || r->location + r->length > total)
+    if (r->length <= 0 || r->length > total - r->location)
         r->length = total - r->location;
 }
 

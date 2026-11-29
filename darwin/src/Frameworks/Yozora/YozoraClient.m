@@ -7,6 +7,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -28,6 +29,8 @@ enum {
 };
 
 @interface YozoraClient () {
+    pthread_mutex_t _txLock;
+    pthread_mutex_t _rxLock;
     NSString *_appID;
     int _fd;
     BOOL _connected;
@@ -60,6 +63,8 @@ enum {
 {
     self = [super init];
     if (self) {
+        pthread_mutex_init(&_txLock, NULL);
+        pthread_mutex_init(&_rxLock, NULL);
         _appID = [appID.length > 0 ? appID : @"sh.kido.client" copy];
         _fd = -1;
         _nextObjID = 1u;
@@ -84,10 +89,12 @@ enum {
     YZC_RELEASE(_onWindowConfig);
     YZC_RELEASE(_onSemanticAction);
     YZC_RELEASE(_onSemanticReply);
+    pthread_mutex_destroy(&_rxLock);
+    pthread_mutex_destroy(&_txLock);
     YZC_SUPER_DEALLOC();
 }
 
-- (BOOL)sendAllBytes:(const uint8_t *)buf length:(size_t)len
+- (BOOL)sendAllBytesLocked:(const uint8_t *)buf length:(size_t)len
 {
     if (_fd < 0)
         return NO;
@@ -109,12 +116,12 @@ enum {
     return YES;
 }
 
-- (BOOL)sendFrameDomain:(uint16_t)domain
-                     op:(uint16_t)op
-                  flags:(uint16_t)flags
-                  objID:(uint32_t)objID
-                payload:(const void *)payload
-             payloadLen:(uint32_t)payloadLen
+- (BOOL)sendFrameLockedDomain:(uint16_t)domain
+                           op:(uint16_t)op
+                        flags:(uint16_t)flags
+                        objID:(uint32_t)objID
+                      payload:(const void *)payload
+                   payloadLen:(uint32_t)payloadLen
 {
     if (!_connected || _fd < 0 || payloadLen > YZ_MAX_PAYLOAD)
         return NO;
@@ -129,18 +136,52 @@ enum {
     hdr.seq = _nextSeq++;
     hdr.payload_len = payloadLen;
 
-    if (![self sendAllBytes:(const uint8_t *)&hdr length:sizeof(hdr)])
+    if (![self sendAllBytesLocked:(const uint8_t *)&hdr length:sizeof(hdr)])
         return NO;
     if (payloadLen > 0 && payload)
-        return [self sendAllBytes:(const uint8_t *)payload length:payloadLen];
+        return [self sendAllBytesLocked:(const uint8_t *)payload length:payloadLen];
     return YES;
+}
+
+- (BOOL)sendFrameDomain:(uint16_t)domain
+                     op:(uint16_t)op
+                  flags:(uint16_t)flags
+                  objID:(uint32_t)objID
+                payload:(const void *)payload
+             payloadLen:(uint32_t)payloadLen
+{
+    pthread_mutex_lock(&_txLock);
+    BOOL ok = [self sendFrameLockedDomain:domain op:op flags:flags
+                                    objID:objID payload:payload payloadLen:payloadLen];
+    pthread_mutex_unlock(&_txLock);
+    return ok;
+}
+
+- (uint32_t)allocNextObjID
+{
+    pthread_mutex_lock(&_txLock);
+    uint32_t oid = _nextObjID++;
+    pthread_mutex_unlock(&_txLock);
+    return oid;
+}
+
+- (uint32_t)allocNextOfferID
+{
+    pthread_mutex_lock(&_txLock);
+    uint32_t oid = _nextOfferID++;
+    pthread_mutex_unlock(&_txLock);
+    return oid;
 }
 
 - (BOOL)connectToPath:(NSString *)socketPath error:(NSError **)errorOut
 {
-    if (_connected)
+    pthread_mutex_lock(&_txLock);
+    if (_connected) {
+        pthread_mutex_unlock(&_txLock);
         return YES;
+    }
     if (socketPath.length == 0) {
+        pthread_mutex_unlock(&_txLock);
         if (errorOut)
             *errorOut = [NSError errorWithDomain:NSPOSIXErrorDomain code:EINVAL userInfo:nil];
         return NO;
@@ -148,8 +189,10 @@ enum {
 
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
+        int err = errno;
+        pthread_mutex_unlock(&_txLock);
         if (errorOut)
-            *errorOut = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+            *errorOut = [NSError errorWithDomain:NSPOSIXErrorDomain code:err userInfo:nil];
         return NO;
     }
 #ifdef SO_NOSIGPIPE
@@ -163,6 +206,7 @@ enum {
     const char *cpath = socketPath.fileSystemRepresentation;
     if (!cpath || strlen(cpath) >= sizeof(addr.sun_path)) {
         close(fd);
+        pthread_mutex_unlock(&_txLock);
         if (errorOut)
             *errorOut = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENAMETOOLONG userInfo:nil];
         return NO;
@@ -172,6 +216,7 @@ enum {
     if (connect(fd, (struct sockaddr *)&addr, (socklen_t)sizeof(addr)) < 0) {
         int err = errno;
         close(fd);
+        pthread_mutex_unlock(&_txLock);
         if (errorOut)
             *errorOut = [NSError errorWithDomain:NSPOSIXErrorDomain code:err userInfo:nil];
         return NO;
@@ -189,7 +234,10 @@ enum {
     hi.proto_ver = YZ_PROTO_VER;
     hi.client_caps = 0xFFu;
     strlcpy(hi.app_id, _appID.UTF8String ?: "sh.kido.client", sizeof(hi.app_id));
-    if (![self sendFrameDomain:YZ_DOM_CORE op:YZ_OP_HELLO flags:0 objID:0 payload:&hi payloadLen:sizeof(hi)]) {
+    BOOL sentHi = [self sendFrameLockedDomain:YZ_DOM_CORE op:YZ_OP_HELLO flags:0
+                                        objID:0 payload:&hi payloadLen:sizeof(hi)];
+    pthread_mutex_unlock(&_txLock);
+    if (!sentHi) {
         [self disconnect];
         if (errorOut)
             *errorOut = [NSError errorWithDomain:NSPOSIXErrorDomain code:EIO userInfo:nil];
@@ -207,12 +255,16 @@ enum {
 
 - (void)disconnect
 {
+    pthread_mutex_lock(&_rxLock);
+    pthread_mutex_lock(&_txLock);
     if (_fd >= 0) {
         close(_fd);
         _fd = -1;
     }
     _connected = NO;
     [_rxBuf setLength:0];
+    pthread_mutex_unlock(&_txLock);
+    pthread_mutex_unlock(&_rxLock);
 }
 
 - (void)handleIncomingFrame:(yz_frame_hdr_t)hdr payload:(const uint8_t *)pay
@@ -326,45 +378,68 @@ enum {
 
 - (NSUInteger)pollEventsTimeoutMs:(int)timeoutMs
 {
-    if (!_connected || _fd < 0)
+    pthread_mutex_lock(&_txLock);
+    int fd = _fd;
+    BOOL conn = _connected;
+    pthread_mutex_unlock(&_txLock);
+    if (!conn || fd < 0)
         return 0;
 
-    struct pollfd pfd = {.fd = _fd, .events = POLLIN};
+    struct pollfd pfd = {.fd = fd, .events = POLLIN};
     int r = poll(&pfd, 1, timeoutMs);
+
+    NSMutableArray *frames = [NSMutableArray array];
+    BOOL needDisconnect = NO;
+
+    pthread_mutex_lock(&_rxLock);
     if (r > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR))) {
         uint8_t tmp[kYzcReadChunk];
         for (;;) {
-            ssize_t n = recv(_fd, tmp, sizeof(tmp), 0);
+            ssize_t n = recv(fd, tmp, sizeof(tmp), 0);
             if (n > 0) {
                 [_rxBuf appendBytes:tmp length:(NSUInteger)n];
             } else if (n == 0) {
-                [self disconnect];
+                needDisconnect = YES;
                 break;
             } else if (errno == EINTR) {
                 continue;
             } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
                 break;
             } else {
-                [self disconnect];
+                needDisconnect = YES;
                 break;
             }
         }
     }
 
-    NSUInteger handled = 0;
     while (_rxBuf.length >= sizeof(yz_frame_hdr_t)) {
         yz_frame_hdr_t hdr;
         memcpy(&hdr, _rxBuf.bytes, sizeof(hdr));
         if (hdr.magic != YZ_MAGIC || hdr.version != YZ_PROTO_VER || hdr.payload_len > YZ_MAX_PAYLOAD) {
-            [self disconnect];
+            needDisconnect = YES;
             break;
         }
         size_t total = sizeof(hdr) + (size_t)hdr.payload_len;
         if (_rxBuf.length < total)
             break;
-        const uint8_t *pay = (const uint8_t *)_rxBuf.bytes + sizeof(hdr);
-        [self handleIncomingFrame:hdr payload:pay];
+        NSData *frameCopy = [NSData dataWithBytes:_rxBuf.bytes length:total];
+        if (frameCopy)
+            [frames addObject:frameCopy];
         [_rxBuf replaceBytesInRange:NSMakeRange(0, total) withBytes:NULL length:0];
+    }
+    pthread_mutex_unlock(&_rxLock);
+
+    if (needDisconnect)
+        [self disconnect];
+
+    NSUInteger handled = 0;
+    for (NSData *frame in frames) {
+        if (frame.length < sizeof(yz_frame_hdr_t))
+            continue;
+        yz_frame_hdr_t hdr;
+        memcpy(&hdr, frame.bytes, sizeof(hdr));
+        const uint8_t *pay = (const uint8_t *)frame.bytes + sizeof(hdr);
+        [self handleIncomingFrame:hdr payload:pay];
         handled++;
     }
     return handled;
@@ -372,7 +447,7 @@ enum {
 
 - (uint32_t)createSurface
 {
-    uint32_t sid = _nextObjID++;
+    uint32_t sid = [self allocNextObjID];
     if (![self sendFrameDomain:YZ_DOM_SURFACE op:YZ_OP_SURF_CREATE flags:0 objID:sid payload:NULL payloadLen:0])
         return 0;
     return sid;
@@ -429,7 +504,7 @@ enum {
 
 - (uint32_t)createWindowWithConfig:(yz_win_config_t)config
 {
-    uint32_t wid = _nextObjID++;
+    uint32_t wid = [self allocNextObjID];
     if (![self sendFrameDomain:YZ_DOM_WINDOW op:YZ_OP_WIN_CREATE flags:0
                          objID:wid payload:&config payloadLen:sizeof(config)])
         return 0;
@@ -484,7 +559,7 @@ enum {
     NSData *utiData = uti ? [uti dataUsingEncoding:NSUTF8StringEncoding] : [NSData data];
     yz_data_hdr_t dh;
     memset(&dh, 0, sizeof(dh));
-    dh.offer_id = _nextOfferID++;
+    dh.offer_id = [self allocNextOfferID];
     dh.uti_len = (uint32_t)utiData.length;
     dh.data_len = payload ? (uint32_t)payload.length : 0u;
 
@@ -512,7 +587,7 @@ enum {
 
 - (uint32_t)sendSemanticQuery:(NSData *)payload
 {
-    uint32_t reqID = _nextObjID++;
+    uint32_t reqID = [self allocNextObjID];
     const void *bytes = (payload && payload.length > 0) ? payload.bytes : NULL;
     uint32_t len = payload ? (uint32_t)payload.length : 0u;
     if (![self sendFrameDomain:YZ_DOM_SEMANTIC op:YZ_OP_SEM_QUERY flags:0

@@ -59,6 +59,7 @@
 - (void)kidoHandleSemanticAction:(yz_sem_action_t)act value:(NSString *)val;
 - (void)kidoSetKeyWindowFlag:(BOOL)isKey;
 - (void)kidoNotifyHostedMetalPresented;
+- (void)kidoWillRemoveView:(NSView *)view;
 @end
 
 @interface NSApplication (KidoInternal)
@@ -73,9 +74,13 @@
 /* Hosted CAMetalLayer subview swapchain manager (zero conflicts with Minato display). */
 @interface KidoAKMetalHost : NSObject
 + (void)installHooksOnce;
++ (void)hookCommandBufferClassForTesting:(Class)cls;
 + (void)bindLayer:(CAMetalLayer *)layer toView:(NSView *)view window:(NSWindow *)window;
 + (void)unbindLayer:(CAMetalLayer *)layer;
 + (BOOL)isLayerHosted:(CAMetalLayer *)layer;
 + (id<MTLTexture>)latestTextureForLayer:(CAMetalLayer *)layer;
++ (id<MTLTexture>)latestTextureForLayer:(CAMetalLayer *)layer
+                           outWaitEvent:(id *)outEvent
+                           outWaitValue:(uint64_t *)outValue;
 + (void)updateHostedLayerGeometry:(CAMetalLayer *)layer view:(NSView *)view scale:(CGFloat)scale;
 @end
