@@ -45,6 +45,8 @@ bool CGRectIsNull(CGRect rect)
 
 bool CGRectIsInfinite(CGRect rect)
 {
+    if (CGRectIsNull(rect))
+        return false;
     return isinf(rect.size.width) || isinf(rect.size.height);
 }
 
@@ -68,12 +70,56 @@ bool CGRectIsEmpty(CGRect rect)
     return CGRectIsNull(rect) || rect.size.width == 0.0 || rect.size.height == 0.0;
 }
 
-CGFloat CGRectGetMinX(CGRect rect) { if (CGRectIsNull(rect)) return INFINITY; CGRect s = CGRectStandardize(rect); return s.origin.x; }
-CGFloat CGRectGetMidX(CGRect rect) { if (CGRectIsNull(rect)) return INFINITY; CGRect s = CGRectStandardize(rect); return s.origin.x + s.size.width * 0.5; }
-CGFloat CGRectGetMaxX(CGRect rect) { if (CGRectIsNull(rect)) return INFINITY; CGRect s = CGRectStandardize(rect); return s.origin.x + s.size.width; }
-CGFloat CGRectGetMinY(CGRect rect) { if (CGRectIsNull(rect)) return INFINITY; CGRect s = CGRectStandardize(rect); return s.origin.y; }
-CGFloat CGRectGetMidY(CGRect rect) { if (CGRectIsNull(rect)) return INFINITY; CGRect s = CGRectStandardize(rect); return s.origin.y + s.size.height * 0.5; }
-CGFloat CGRectGetMaxY(CGRect rect) { if (CGRectIsNull(rect)) return INFINITY; CGRect s = CGRectStandardize(rect); return s.origin.y + s.size.height; }
+CGFloat CGRectGetMinX(CGRect rect)
+{
+    if (CGRectIsNull(rect)) return INFINITY;
+    CGRect s = CGRectStandardize(rect);
+    return s.origin.x;
+}
+
+CGFloat CGRectGetMidX(CGRect rect)
+{
+    if (CGRectIsNull(rect)) return INFINITY;
+    CGRect s = CGRectStandardize(rect);
+    if (isinf(s.origin.x) && s.origin.x < 0.0 && isinf(s.size.width) && s.size.width > 0.0)
+        return 0.0;
+    return s.origin.x + s.size.width * 0.5;
+}
+
+CGFloat CGRectGetMaxX(CGRect rect)
+{
+    if (CGRectIsNull(rect)) return INFINITY;
+    CGRect s = CGRectStandardize(rect);
+    if (isinf(s.origin.x) && s.origin.x < 0.0 && isinf(s.size.width) && s.size.width > 0.0)
+        return INFINITY;
+    return s.origin.x + s.size.width;
+}
+
+CGFloat CGRectGetMinY(CGRect rect)
+{
+    if (CGRectIsNull(rect)) return INFINITY;
+    CGRect s = CGRectStandardize(rect);
+    return s.origin.y;
+}
+
+CGFloat CGRectGetMidY(CGRect rect)
+{
+    if (CGRectIsNull(rect)) return INFINITY;
+    CGRect s = CGRectStandardize(rect);
+    if (isinf(s.origin.y) && s.origin.y < 0.0 && isinf(s.size.height) && s.size.height > 0.0)
+        return 0.0;
+    return s.origin.y + s.size.height * 0.5;
+}
+
+CGFloat CGRectGetMaxY(CGRect rect)
+{
+    if (CGRectIsNull(rect)) return INFINITY;
+    CGRect s = CGRectStandardize(rect);
+    if (isinf(s.origin.y) && s.origin.y < 0.0 && isinf(s.size.height) && s.size.height > 0.0)
+        return INFINITY;
+    return s.origin.y + s.size.height;
+}
+
 CGFloat CGRectGetWidth(CGRect rect) { return CGRectIsNull(rect) ? 0.0 : fabs(rect.size.width); }
 CGFloat CGRectGetHeight(CGRect rect) { return CGRectIsNull(rect) ? 0.0 : fabs(rect.size.height); }
 
@@ -130,12 +176,12 @@ CGRect CGRectUnion(CGRect r1, CGRect r2)
 {
     if (CGRectIsNull(r1)) return r2;
     if (CGRectIsNull(r2)) return r1;
-    CGRect s1 = CGRectStandardize(r1);
-    CGRect s2 = CGRectStandardize(r2);
-    CGFloat x0 = fmin(s1.origin.x, s2.origin.x);
-    CGFloat y0 = fmin(s1.origin.y, s2.origin.y);
-    CGFloat x1 = fmax(s1.origin.x + s1.size.width, s2.origin.x + s2.size.width);
-    CGFloat y1 = fmax(s1.origin.y + s1.size.height, s2.origin.y + s2.size.height);
+    if (CGRectIsInfinite(r1) || CGRectIsInfinite(r2))
+        return CGRectInfinite;
+    CGFloat x0 = fmin(CGRectGetMinX(r1), CGRectGetMinX(r2));
+    CGFloat y0 = fmin(CGRectGetMinY(r1), CGRectGetMinY(r2));
+    CGFloat x1 = fmax(CGRectGetMaxX(r1), CGRectGetMaxX(r2));
+    CGFloat y1 = fmax(CGRectGetMaxY(r1), CGRectGetMaxY(r2));
     return CGRectMake(x0, y0, x1 - x0, y1 - y0);
 }
 
@@ -143,12 +189,16 @@ CGRect CGRectIntersection(CGRect r1, CGRect r2)
 {
     if (CGRectIsNull(r1) || CGRectIsNull(r2))
         return CGRectNull;
-    CGRect s1 = CGRectStandardize(r1);
-    CGRect s2 = CGRectStandardize(r2);
-    CGFloat x0 = fmax(s1.origin.x, s2.origin.x);
-    CGFloat y0 = fmax(s1.origin.y, s2.origin.y);
-    CGFloat x1 = fmin(s1.origin.x + s1.size.width, s2.origin.x + s2.size.width);
-    CGFloat y1 = fmin(s1.origin.y + s1.size.height, s2.origin.y + s2.size.height);
+    if (CGRectIsInfinite(r1) && CGRectIsInfinite(r2))
+        return CGRectInfinite;
+    if (CGRectIsInfinite(r1))
+        return CGRectStandardize(r2);
+    if (CGRectIsInfinite(r2))
+        return CGRectStandardize(r1);
+    CGFloat x0 = fmax(CGRectGetMinX(r1), CGRectGetMinX(r2));
+    CGFloat y0 = fmax(CGRectGetMinY(r1), CGRectGetMinY(r2));
+    CGFloat x1 = fmin(CGRectGetMaxX(r1), CGRectGetMaxX(r2));
+    CGFloat y1 = fmin(CGRectGetMaxY(r1), CGRectGetMaxY(r2));
     if (x1 < x0 || y1 < y0)
         return CGRectNull;
     return CGRectMake(x0, y0, x1 - x0, y1 - y0);
@@ -158,9 +208,8 @@ bool CGRectContainsPoint(CGRect rect, CGPoint point)
 {
     if (CGRectIsEmpty(rect))
         return false;
-    CGRect s = CGRectStandardize(rect);
-    return point.x >= s.origin.x && point.x < (s.origin.x + s.size.width) &&
-           point.y >= s.origin.y && point.y < (s.origin.y + s.size.height);
+    return point.x >= CGRectGetMinX(rect) && point.x < CGRectGetMaxX(rect) &&
+           point.y >= CGRectGetMinY(rect) && point.y < CGRectGetMaxY(rect);
 }
 
 bool CGRectContainsRect(CGRect rect1, CGRect rect2)
@@ -172,7 +221,7 @@ bool CGRectContainsRect(CGRect rect1, CGRect rect2)
 
 bool CGRectIntersectsRect(CGRect rect1, CGRect rect2)
 {
-    return !CGRectIsNull(CGRectIntersection(rect1, rect2));
+    return !CGRectIsEmpty(CGRectIntersection(rect1, rect2));
 }
 
 /* --- Affine Transform --- */

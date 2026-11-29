@@ -35,7 +35,7 @@ UIFontDescriptorAttributeName const UIFontDescriptorFeatureSettingsAttribute = @
 
 UIFontDescriptorTraitKey const UIFontSymbolicTrait = @"NSCTFontSymbolicTrait";
 UIFontDescriptorTraitKey const UIFontWeightTrait   = @"NSCTFontWeightTrait";
-UIFontDescriptorTraitKey const UIFontWidthTrait    = @"NSCTFontWidthTrait";
+UIFontDescriptorTraitKey const UIFontWidthTrait    = @"NSCTFontProportionTrait";
 UIFontDescriptorTraitKey const UIFontSlantTrait    = @"NSCTFontSlantTrait";
 
 UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignDefault    = @"NSCTFontUIFontDesignDefault";
@@ -144,12 +144,18 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
             _alignment = (NSTextAlignment)[coder decodeIntegerForKey:@"NSAlignment"];
         if ([coder containsValueForKey:@"NSLineBreakMode"])
             _lineBreakMode = (NSLineBreakMode)[coder decodeIntegerForKey:@"NSLineBreakMode"];
-        if ([coder containsValueForKey:@"NSLineSpacing"])
-            _lineSpacing = (CGFloat)[coder decodeDoubleForKey:@"NSLineSpacing"];
-        if ([coder containsValueForKey:@"NSMinLineHeight"])
-            _minimumLineHeight = (CGFloat)[coder decodeDoubleForKey:@"NSMinLineHeight"];
-        if ([coder containsValueForKey:@"NSMaxLineHeight"])
-            _maximumLineHeight = (CGFloat)[coder decodeDoubleForKey:@"NSMaxLineHeight"];
+        if ([coder containsValueForKey:@"NSLineSpacing"]) {
+            CGFloat v = (CGFloat)[coder decodeDoubleForKey:@"NSLineSpacing"];
+            if (isfinite(v)) _lineSpacing = v;
+        }
+        if ([coder containsValueForKey:@"NSMinLineHeight"]) {
+            CGFloat v = (CGFloat)[coder decodeDoubleForKey:@"NSMinLineHeight"];
+            if (isfinite(v) && v >= 0.0) _minimumLineHeight = v;
+        }
+        if ([coder containsValueForKey:@"NSMaxLineHeight"]) {
+            CGFloat v = (CGFloat)[coder decodeDoubleForKey:@"NSMaxLineHeight"];
+            if (isfinite(v) && v >= 0.0) _maximumLineHeight = v;
+        }
     }
     return self;
 }
@@ -206,8 +212,9 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 - (NSUInteger)hash
 {
+    double ls = isfinite(_lineSpacing) ? fmin(fmax((double)_lineSpacing, -1e6), 1e6) : 0.0;
     return (NSUInteger)_alignment ^ ((NSUInteger)_lineBreakMode << 4) ^
-           ((NSUInteger)llround(_lineSpacing * 100.0) << 8);
+           ((NSUInteger)(long long)llround(ls * 100.0) << 8);
 }
 
 @end
@@ -248,8 +255,9 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 - (void)setTabStops:(NSArray *)tabStops
 {
     if (_tabStops == tabStops) return;
+    NSArray *cp = tabStops ? [tabStops copy] : [[NSArray alloc] init];
     KAK_RELEASE(_tabStops);
-    _tabStops = tabStops ? [tabStops copy] : [[NSArray alloc] init];
+    _tabStops = cp;
 }
 
 - (void)setParagraphStyle:(NSParagraphStyle *)obj
@@ -463,6 +471,43 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 /* --- UIFontDescriptor (Toll-Free Bridge to CTFontDescriptorRef) --- */
 
+static CTFontDescriptorRef kak_unwrap_ct_desc(CTFontDescriptorRef desc)
+{
+    CTFontDescriptorRef cur = desc;
+    for (int hop = 0; hop < 4 && cur != NULL; hop++) {
+        id obj = (__bridge id)cur;
+        if (![obj respondsToSelector:@selector(kidoCTFontDescriptorRef)])
+            break;
+        CTFontDescriptorRef inner = [obj kidoCTFontDescriptorRef];
+        if (!inner || inner == cur)
+            break;
+        cur = inner;
+    }
+    return cur;
+}
+
+static CTFontRef kak_unwrap_ct_font(CTFontRef font)
+{
+    CTFontRef cur = font;
+    for (int hop = 0; hop < 4 && cur != NULL; hop++) {
+        id obj = (__bridge id)cur;
+        if (![obj respondsToSelector:@selector(kidoCTFontRef)])
+            break;
+        CTFontRef inner = [obj kidoCTFontRef];
+        if (!inner || inner == cur)
+            break;
+        cur = inner;
+    }
+    return cur;
+}
+
+static inline CGFloat kak_clamp_font_size(CGFloat sz, CGFloat fallback)
+{
+    if (!isfinite(sz) || sz <= 0.0) return fallback;
+    if (sz > 65536.0) return 65536.0;
+    return sz;
+}
+
 @implementation UIFontDescriptor {
     CTFontDescriptorRef _ctDesc;
     NSDictionary *_attrs;
@@ -476,25 +521,33 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
     self = [super init];
     if (self) {
         _matrix = CGAffineTransformIdentity;
-        if (ctDesc) {
-            _ctDesc = (CTFontDescriptorRef)CFRetain(ctDesc);
-            NSMutableDictionary *d = [NSMutableDictionary dictionary];
-            CFStringRef keys[6] = {
-                kCTFontFamilyNameAttribute,
-                kCTFontNameAttribute,
-                kCTFontStyleNameAttribute,
-                kCTFontSizeAttribute,
-                kCTFontTraitsAttribute,
-                kCTFontFeatureSettingsAttribute,
-            };
-            for (int i = 0; i < 6; i++) {
-                CFTypeRef v = CTFontDescriptorCopyAttribute(_ctDesc, keys[i]);
-                if (v) {
-                    d[(__bridge NSString *)keys[i]] = (__bridge id)v;
-                    CFRelease(v);
+        CTFontDescriptorRef unwrapped = kak_unwrap_ct_desc(ctDesc);
+        if (unwrapped) {
+            _ctDesc = (CTFontDescriptorRef)CFRetain(unwrapped);
+            id innerObj = (__bridge id)_ctDesc;
+            if ([innerObj respondsToSelector:@selector(fontAttributes)]) {
+                NSDictionary *fa = [innerObj fontAttributes];
+                _attrs = [fa isKindOfClass:[NSDictionary class]] ? [fa copy] : [[NSDictionary alloc] init];
+            } else {
+                NSMutableDictionary *d = [NSMutableDictionary dictionary];
+                CFStringRef keys[7] = {
+                    kCTFontFamilyNameAttribute,
+                    kCTFontNameAttribute,
+                    kCTFontStyleNameAttribute,
+                    kCTFontSizeAttribute,
+                    kCTFontTraitsAttribute,
+                    kCTFontVariationAttribute,
+                    kCTFontFeatureSettingsAttribute,
+                };
+                for (int i = 0; i < 7; i++) {
+                    CFTypeRef v = CTFontDescriptorCopyAttribute(_ctDesc, keys[i]);
+                    if (v) {
+                        d[(__bridge NSString *)keys[i]] = (__bridge id)v;
+                        CFRelease(v);
+                    }
                 }
+                _attrs = [d copy];
             }
-            _attrs = [d copy];
         } else {
             _attrs = [[NSDictionary alloc] init];
             _ctDesc = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)_attrs);
@@ -508,7 +561,7 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
     self = [super init];
     if (self) {
         _matrix = CGAffineTransformIdentity;
-        _attrs = attributes ? [attributes copy] : [[NSDictionary alloc] init];
+        _attrs = [attributes isKindOfClass:[NSDictionary class]] ? [attributes copy] : [[NSDictionary alloc] init];
         _ctDesc = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)_attrs);
     }
     return self;
@@ -543,7 +596,9 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 - (id)copyWithZone:(NSZone *)zone
 {
-    UIFontDescriptor *cp = [[UIFontDescriptor allocWithZone:zone] initWithFontAttributes:_attrs];
+    CTFontDescriptorRef cpCt = _ctDesc ? CTFontDescriptorCreateCopyWithAttributes(_ctDesc, NULL) : NULL;
+    UIFontDescriptor *cp = [[UIFontDescriptor allocWithZone:zone] initWithCTFontDescriptor:cpCt];
+    if (cpCt) CFRelease(cpCt);
     cp->_matrix = _matrix;
     return cp;
 }
@@ -598,15 +653,21 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 - (NSString *)postscriptName
 {
-    NSString *n = _attrs[UIFontDescriptorNameAttribute];
-    if (!n) n = _attrs[UIFontDescriptorFamilyAttribute];
-    return n ?: @"Inter";
+    id n = _attrs[UIFontDescriptorNameAttribute];
+    if (![n isKindOfClass:[NSString class]])
+        n = _attrs[UIFontDescriptorFamilyAttribute];
+    return [n isKindOfClass:[NSString class]] ? (NSString *)n : @"Inter";
 }
 
 - (CGFloat)pointSize
 {
-    NSNumber *n = _attrs[UIFontDescriptorSizeAttribute];
-    return [n isKindOfClass:[NSNumber class]] ? (CGFloat)n.doubleValue : 0.0;
+    id n = _attrs[UIFontDescriptorSizeAttribute];
+    if ([n isKindOfClass:[NSNumber class]]) {
+        CGFloat sz = (CGFloat)[(NSNumber *)n doubleValue];
+        if (isfinite(sz) && sz > 0.0)
+            return sz > 65536.0 ? 65536.0 : sz;
+    }
+    return 0.0;
 }
 
 - (CGAffineTransform)matrix { return _matrix; }
@@ -629,36 +690,34 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 - (UIFontDescriptor *)fontDescriptorByAddingAttributes:(NSDictionary *)attributes
 {
-    NSMutableDictionary *merged = [_attrs mutableCopy];
-    if (attributes)
-        [merged addEntriesFromDictionary:attributes];
-    UIFontDescriptor *out = [UIFontDescriptor fontDescriptorWithFontAttributes:merged];
+    CTFontDescriptorRef cpCt = CTFontDescriptorCreateCopyWithAttributes(_ctDesc,
+                                                                        (__bridge CFDictionaryRef)attributes);
+    UIFontDescriptor *out = [[UIFontDescriptor alloc] initWithCTFontDescriptor:cpCt];
+    if (cpCt) CFRelease(cpCt);
     out->_matrix = _matrix;
-    KAK_RELEASE(merged);
-    return out;
+    return KAK_AUTORELEASE(out);
 }
 
 - (UIFontDescriptor *)fontDescriptorWithSymbolicTraits:(UIFontDescriptorSymbolicTraits)symbolicTraits
 {
-    NSMutableDictionary *merged = [_attrs mutableCopy];
-    NSDictionary *oldTraits = merged[UIFontDescriptorTraitsAttribute];
+    NSDictionary *oldTraits = _attrs[UIFontDescriptorTraitsAttribute];
     NSMutableDictionary *traits = [oldTraits isKindOfClass:[NSDictionary class]]
         ? [oldTraits mutableCopy]
         : [[NSMutableDictionary alloc] init];
     traits[UIFontSymbolicTrait] = @((uint32_t)symbolicTraits);
-    merged[UIFontDescriptorTraitsAttribute] = traits;
+    NSMutableDictionary *add = [NSMutableDictionary dictionaryWithObject:traits
+                                                                  forKey:UIFontDescriptorTraitsAttribute];
     if (symbolicTraits & UIFontDescriptorTraitMonoSpace)
-        merged[UIFontDescriptorFamilyAttribute] = @"JetBrains Mono";
-    UIFontDescriptor *out = [UIFontDescriptor fontDescriptorWithFontAttributes:merged];
-    out->_matrix = _matrix;
+        add[UIFontDescriptorFamilyAttribute] = @"JetBrains Mono";
     KAK_RELEASE(traits);
-    KAK_RELEASE(merged);
-    return out;
+    return [self fontDescriptorByAddingAttributes:add];
 }
 
 - (UIFontDescriptor *)fontDescriptorWithSize:(CGFloat)newPointSize
 {
-    return [self fontDescriptorByAddingAttributes:@{ UIFontDescriptorSizeAttribute: @(newPointSize) }];
+    CGFloat sz = kak_clamp_font_size(newPointSize, 0.0);
+    if (sz <= 0.0) return [self fontDescriptorByAddingAttributes:nil];
+    return [self fontDescriptorByAddingAttributes:@{ UIFontDescriptorSizeAttribute: @(sz) }];
 }
 
 - (UIFontDescriptor *)fontDescriptorWithMatrix:(CGAffineTransform)matrix
@@ -670,19 +729,20 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 - (UIFontDescriptor *)fontDescriptorWithFace:(NSString *)newFace
 {
-    if (!newFace) return self;
+    if (![newFace isKindOfClass:[NSString class]]) return self;
     return [self fontDescriptorByAddingAttributes:@{ UIFontDescriptorFaceAttribute: newFace }];
 }
 
 - (UIFontDescriptor *)fontDescriptorWithFamily:(NSString *)newFamily
 {
-    if (!newFamily) return self;
+    if (![newFamily isKindOfClass:[NSString class]]) return self;
     return [self fontDescriptorByAddingAttributes:@{ UIFontDescriptorFamilyAttribute: newFamily }];
 }
 
 - (UIFontDescriptor *)fontDescriptorWithDesign:(UIFontDescriptorSystemDesign)design
 {
-    if ([design isEqualToString:UIFontDescriptorSystemDesignMonospaced]) {
+    if ([design isKindOfClass:[NSString class]] &&
+        [design isEqualToString:UIFontDescriptorSystemDesignMonospaced]) {
         return [self fontDescriptorWithSymbolicTraits:([self symbolicTraits] | UIFontDescriptorTraitMonoSpace)];
     }
     return self;
@@ -691,9 +751,10 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 - (NSArray *)matchingFontDescriptorsWithMandatoryKeys:(NSSet *)mandatoryKeys
 {
     (void)mandatoryKeys;
+    if (!_ctDesc) return [NSArray array];
     CTFontDescriptorRef arr[1] = { _ctDesc };
     CFArrayRef queries = CFArrayCreate(kCFAllocatorDefault, (const void **)arr, 1, &kCFTypeArrayCallBacks);
-    CTFontCollectionRef coll = CTFontCollectionCreateWithFontDescriptors(queries, NULL);
+    CTFontCollectionRef coll = queries ? CTFontCollectionCreateWithFontDescriptors(queries, NULL) : NULL;
     CFArrayRef matches = coll ? CTFontCollectionCreateMatchingFontDescriptors(coll) : NULL;
     if (coll) CFRelease(coll);
     if (queries) CFRelease(queries);
@@ -728,10 +789,11 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 {
     self = [super init];
     if (self) {
-        if (ctFont) {
-            _ctFont = (CTFontRef)CFRetain(ctFont);
-            CFStringRef ps = CTFontCopyPostScriptName(ctFont);
-            CFStringRef fam = CTFontCopyFamilyName(ctFont);
+        CTFontRef unwrapped = kak_unwrap_ct_font(ctFont);
+        if (unwrapped) {
+            _ctFont = (CTFontRef)CFRetain(unwrapped);
+            CFStringRef ps = CTFontCopyPostScriptName(_ctFont);
+            CFStringRef fam = CTFontCopyFamilyName(_ctFont);
             _fontName = ps ? [(__bridge NSString *)ps copy] : [@"Inter" copy];
             _familyName = fam ? [(__bridge NSString *)fam copy] : [@"Inter" copy];
             if (ps) CFRelease(ps);
@@ -747,10 +809,13 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 - (instancetype)initWithCoder:(NSCoder *)coder
 {
-    NSString *name = coder ? [coder decodeObjectForKey:@"UIFontName"] : nil;
+    id nameObj = coder ? [coder decodeObjectForKey:@"UIFontName"] : nil;
+    NSString *name = [nameObj isKindOfClass:[NSString class]] ? (NSString *)nameObj : nil;
     CGFloat sz = coder ? (CGFloat)[coder decodeDoubleForKey:@"UIFontPointSize"] : 14.0;
+    if (!isfinite(sz) || sz <= 0.0 || sz > 4096.0)
+        sz = 14.0;
     CTFontRef ct = CTFontCreateWithName(name ? (__bridge CFStringRef)name : CFSTR("Inter"),
-                                        sz > 0.0 ? sz : 14.0, NULL);
+                                        sz, NULL);
     self = [self initWithCTFont:ct];
     if (ct) CFRelease(ct);
     return self;
@@ -803,7 +868,7 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 - (UIFont *)fontWithSize:(CGFloat)fontSize
 {
-    CGFloat sz = fontSize > 0.0 ? fontSize : [self pointSize];
+    CGFloat sz = kak_clamp_font_size(fontSize, [self pointSize]);
     CTFontRef cp = CTFontCreateCopyWithAttributes(_ctFont, sz, NULL, NULL);
     UIFont *f = [[UIFont alloc] initWithCTFont:cp];
     if (cp) CFRelease(cp);
@@ -817,12 +882,13 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 + (UIFont *)systemFontOfSize:(CGFloat)fontSize weight:(UIFontWeight)weight
 {
-    CGFloat sz = fontSize > 0.0 ? fontSize : 14.0;
+    CGFloat sz = kak_clamp_font_size(fontSize, 14.0);
+    CGFloat w = isfinite(weight) ? weight : UIFontWeightRegular;
     CFStringRef name = CFSTR("Inter");
-    if (weight >= UIFontWeightBold) name = CFSTR("Inter-Bold");
-    else if (weight >= UIFontWeightSemibold) name = CFSTR("Inter-Semibold");
-    else if (weight >= UIFontWeightMedium) name = CFSTR("Inter-Medium");
-    else if (weight <= UIFontWeightLight) name = CFSTR("Inter-Light");
+    if (w >= UIFontWeightBold) name = CFSTR("Inter-Bold");
+    else if (w >= UIFontWeightSemibold) name = CFSTR("Inter-Semibold");
+    else if (w >= UIFontWeightMedium) name = CFSTR("Inter-Medium");
+    else if (w <= UIFontWeightLight) name = CFSTR("Inter-Light");
     CTFontRef ct = CTFontCreateWithName(name, sz, NULL);
     UIFont *f = [[UIFont alloc] initWithCTFont:ct];
     if (ct) CFRelease(ct);
@@ -836,7 +902,7 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 + (UIFont *)italicSystemFontOfSize:(CGFloat)fontSize
 {
-    CGFloat sz = fontSize > 0.0 ? fontSize : 14.0;
+    CGFloat sz = kak_clamp_font_size(fontSize, 14.0);
     CGAffineTransform oblique = CGAffineTransformMake(1.0, 0.0, 0.21, 1.0, 0.0, 0.0);
     CTFontRef ct = CTFontCreateWithName(CFSTR("Inter"), sz, &oblique);
     UIFont *f = [[UIFont alloc] initWithCTFont:ct];
@@ -846,10 +912,11 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 + (UIFont *)monospacedSystemFontOfSize:(CGFloat)fontSize weight:(UIFontWeight)weight
 {
-    CGFloat sz = fontSize > 0.0 ? fontSize : 14.0;
-    CFStringRef name = (weight >= UIFontWeightBold) ? CFSTR("JetBrainsMono-Bold")
-                     : (weight >= UIFontWeightSemibold) ? CFSTR("JetBrainsMono-Semibold")
-                     : (weight >= UIFontWeightMedium) ? CFSTR("JetBrainsMono-Medium")
+    CGFloat sz = kak_clamp_font_size(fontSize, 14.0);
+    CGFloat w = isfinite(weight) ? weight : UIFontWeightRegular;
+    CFStringRef name = (w >= UIFontWeightBold) ? CFSTR("JetBrainsMono-Bold")
+                     : (w >= UIFontWeightSemibold) ? CFSTR("JetBrainsMono-Semibold")
+                     : (w >= UIFontWeightMedium) ? CFSTR("JetBrainsMono-Medium")
                      : CFSTR("JetBrainsMono");
     CTFontRef ct = CTFontCreateWithName(name, sz, NULL);
     UIFont *f = [[UIFont alloc] initWithCTFont:ct];
@@ -877,8 +944,10 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 + (UIFont *)fontWithName:(NSString *)fontName size:(CGFloat)fontSize
 {
-    CGFloat sz = fontSize > 0.0 ? fontSize : 14.0;
-    CTFontRef ct = CTFontCreateWithName(fontName ? (__bridge CFStringRef)fontName : CFSTR("Inter"), sz, NULL);
+    CGFloat sz = kak_clamp_font_size(fontSize, 14.0);
+    CFStringRef cfName = [fontName isKindOfClass:[NSString class]]
+        ? (__bridge CFStringRef)fontName : CFSTR("Inter");
+    CTFontRef ct = CTFontCreateWithName(cfName, sz, NULL);
     UIFont *f = [[UIFont alloc] initWithCTFont:ct];
     if (ct) CFRelease(ct);
     return KAK_AUTORELEASE(f);
@@ -887,7 +956,8 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 + (UIFont *)fontWithDescriptor:(UIFontDescriptor *)descriptor size:(CGFloat)pointSize
 {
     CTFontDescriptorRef ctDesc = descriptor ? [descriptor kidoCTFontDescriptorRef] : NULL;
-    CGAffineTransform m = descriptor ? [descriptor matrix] : CGAffineTransformIdentity;
+    CGAffineTransform m = (descriptor && [descriptor respondsToSelector:@selector(matrix)])
+        ? [descriptor matrix] : CGAffineTransformIdentity;
     const CGAffineTransform *mp = CGAffineTransformIsIdentity(m) ? NULL : &m;
     CTFontRef ct = CTFontCreateWithFontDescriptor(ctDesc, pointSize, mp);
     UIFont *f = [[UIFont alloc] initWithCTFont:ct];
@@ -920,16 +990,17 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 + (NSArray *)fontNamesForFamilyName:(NSString *)familyName
 {
-    if (!familyName) return [NSArray array];
+    if (![familyName isKindOfClass:[NSString class]]) return [NSArray array];
     NSDictionary *q = @{ (__bridge NSString *)kCTFontFamilyNameAttribute: familyName };
     CTFontDescriptorRef qd = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)q);
+    if (!qd) return [NSArray array];
     CTFontDescriptorRef arr[1] = { qd };
     CFArrayRef qArr = CFArrayCreate(kCFAllocatorDefault, (const void **)arr, 1, &kCFTypeArrayCallBacks);
-    CTFontCollectionRef coll = CTFontCollectionCreateWithFontDescriptors(qArr, NULL);
+    CTFontCollectionRef coll = qArr ? CTFontCollectionCreateWithFontDescriptors(qArr, NULL) : NULL;
     CFArrayRef descs = coll ? CTFontCollectionCreateMatchingFontDescriptors(coll) : NULL;
     if (coll) CFRelease(coll);
     if (qArr) CFRelease(qArr);
-    if (qd) CFRelease(qd);
+    CFRelease(qd);
     NSMutableArray *names = [NSMutableArray array];
     if (descs) {
         CFIndex n = CFArrayGetCount(descs);
@@ -951,18 +1022,46 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 + (CGFloat)smallSystemFontSize { return 12.0; }
 + (CGFloat)systemFontSize { return 14.0; }
 
+static double kak_font_weight_trait(CTFontRef ctFont)
+{
+    if (!ctFont) return 0.0;
+    CFDictionaryRef tr = (CFDictionaryRef)CTFontCopyAttribute(ctFont, kCTFontTraitsAttribute);
+    double wt = 0.0;
+    if (tr) {
+        NSDictionary *d = (__bridge NSDictionary *)tr;
+        id wn = d[(__bridge NSString *)kCTFontWeightTrait];
+        if ([wn isKindOfClass:[NSNumber class]]) {
+            double v = [(NSNumber *)wn doubleValue];
+            if (isfinite(v)) wt = v;
+        }
+        CFRelease(tr);
+    }
+    return wt;
+}
+
 - (BOOL)isEqual:(id)other
 {
     if (self == other) return YES;
     if (![other isKindOfClass:[UIFont class]]) return NO;
     UIFont *o = (UIFont *)other;
-    return [_fontName isEqualToString:o->_fontName] &&
-           fabs([self pointSize] - [o pointSize]) < 1e-4;
+    if (![_fontName isEqualToString:o->_fontName]) return NO;
+    if (fabs([self pointSize] - [o pointSize]) >= 1e-4) return NO;
+    if (CTFontGetSymbolicTraits(_ctFont) != CTFontGetSymbolicTraits(o->_ctFont)) return NO;
+    if (!CGAffineTransformEqualToTransform(CTFontGetMatrix(_ctFont), CTFontGetMatrix(o->_ctFont))) return NO;
+    if (fabs(kak_font_weight_trait(_ctFont) - kak_font_weight_trait(o->_ctFont)) >= 1e-3) return NO;
+    return YES;
 }
 
 - (NSUInteger)hash
 {
-    return [_fontName hash] ^ (NSUInteger)llround([self pointSize] * 100.0);
+    CGFloat sz = kak_clamp_font_size([self pointSize], 14.0);
+    CTFontSymbolicTraits sym = CTFontGetSymbolicTraits(_ctFont);
+    CGAffineTransform m = CTFontGetMatrix(_ctFont);
+    double mc = isfinite(m.c) ? fmin(fmax((double)m.c, -100.0), 100.0) : 0.0;
+    return [_fontName hash] ^
+           ((NSUInteger)llround((double)sz * 100.0) << 4) ^
+           ((NSUInteger)sym << 16) ^
+           (NSUInteger)(long long)llround(mc * 100.0);
 }
 
 @end

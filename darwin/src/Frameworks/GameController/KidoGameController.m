@@ -5,6 +5,8 @@
 #import "Headers/GameController.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
+#include <string.h>
 #include <time.h>
 
 #if __has_feature(objc_arc)
@@ -285,12 +287,26 @@ static double kgc_now_sec(void)
 
 @end
 
+static inline uint64_t kgc_double_to_bits(double v)
+{
+    uint64_t bits = 0u;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits;
+}
+
+static inline double kgc_bits_to_double(uint64_t bits)
+{
+    double v = 0.0;
+    memcpy(&v, &bits, sizeof(v));
+    return v;
+}
+
 /* --- GCPhysicalInputProfile --- */
 
 @interface GCPhysicalInputProfile () {
 @protected
     __unsafe_unretained id<GCDevice> _device;
-    NSTimeInterval _lastEventTimestamp;
+    _Atomic uint64_t _lastEventTsBits;
 }
 - (void)kidoSetDevice:(id<GCDevice>)device;
 - (void)kidoSetLastEventTimestamp:(NSTimeInterval)ts;
@@ -299,9 +315,21 @@ static double kgc_now_sec(void)
 @implementation GCPhysicalInputProfile
 
 - (id<GCDevice>)device { return _device; }
-- (NSTimeInterval)lastEventTimestamp { return _lastEventTimestamp; }
+
+- (NSTimeInterval)lastEventTimestamp
+{
+    return (NSTimeInterval)kgc_bits_to_double(
+        atomic_load_explicit(&_lastEventTsBits, memory_order_relaxed));
+}
+
 - (void)kidoSetDevice:(id<GCDevice>)device { _device = device; }
-- (void)kidoSetLastEventTimestamp:(NSTimeInterval)ts { _lastEventTimestamp = ts; }
+
+- (void)kidoSetLastEventTimestamp:(NSTimeInterval)ts
+{
+    atomic_store_explicit(&_lastEventTsBits,
+                          kgc_double_to_bits((double)ts),
+                          memory_order_relaxed);
+}
 
 - (NSDictionary *)elements { return [NSDictionary dictionary]; }
 - (NSDictionary *)buttons { return [NSDictionary dictionary]; }
@@ -312,6 +340,10 @@ static double kgc_now_sec(void)
     return [self elements][key];
 }
 
+@end
+
+@interface GCKeyboard (KidoInternalQueue)
+- (dispatch_queue_t)kidoCopyHandlerQueue;
 @end
 
 /* --- GCKeyboardInput --- */
@@ -346,6 +378,21 @@ static double kgc_now_sec(void)
     KGC_RELEASE(_keyChangedHandler);
     pthread_mutex_destroy(&_lock);
     KGC_SUPER_DEALLOC();
+}
+
+- (id<GCDevice>)device
+{
+    pthread_mutex_lock(&_lock);
+    id<GCDevice> dev = KGC_AUTORELEASE(KGC_RETAIN(_device));
+    pthread_mutex_unlock(&_lock);
+    return dev;
+}
+
+- (void)kidoSetDevice:(id<GCDevice>)device
+{
+    pthread_mutex_lock(&_lock);
+    _device = device;
+    pthread_mutex_unlock(&_lock);
 }
 
 - (GCKeyboardValueChangedHandler)keyChangedHandler
@@ -419,33 +466,44 @@ static double kgc_now_sec(void)
     if (code <= 0 || code >= kKgcMaxKeyCode)
         return;
 
+    GCControllerButtonValueChangedHandler valH = nil;
+    GCControllerButtonValueChangedHandler pressH = nil;
+    GCControllerButtonTouchedChangedHandler touchH = nil;
+
     pthread_mutex_lock(&_lock);
     GCControllerButtonInput *btn = KGC_RETAIN([self kidoButtonLockedForKeyCode:code]);
-    NSNumber *k = @((long)code);
-    if (pressed)
-        [_pressedCodes addObject:k];
-    else
-        [_pressedCodes removeObject:k];
-    _lastEventTimestamp = kgc_now_sec();
+    if (btn) {
+        NSNumber *k = @((long)code);
+        if (pressed)
+            [_pressedCodes addObject:k];
+        else
+            [_pressedCodes removeObject:k];
+        [self kidoSetLastEventTimestamp:kgc_now_sec()];
+        [btn kidoUpdatePressed:pressed
+                 outValHandler:&valH
+               outPressHandler:&pressH
+               outTouchHandler:&touchH];
+    }
     GCKeyboardValueChangedHandler kbHandler = KGC_RETAIN(_keyChangedHandler);
-    id<GCDevice> dev = _device;
-    dispatch_queue_t q = dev ? dev.handlerQueue : NULL;
-    KGC_DISPATCH_RETAIN(q);
+    id<GCDevice> dev = KGC_RETAIN(_device);
     pthread_mutex_unlock(&_lock);
 
     if (!btn) {
         KGC_RELEASE(kbHandler);
-        KGC_DISPATCH_RELEASE(q);
+        KGC_RELEASE(dev);
         return;
     }
 
-    GCControllerButtonValueChangedHandler valH = nil;
-    GCControllerButtonValueChangedHandler pressH = nil;
-    GCControllerButtonTouchedChangedHandler touchH = nil;
-    [btn kidoUpdatePressed:pressed
-             outValHandler:&valH
-           outPressHandler:&pressH
-           outTouchHandler:&touchH];
+    dispatch_queue_t q = NULL;
+    if (dev) {
+        if ([(id)dev respondsToSelector:@selector(kidoCopyHandlerQueue)]) {
+            q = [(GCKeyboard *)dev kidoCopyHandlerQueue];
+        } else {
+            q = dev.handlerQueue;
+            KGC_DISPATCH_RETAIN(q);
+        }
+        KGC_RELEASE(dev);
+    }
 
     float val = pressed ? 1.0f : 0.0f;
     BOOL invokeSync = (!q || (q == dispatch_get_main_queue() && pthread_main_np() != 0));
@@ -474,13 +532,14 @@ static double kgc_now_sec(void)
 - (void)kidoResetForTesting
 {
     pthread_mutex_lock(&_lock);
-    NSArray *btns = [_buttonsByCode allValues];
+    NSArray *btns = KGC_RETAIN([_buttonsByCode allValues]);
     [_pressedCodes removeAllObjects];
     GCKeyboardValueChangedHandler oldH = _keyChangedHandler;
     _keyChangedHandler = nil;
     pthread_mutex_unlock(&_lock);
     for (GCControllerButtonInput *b in btns)
         [b kidoResetState];
+    KGC_RELEASE(btns);
     KGC_RELEASE(oldH);
 }
 
@@ -534,6 +593,15 @@ static GCKeyboard *gKgcCoalescedKeyboard = nil;
     return _keyboardInput;
 }
 
+- (dispatch_queue_t)kidoCopyHandlerQueue
+{
+    pthread_mutex_lock(&_lock);
+    dispatch_queue_t q = _handlerQueue;
+    KGC_DISPATCH_RETAIN(q);
+    pthread_mutex_unlock(&_lock);
+    return q;
+}
+
 - (dispatch_queue_t)handlerQueue
 {
     pthread_mutex_lock(&_lock);
@@ -569,9 +637,11 @@ static GCKeyboard *gKgcCoalescedKeyboard = nil;
 
 void KidoGCKeyboardFeedKeyState(GCKeyCode keyCode, BOOL pressed)
 {
-    GCKeyboard *kb = [GCKeyboard coalescedKeyboard];
-    if (kb && kb.keyboardInput)
-        [kb.keyboardInput kidoFeedKeyCode:keyCode pressed:pressed];
+    @autoreleasepool {
+        GCKeyboard *kb = [GCKeyboard coalescedKeyboard];
+        if (kb && kb.keyboardInput)
+            [kb.keyboardInput kidoFeedKeyCode:keyCode pressed:pressed];
+    }
 }
 
 void KidoGCKeyboardResetForTesting(void)

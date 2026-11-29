@@ -72,10 +72,11 @@ typedef CF_ENUM(uint32_t, CTFontOrientation) {
     kCTFontOrientationVertical   = 2,
 };
 
-typedef CF_OPTIONS(uint32_t, CTFontOptions) {
+typedef CF_OPTIONS(CFOptionFlags, CTFontOptions) {
     kCTFontOptionsDefault = 0,
-    kCTFontOptionsPreventAutoActivation = 1u << 0,
-    kCTFontOptionsPreferSystemFont = 1u << 2,
+    kCTFontOptionsPreventAutoActivation = 1UL << 0,
+    kCTFontOptionsPreventAutoDownload = 1UL << 1,
+    kCTFontOptionsPreferSystemFont = 1UL << 2,
 };
 
 KCT_EXPORT extern const CFStringRef kCTFontNameAttribute;

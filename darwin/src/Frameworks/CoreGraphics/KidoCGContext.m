@@ -154,7 +154,8 @@ void KidoCGRegisterGlyphDrawCallback(KidoCGGlyphDrawCallback cb)
 
 static inline float kcg_clamp01(float v)
 {
-    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+    if (!(v > 0.0f)) return 0.0f;
+    return v > 1.0f ? 1.0f : v;
 }
 
 static inline uint8_t kcg_u8(float v)
@@ -666,11 +667,23 @@ CGContextRef CGBitmapContextCreate(void *data,
                                    uint32_t bitmapInfo)
 {
     if (width == 0u || height == 0u || width > kKcgMaxDim || height > kKcgMaxDim ||
-        bitsPerComponent != 8u)
+        bitsPerComponent != 8u || (bitmapInfo & kCGBitmapFloatComponents) != 0u)
         return NULL;
     CGImageAlphaInfo ai = (CGImageAlphaInfo)(bitmapInfo & kCGBitmapAlphaInfoMask);
+    if (ai > kCGImageAlphaOnly)
+        return NULL;
     BOOL isAlphaOnly = (ai == kCGImageAlphaOnly);
     BOOL isMono = (space != NULL && CGColorSpaceGetModel(space) == kCGColorSpaceModelMonochrome);
+    if (isAlphaOnly) {
+        if (space != NULL && !isMono)
+            return NULL;
+    } else if (isMono) {
+        if (ai != kCGImageAlphaNone)
+            return NULL;
+    } else {
+        if (ai == kCGImageAlphaNone)
+            return NULL;
+    }
     BOOL isGray8 = (!isAlphaOnly && isMono && ai == kCGImageAlphaNone);
     size_t bpp = (isAlphaOnly || isGray8) ? 1u : 4u;
     size_t minRow = 0u;
@@ -741,8 +754,10 @@ CGImageRef CGBitmapContextCreateImage(CGContextRef c)
     if (!ctx || !ctx->_data) return NULL;
     size_t sz = ctx->_bytesPerRow * ctx->_height;
     CFDataRef cfData = CFDataCreate(kCFAllocatorDefault, ctx->_data, (CFIndex)sz);
+    if (!cfData) return NULL;
     CGDataProviderRef prov = CGDataProviderCreateWithCFData(cfData);
     CFRelease(cfData);
+    if (!prov) return NULL;
     size_t bpp = ctx->_bytesPerPixel * 8u;
     CGImageRef img = CGImageCreate(ctx->_width, ctx->_height, ctx->_bitsPerComponent, bpp,
                                    ctx->_bytesPerRow, KCG_BRIDGE(CGColorSpaceRef, ctx->_colorSpace),
@@ -817,7 +832,7 @@ CGAffineTransform CGContextGetCTM(CGContextRef c)
 void CGContextSetLineWidth(CGContextRef c, CGFloat width)
 {
     KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
-    if (ctx && width >= 0.0) ctx->_gstate->lineWidth = width;
+    if (ctx && isfinite(width) && width >= 0.0) ctx->_gstate->lineWidth = width;
 }
 
 void CGContextSetLineCap(CGContextRef c, CGLineCap cap)
@@ -835,7 +850,7 @@ void CGContextSetLineJoin(CGContextRef c, CGLineJoin join)
 void CGContextSetAlpha(CGContextRef c, CGFloat alpha)
 {
     KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
-    if (ctx) ctx->_gstate->alpha = alpha < 0.0 ? 0.0 : (alpha > 1.0 ? 1.0 : alpha);
+    if (ctx) ctx->_gstate->alpha = (!(alpha > 0.0)) ? 0.0 : (alpha > 1.0 ? 1.0 : alpha);
 }
 
 void CGContextSetBlendMode(CGContextRef c, CGBlendMode mode)
@@ -1047,10 +1062,16 @@ void CGContextFillRect(CGContextRef c, CGRect rect)
                         float cx = (float)(fmin((double)(ix0 + 1), x1) - fmax((double)ix0, x0));
                         if (cx > 0.0f) kcg_blend_pixel(ctx, ix0, y, rgba[0], rgba[1], rgba[2], rgba[3], cx);
                     }
-                    uint32_t *dst = (uint32_t *)(void *)(ctx->_data + (size_t)y * ctx->_bytesPerRow + (size_t)inX0 * 4u);
+                    uint8_t *rowPtr = ctx->_data + (size_t)y * ctx->_bytesPerRow + (size_t)inX0 * 4u;
                     int32_t n = inX1 - inX0;
-                    for (int32_t k = 0; k < n; k++)
-                        dst[k] = packed;
+                    if ((((uintptr_t)rowPtr) & 3u) == 0u) {
+                        uint32_t *dst = (uint32_t *)(void *)rowPtr;
+                        for (int32_t k = 0; k < n; k++)
+                            dst[k] = packed;
+                    } else {
+                        for (int32_t k = 0; k < n; k++)
+                            memcpy(rowPtr + (size_t)k * 4u, pxBytes, 4u);
+                    }
                     if (inX1 < ix1) {
                         float cx = (float)(fmin((double)(inX1 + 1), x1) - fmax((double)inX1, x0));
                         if (cx > 0.0f) kcg_blend_pixel(ctx, inX1, y, rgba[0], rgba[1], rgba[2], rgba[3], cx);
@@ -1170,6 +1191,10 @@ void CGContextClipToRect(CGContextRef c, CGRect rect)
     CGRect dev = CGRectApplyAffineTransform(rect, ctx->_gstate->ctm);
     CGFloat minY = (CGFloat)ctx->_height - (dev.origin.y + dev.size.height);
     CGRect devTopLeft = CGRectMake(dev.origin.x, minY, dev.size.width, dev.size.height);
+    if (!kcg_rect_finite(devTopLeft)) {
+        ctx->_gstate->clipRect = CGRectZero;
+        return;
+    }
     CGRect inter = CGRectIntersection(ctx->_gstate->clipRect, devTopLeft);
     ctx->_gstate->clipRect = CGRectIsNull(inter) ? CGRectZero : inter;
 }
@@ -1194,9 +1219,16 @@ void CGContextDrawImage(CGContextRef c, CGRect rect, CGImageRef image)
     if (img.bitsPerComponent != 8u || img.width == 0u || img.height == 0u ||
         img.width > kKcgMaxDim || img.height > kKcgMaxDim)
         return;
+    CGImageAlphaInfo ai = (CGImageAlphaInfo)(img.bitmapInfo & kCGBitmapAlphaInfoMask);
+    BOOL srcAlphaOnly = (ai == kCGImageAlphaOnly);
+    BOOL srcMono = (img.colorSpace != nil &&
+                    CGColorSpaceGetModel(KCG_BRIDGE(CGColorSpaceRef, img.colorSpace)) == kCGColorSpaceModelMonochrome);
+    BOOL srcGray8 = (!srcAlphaOnly && ((srcMono && ai == kCGImageAlphaNone) || img.bitsPerPixel == 8u));
+    size_t srcBpp = (srcAlphaOnly || srcGray8) ? 1u : 4u;
+
     size_t minRow = 0u;
     size_t needBytes = 0u;
-    if (__builtin_mul_overflow(img.width, (size_t)4u, &minRow) ||
+    if (__builtin_mul_overflow(img.width, srcBpp, &minRow) ||
         img.bytesPerRow < minRow ||
         __builtin_mul_overflow(img.height, img.bytesPerRow, &needBytes))
         return;
@@ -1213,11 +1245,10 @@ void CGContextDrawImage(CGContextRef c, CGRect rect, CGImageRef image)
     double dw = dx1 - dx0, dh = dy1 - dy0;
     if (!isfinite(dw) || !isfinite(dh) || dw <= 0.0 || dh <= 0.0) return;
 
-    CGImageAlphaInfo ai = (CGImageAlphaInfo)(img.bitmapInfo & kCGBitmapAlphaInfoMask);
     uint32_t bo = img.bitmapInfo & kCGBitmapByteOrderMask;
-    BOOL srcBGRA = (bo == kCGBitmapByteOrder32Little &&
+    BOOL srcBGRA = (srcBpp == 4u && bo == kCGBitmapByteOrder32Little &&
                     (ai == kCGImageAlphaPremultipliedFirst || ai == kCGImageAlphaFirst || ai == kCGImageAlphaNoneSkipFirst));
-    BOOL premul = (ai == kCGImageAlphaPremultipliedFirst || ai == kCGImageAlphaPremultipliedLast);
+    BOOL premul = (srcBpp == 4u && (ai == kCGImageAlphaPremultipliedFirst || ai == kCGImageAlphaPremultipliedLast));
     BOOL noAlpha = (ai == kCGImageAlphaNoneSkipFirst || ai == kCGImageAlphaNoneSkipLast || ai == kCGImageAlphaNone);
 
     int32_t ix0 = (int32_t)floor(fmax(dx0, 0.0));
@@ -1233,19 +1264,26 @@ void CGContextDrawImage(CGContextRef c, CGRect rect, CGImageRef image)
         for (int32_t x = ix0; x < ix1; x++) {
             double u = ((double)x + 0.5 - dx0) / dw;
             size_t sx = (size_t)fmin(fmax(floor(u * (double)img.width), 0.0), (double)(img.width - 1u));
-            const uint8_t *sp = srow + sx * 4u;
             float r, g, b, a;
-            if (srcBGRA) {
-                b = (float)sp[0] / 255.0f; g = (float)sp[1] / 255.0f;
-                r = (float)sp[2] / 255.0f; a = noAlpha ? 1.0f : ((float)sp[3] / 255.0f);
+            if (srcAlphaOnly) {
+                r = 0.0f; g = 0.0f; b = 0.0f; a = (float)srow[sx] / 255.0f;
+            } else if (srcGray8) {
+                float lum = (float)srow[sx] / 255.0f;
+                r = lum; g = lum; b = lum; a = 1.0f;
             } else {
-                r = (float)sp[0] / 255.0f; g = (float)sp[1] / 255.0f;
-                b = (float)sp[2] / 255.0f; a = noAlpha ? 1.0f : ((float)sp[3] / 255.0f);
-            }
-            if (premul && a > 1e-4f) {
-                r = kcg_clamp01(r / a);
-                g = kcg_clamp01(g / a);
-                b = kcg_clamp01(b / a);
+                const uint8_t *sp = srow + sx * 4u;
+                if (srcBGRA) {
+                    b = (float)sp[0] / 255.0f; g = (float)sp[1] / 255.0f;
+                    r = (float)sp[2] / 255.0f; a = noAlpha ? 1.0f : ((float)sp[3] / 255.0f);
+                } else {
+                    r = (float)sp[0] / 255.0f; g = (float)sp[1] / 255.0f;
+                    b = (float)sp[2] / 255.0f; a = noAlpha ? 1.0f : ((float)sp[3] / 255.0f);
+                }
+                if (premul && a > 1e-4f) {
+                    r = kcg_clamp01(r / a);
+                    g = kcg_clamp01(g / a);
+                    b = kcg_clamp01(b / a);
+                }
             }
             kcg_blend_pixel(ctx, x, y, r, g, b, a, 1.0f);
         }
@@ -1446,7 +1484,8 @@ void KidoCGContextBlendA8MaskFlipped(CGContextRef c,
                                      const float rgba[4])
 {
     KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
-    if (!ctx || !ctx->_data || !mask || !rgba || w <= 0 || h <= 0 ||
+    if (!ctx || ![ctx isKindOfClass:[KidoCGContext class]] ||
+        !ctx->_data || !mask || !rgba || w <= 0 || h <= 0 ||
         w > (int32_t)kKcgMaxDim || h > (int32_t)kKcgMaxDim ||
         maskStride <= 0 || maskStride < w)
         return;
@@ -1612,7 +1651,8 @@ void KidoCGContextBlendBGRA32Flipped(CGContextRef c,
                                      bool flipY)
 {
     KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
-    if (!ctx || !ctx->_data || !pixels || w <= 0 || h <= 0 ||
+    if (!ctx || ![ctx isKindOfClass:[KidoCGContext class]] ||
+        !ctx->_data || !pixels || w <= 0 || h <= 0 ||
         w > (int32_t)kKcgMaxDim || h > (int32_t)kKcgMaxDim ||
         stride < w * 4)
         return;

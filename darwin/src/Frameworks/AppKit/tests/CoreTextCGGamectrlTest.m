@@ -744,6 +744,414 @@ static void test_gamecontroller(void)
     KidoGCKeyboardResetForTesting();
 }
 
+/* --- CoreText, CoreGraphics, and GameController Edge-Case Regression Suite --- */
+
+@interface UIFont (TestBridgeInternal)
+- (instancetype)initWithCTFont:(CTFontRef)ctFont;
+@end
+
+@interface UIFontDescriptor (TestBridgeInternal)
+- (instancetype)initWithCTFontDescriptor:(CTFontDescriptorRef)ctDesc;
+@end
+
+@interface TestBadFontCoder : NSCoder
+@property (nonatomic, strong) id badName;
+@property (nonatomic) double badSize;
+@end
+
+@implementation TestBadFontCoder
+- (BOOL)containsValueForKey:(NSString *)key { (void)key; return YES; }
+- (id)decodeObjectForKey:(NSString *)key
+{
+    if ([key isEqualToString:@"UIFontName"]) return _badName;
+    return nil;
+}
+- (double)decodeDoubleForKey:(NSString *)key
+{
+    if ([key isEqualToString:@"UIFontPointSize"]) return _badSize;
+    return NAN;
+}
+- (NSInteger)decodeIntegerForKey:(NSString *)key { (void)key; return 0; }
+@end
+
+typedef struct ct_tls_worker_arg {
+    CTFontRef font;
+    CGGlyph glyph;
+} ct_tls_worker_arg_t;
+
+static void *ct_tls_raster_worker(void *arg)
+{
+    @autoreleasepool {
+        ct_tls_worker_arg_t *a = (ct_tls_worker_arg_t *)arg;
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceLinearGray);
+        CGContextRef ctx = CGBitmapContextCreate(NULL, 32, 32, 8, 32, cs, kCGImageAlphaNone);
+        CGColorSpaceRelease(cs);
+        if (ctx) {
+            CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+            CGPoint pt = CGPointMake(4.0, 8.0);
+            for (int i = 0; i < 40; i++)
+                CTFontDrawGlyphs(a->font, &a->glyph, &pt, 1, ctx);
+            CGContextRelease(ctx);
+        }
+    }
+    return NULL;
+}
+
+typedef struct gc_qswap_arg {
+    volatile int stop;
+    int swapped;
+} gc_qswap_arg_t;
+
+static void *gc_queue_swap_worker(void *arg)
+{
+    gc_qswap_arg_t *a = (gc_qswap_arg_t *)arg;
+    GCKeyboard *kb = [GCKeyboard coalescedKeyboard];
+    for (int i = 0; i < 400 && !a->stop; i++) {
+        dispatch_queue_t q = dispatch_queue_create("sh.kido.test.qswap", DISPATCH_QUEUE_SERIAL);
+        kb.handlerQueue = q;
+#if !__has_feature(objc_arc)
+        dispatch_release(q);
+#endif
+        a->swapped++;
+    }
+    return NULL;
+}
+
+static void test_coretext_cg_gc_edge_cases(const char *fontDir)
+{
+    /* CTFontOptions width & kCTFontOptionsPreventAutoDownload */
+    CHECK(sizeof(CTFontOptions) == sizeof(CFOptionFlags), "CTFontOptions is 64-bit CFOptionFlags");
+    CHECK(kCTFontOptionsPreventAutoDownload == (1UL << 1), "kCTFontOptionsPreventAutoDownload value");
+
+    /* Exact Apple runtime value for kCTFontWidthTrait / UIFontWidthTrait */
+    CHECK([(__bridge NSString *)kCTFontWidthTrait isEqualToString:@"NSCTFontProportionTrait"],
+          "kCTFontWidthTrait == NSCTFontProportionTrait");
+    CHECK([UIFontWidthTrait isEqualToString:@"NSCTFontProportionTrait"],
+          "UIFontWidthTrait == NSCTFontProportionTrait");
+
+    /* Multi-thread hb-raster TLS allocation & thread-exit cleanup */
+    CTFontRef mtFont = CTFontCreateWithName(CFSTR("JetBrainsMono"), 16.0, NULL);
+    UniChar chA = 'A';
+    CGGlyph gidA = 0;
+    CHECK(CTFontGetGlyphsForCharacters(mtFont, &chA, &gidA, 1) && gidA != 0, "glyph A");
+    ct_tls_worker_arg_t tlsArg = { mtFont, gidA };
+    pthread_t tlsTh[4];
+    for (int i = 0; i < 4; i++)
+        pthread_create(&tlsTh[i], NULL, ct_tls_raster_worker, &tlsArg);
+    for (int i = 0; i < 4; i++)
+        pthread_join(tlsTh[i], NULL);
+    CHECK(1, "multi-thread hb-raster TLS clean exit");
+
+    /* CTFontCreateWithGraphicsFont does not mutate cached font matrix */
+    CGFontRef cgF = CTFontCopyGraphicsFont(mtFont, NULL);
+    CGAffineTransform scale2 = CGAffineTransformMakeScale(2.0, 1.5);
+    CTFontRef scaledF = CTFontCreateWithGraphicsFont(cgF, 16.0, &scale2, NULL);
+    CTFontRef plainF = CTFontCreateWithGraphicsFont(cgF, 16.0, NULL, NULL);
+    CHECK(CGAffineTransformEqualToTransform(CTFontGetMatrix(scaledF), scale2), "scaled CTFont matrix");
+    CHECK(CGAffineTransformIsIdentity(CTFontGetMatrix(plainF)), "unscaled CTFont matrix remains identity");
+    CFRelease(scaledF);
+    CFRelease(plainF);
+    CGFontRelease(cgF);
+
+    /* NaN / Inf colors do not trigger float-cast-overflow UB */
+    CGColorSpaceRef rgbCS = CGColorSpaceCreateWithName(kCGColorSpaceDisplayP3);
+    CGColorSpaceRef grayCS = CGColorSpaceCreateWithName(kCGColorSpaceLinearGray);
+    CGContextRef nanCtx = CGBitmapContextCreate(NULL, 16, 16, 8, 64, rgbCS,
+                                                kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGContextSetRGBFillColor(nanCtx, NAN, INFINITY, -INFINITY, NAN);
+    CGContextSetAlpha(nanCtx, NAN);
+    CGContextFillRect(nanCtx, CGRectMake(0, 0, 16, 16));
+    CGPoint originPt = CGPointMake(2.0, 12.0);
+    CTFontDrawGlyphs(mtFont, &gidA, &originPt, 1, nanCtx);
+    CGContextSetAlpha(nanCtx, 1.0);
+    CGContextSetRGBFillColor(nanCtx, NAN, 1.0, 0.0, 1.0);
+    CTFontDrawGlyphs(mtFont, &gidA, &originPt, 1, nanCtx);
+    CGContextRelease(nanCtx);
+    CHECK(1, "NaN/Inf color fill & glyph draw without UB");
+
+    /* Unaligned 32-bit BGRA buffer + invalid bitmapInfo rejection */
+    CHECK(CGBitmapContextCreate(NULL, 16, 16, 8, 64, rgbCS,
+                                kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst | kCGBitmapFloatComponents) == NULL,
+          "reject 8-bit float components");
+    CHECK(CGBitmapContextCreate(NULL, 16, 16, 8, 64, rgbCS, kCGImageAlphaNone) == NULL,
+          "reject 8-bit RGB AlphaNone");
+    CHECK(CGBitmapContextCreate(NULL, 16, 16, 8, 16, grayCS, kCGImageAlphaPremultipliedLast) == NULL,
+          "reject 8-bit Gray + Alpha");
+    CHECK(CGBitmapContextCreate(NULL, 16, 16, 8, 64, rgbCS, 15u) == NULL,
+          "reject out-of-range alphaInfo");
+    uint8_t unalignedRaw[16 * 16 * 4 + 16];
+    memset(unalignedRaw, 0, sizeof(unalignedRaw));
+    uint8_t *unalignedPtr = unalignedRaw + 1;
+    CGContextRef uaCtx = CGBitmapContextCreate(unalignedPtr, 16, 16, 8, 16 * 4, rgbCS,
+                                               kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CHECK(uaCtx != NULL, "unaligned BGRA context created");
+    CGContextSetRGBFillColor(uaCtx, 1.0, 0.5, 0.25, 1.0);
+    CGContextFillRect(uaCtx, CGRectMake(2, 2, 10, 10));
+    /* Check pixel (4, 10) in top-down row 5: B=64, G=128, R=255, A=255 */
+    const uint8_t *upx = unalignedPtr + 5 * (16 * 4) + 4 * 4;
+    CHECK(upx[0] == 64u && upx[1] == 128u && upx[2] == 255u && upx[3] == 255u,
+          "unaligned 32-bit fast-path fill exact pixels");
+    CGContextRelease(uaCtx);
+
+    /* Bidirectional UIFont <-> CTFontRef & UIFontDescriptor <-> CTFontDescriptorRef + 2-hop */
+    UIFont *bridgedUI = (__bridge UIFont *)mtFont;
+    CHECK(fabs([bridgedUI pointSize] - 16.0) < 1e-4, "bridged CTFontRef -> UIFont pointSize");
+    CHECK([bridgedUI lineHeight] > 10.0, "bridged CTFontRef -> UIFont lineHeight");
+    CHECK([bridgedUI ascender] > 0.0 && [bridgedUI descender] <= 0.0, "bridged ascender/descender");
+    UIFont *bridgedResized = [bridgedUI fontWithSize:22.0];
+    CHECK(bridgedResized != nil && fabs(bridgedResized.pointSize - 22.0) < 1e-4, "bridged fontWithSize:");
+    UIFont *bridgedCopy = [bridgedUI copy];
+    CHECK(bridgedCopy != nil && fabs(bridgedCopy.pointSize - 16.0) < 1e-4, "bridged CTFont copy");
+    T_RELEASE(bridgedCopy);
+    UIFontDescriptor *bridgedFD = [bridgedUI fontDescriptor];
+    CHECK(bridgedFD != nil && bridgedFD.fontAttributes.count > 0u, "bridged fontDescriptor");
+
+    CTFontDescriptorRef rawDesc = CTFontCopyFontDescriptor(mtFont);
+    UIFontDescriptor *bridgedDescUI = (__bridge UIFontDescriptor *)rawDesc;
+    CHECK(bridgedDescUI.postscriptName.length > 0u, "bridged CTFontDescriptor postscriptName");
+    CHECK(fabs(bridgedDescUI.pointSize - 16.0) < 1e-4, "bridged CTFontDescriptor pointSize");
+    CHECK((bridgedDescUI.symbolicTraits & UIFontDescriptorTraitMonoSpace) != 0u,
+          "bridged CTFontDescriptor symbolicTraits");
+    CHECK([bridgedDescUI objectForKey:UIFontDescriptorFamilyAttribute] != nil,
+          "bridged CTFontDescriptor objectForKey:");
+    UIFontDescriptor *addedBridge = [bridgedDescUI fontDescriptorByAddingAttributes:@{ UIFontDescriptorSizeAttribute: @(20.0) }];
+    CHECK(addedBridge != nil && fabs(addedBridge.pointSize - 20.0) < 1e-4,
+          "bridged CTFontDescriptor fontDescriptorByAddingAttributes:");
+    UIFontDescriptor *descCp = [bridgedDescUI copy];
+    CHECK(descCp != nil && fabs(descCp.pointSize - 16.0) < 1e-4, "bridged CTFontDescriptor copy");
+    T_RELEASE(descCp);
+    CFRelease(rawDesc);
+
+    /* 2-hop double-wrap unwrap check: UIFont -> UIFont -> CTFontRef */
+    UIFont *u1 = [UIFont monospacedSystemFontOfSize:18.0 weight:UIFontWeightRegular];
+    UIFont *u2 = [[UIFont alloc] initWithCTFont:(__bridge CTFontRef)u1];
+    CHECK(fabs(CTFontGetSize((__bridge CTFontRef)u2) - 18.0) < 1e-4, "2-hop UIFont unwrap");
+    CTFontRef fsRet = CTFontCreateForString((__bridge CTFontRef)u2, CFSTR("Hello"), CFRangeMake(0, 5));
+    CHECK(fsRet != NULL && fabs(CTFontGetSize(fsRet) - 18.0) < 1e-4, "CTFontCreateForString unwraps");
+    CFRelease(fsRet);
+    T_RELEASE(u2);
+
+    /* Flipped view upright glyph rendering with textMatrix + padded Gray8 */
+    uint8_t flipBuf[64 * 64];
+    memset(flipBuf, 0, sizeof(flipBuf));
+    CGContextRef flipCtx = CGBitmapContextCreate(flipBuf, 64, 64, 8, 64, grayCS, kCGImageAlphaNone);
+    CGContextTranslateCTM(flipCtx, 0.0, 64.0);
+    CGContextScaleCTM(flipCtx, 1.0, -1.0);
+    CGContextSetTextMatrix(flipCtx, CGAffineTransformMakeScale(1.0, -1.0));
+    CGContextSetTextPosition(flipCtx, 14.0, 48.0);
+    CGContextSetGrayFillColor(flipCtx, 1.0, 1.0);
+    CTFontRef bigMono = CTFontCreateWithName(CFSTR("JetBrainsMono"), 32.0, NULL);
+    UniChar chF = 'F';
+    CGGlyph gidF = 0;
+    CHECK(CTFontGetGlyphsForCharacters(bigMono, &chF, &gidF, 1) && gidF != 0, "glyph F");
+    CGPoint zeroPt = CGPointZero;
+    CTFontDrawGlyphs(bigMono, &gidF, &zeroPt, 1, flipCtx);
+    /* Top rows of upright 'F' (rows 20..30) have the wide top bar -> more ink than bottom rows (39..49) */
+    unsigned long topInk = 0, botInk = 0;
+    for (int y = 20; y < 30; y++)
+        for (int x = 0; x < 64; x++) topInk += flipBuf[y * 64 + x];
+    for (int y = 39; y < 49; y++)
+        for (int x = 0; x < 64; x++) botInk += flipBuf[y * 64 + x];
+    CHECK(topInk > botInk && botInk > 0u, "flipped view renders 'F' upright (top bar > bottom stem)");
+    CGContextRelease(flipCtx);
+    CFRelease(bigMono);
+
+    /* NaN / Inf size, weight, variation, lineSpacing hash */
+    CTFontRef nanSzF = CTFontCreateWithName(CFSTR("Inter"), NAN, NULL);
+    CHECK(nanSzF != NULL && fabs(CTFontGetSize(nanSzF) - 13.0) < 1e-4, "NaN font size defaults safely");
+    CFRelease(nanSzF);
+    CTFontRef hugeSzF = CTFontCreateWithName(CFSTR("Inter"), 1e12, NULL);
+    CHECK(hugeSzF != NULL && CTFontGetSize(hugeSzF) <= 65536.0, "huge font size clamped");
+    CFRelease(hugeSzF);
+    NSMutableParagraphStyle *nanPs = [[NSMutableParagraphStyle alloc] init];
+    nanPs.lineSpacing = NAN;
+    (void)[nanPs hash];
+    nanPs.lineSpacing = 1e20;
+    (void)[nanPs hash];
+    T_RELEASE(nanPs);
+    CHECK(1, "NaN/Inf paragraph style hash UB-free");
+
+    /* Unpaired surrogates & negative/OOB ranges in CTFontCreateForString / GetGlyphs */
+    UniChar badSurr[3] = { 0xD800u, 'A', 0xDC00u };
+    CGGlyph badG[3] = { 99, 99, 99 };
+    bool okSurr = CTFontGetGlyphsForCharacters(mtFont, badSurr, badG, 3);
+    CHECK(!okSurr && badG[0] == 0u && badG[1] != 0u && badG[2] == 0u,
+          "unpaired surrogates rejected cleanly while preserving 'A'");
+    NSString *unpairedStr = [NSString stringWithCharacters:badSurr length:3];
+    CTFontRef negR = CTFontCreateForString(mtFont, (__bridge CFStringRef)unpairedStr, CFRangeMake(-5, 2));
+    CHECK(negR != NULL && fabs(CTFontGetSize(negR) - 16.0) < 1e-4, "negative range safe");
+    CFRelease(negR);
+    CTFontRef oobR = CTFontCreateForString(mtFont, (__bridge CFStringRef)unpairedStr, CFRangeMake(100, 5));
+    CHECK(oobR != NULL, "OOB range safe");
+    CFRelease(oobR);
+
+    /* Negative CFRange in CTRunGetGlyphs / CTTypesetterCreateLine produces empty slice */
+    NSDictionary *tsAttrs = @{ (__bridge NSString *)kCTFontAttributeName: (__bridge id)mtFont };
+    NSAttributedString *tsAS = [[NSAttributedString alloc] initWithString:@"ABCDE" attributes:tsAttrs];
+    CTTypesetterRef ts = CTTypesetterCreateWithAttributedStringAndOptions((__bridge CFAttributedStringRef)tsAS, NULL);
+    CTLineRef negLine = CTTypesetterCreateLine(ts, CFRangeMake(-1, 3));
+    CHECK(CTLineGetGlyphCount(negLine) == 0, "negative start CTTypesetterCreateLine empty");
+    CFRelease(negLine);
+    CTLineRef negLenLine = CTTypesetterCreateLine(ts, CFRangeMake(0, -2));
+    CHECK(CTLineGetGlyphCount(negLenLine) == 0, "negative length CTTypesetterCreateLine empty");
+    CFRelease(negLenLine);
+    CTLineRef okLine = CTTypesetterCreateLine(ts, CFRangeMake(0, 5));
+    CFArrayRef okRuns = CTLineGetGlyphRuns(okLine);
+    CHECK(CFArrayGetCount(okRuns) > 0, "valid line has run");
+    CTRunRef run0 = (CTRunRef)CFArrayGetValueAtIndex(okRuns, 0);
+    CGGlyph sentinel[2] = { 0xBEEFu, 0xCAFEu };
+    CTRunGetGlyphs(run0, CFRangeMake(-1, 2), sentinel);
+    CHECK(sentinel[0] == 0xBEEFu && sentinel[1] == 0xCAFEu, "negative CTRunGetGlyphs writes nothing");
+    CTRunGetGlyphs(run0, CFRangeMake(0, -1), sentinel);
+    CHECK(sentinel[0] == 0xBEEFu && sentinel[1] == 0xCAFEu, "negative-len CTRunGetGlyphs writes nothing");
+    CFRelease(okLine);
+    CFRelease(ts);
+    T_RELEASE(tsAS);
+
+    /* Non-NSString font attributes & corrupt UIFont NSCoder values */
+    NSDictionary *malAttrs = @{ (__bridge NSString *)kCTFontNameAttribute: @(12345) };
+    CTFontDescriptorRef malDesc = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)malAttrs);
+    CTFontRef malFont = CTFontCreateWithFontDescriptor(malDesc, 15.0, NULL);
+    CHECK(malFont != NULL && fabs(CTFontGetSize(malFont) - 15.0) < 1e-4, "non-NSString attr safe");
+    CFRelease(malFont);
+    CFRelease(malDesc);
+    TestBadFontCoder *badCoder = [[TestBadFontCoder alloc] init];
+    badCoder.badName = @(42);
+    badCoder.badSize = NAN;
+    UIFont *decBad = [[UIFont alloc] initWithCoder:badCoder];
+    CHECK(decBad != nil && fabs(decBad.pointSize - 14.0) < 1e-4, "bad UIFont coder fallback");
+    T_RELEASE(decBad);
+    T_RELEASE(badCoder);
+
+    /* Corrupt in-memory font bytes & overlong path rejected safely */
+    const uint8_t junk[32] = { 'N', 'O', 'T', 'A', 'F', 'O', 'N', 'T' };
+    CFDataRef junkData = CFDataCreate(kCFAllocatorDefault, junk, sizeof(junk));
+    CHECK(CTFontManagerCreateFontDescriptorFromData(junkData) == NULL, "junk font data rejected");
+    CGDataProviderRef junkProv = CGDataProviderCreateWithCFData(junkData);
+    CGFontRef junkCG = CGFontCreateWithDataProvider(junkProv);
+    CTFontRef junkCT = CTFontCreateWithGraphicsFont(junkCG, 14.0, NULL, NULL);
+    CHECK(junkCT != NULL, "junk CGFont falls back cleanly");
+    CFRelease(junkCT);
+    CGFontRelease(junkCG);
+    CGDataProviderRelease(junkProv);
+    CFRelease(junkData);
+    NSMutableString *longPath = [NSMutableString stringWithString:@"/"];
+    for (int i = 0; i < 600; i++) [longPath appendString:@"a"];
+    CTFontRef longPathFont = CTFontCreateWithName((__bridge CFStringRef)longPath, 14.0, NULL);
+    CHECK(longPathFont != NULL, ">512B path safely falls back");
+    CFRelease(longPathFont);
+
+    /* Monospace trait switch strips stale Inter name & preserves variations */
+    CTFontRef interF = CTFontCreateWithName(CFSTR("Inter"), 15.0, NULL);
+    NSDictionary *varAdd = @{
+        (__bridge NSString *)kCTFontVariationAttribute: @{ @((uint32_t)0x77676874u): @(700.0) },
+    };
+    CTFontDescriptorRef varDesc = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)varAdd);
+    CTFontRef interBoldVar = CTFontCreateCopyWithAttributes(interF, 0.0, NULL, varDesc);
+    CFRelease(varDesc);
+    NSDictionary *monoTraitAdd = @{
+        (__bridge NSString *)kCTFontTraitsAttribute: @{
+            (__bridge NSString *)kCTFontSymbolicTrait: @((uint32_t)kCTFontTraitMonoSpace),
+        },
+    };
+    CTFontDescriptorRef monoTraitDesc = CTFontDescriptorCreateWithAttributes((__bridge CFDictionaryRef)monoTraitAdd);
+    CTFontRef switchedMono = CTFontCreateCopyWithAttributes(interBoldVar, 0.0, NULL, monoTraitDesc);
+    CFRelease(monoTraitDesc);
+    CHECK((CTFontGetSymbolicTraits(switchedMono) & kCTFontTraitMonoSpace) != 0u,
+          "CTFontCreateCopyWithAttributes switches to monospace");
+    CFDictionaryRef swVars = (CFDictionaryRef)CTFontCopyAttribute(switchedMono, kCTFontVariationAttribute);
+    CHECK(swVars != NULL, "variations preserved across switchFace");
+    if (swVars) CFRelease(swVars);
+    CFRelease(switchedMono);
+    CFRelease(interBoldVar);
+    CFRelease(interF);
+
+    UIFont *uiRegInter = [UIFont systemFontOfSize:14.0 weight:UIFontWeightRegular];
+    UIFontDescriptor *uiMonoDesc = [uiRegInter.fontDescriptor fontDescriptorWithSymbolicTraits:UIFontDescriptorTraitMonoSpace];
+    UIFont *uiMonoFromInter = [UIFont fontWithDescriptor:uiMonoDesc size:14.0];
+    CHECK((CTFontGetSymbolicTraits((__bridge CTFontRef)uiMonoFromInter) & kCTFontTraitMonoSpace) != 0u,
+          "UIFontDescriptorWithSymbolicTraits(Mono) switches away from Inter");
+
+    /* CGRectIntersectsRect edge-touching, CGRectInfinite, Gray8 CGContextDrawImage */
+    CGRect ra = CGRectMake(0.0, 0.0, 10.0, 10.0);
+    CGRect rb = CGRectMake(10.0, 0.0, 10.0, 10.0);
+    CGRect rc = CGRectMake(5.0, 5.0, 10.0, 10.0);
+    CHECK(!CGRectIntersectsRect(ra, rb), "edge-touching rects do NOT intersect");
+    CHECK(CGRectIntersectsRect(ra, rc), "overlapping rects intersect");
+    CHECK(CGRectGetMidX(CGRectInfinite) == 0.0 && CGRectGetMidY(CGRectInfinite) == 0.0,
+          "CGRectInfinite MidX/MidY == 0");
+    CHECK(isinf(CGRectGetMaxX(CGRectInfinite)) && CGRectGetMaxX(CGRectInfinite) > 0.0 &&
+          isinf(CGRectGetMaxY(CGRectInfinite)) && CGRectGetMaxY(CGRectInfinite) > 0.0,
+          "CGRectInfinite MaxX/MaxY == +INF");
+    CHECK(CGRectEqualToRect(CGRectIntersection(CGRectInfinite, ra), ra),
+          "CGRectIntersection(Infinite, ra) == ra");
+    CHECK(CGRectIsInfinite(CGRectIntersection(CGRectInfinite, CGRectInfinite)),
+          "CGRectIntersection(Infinite, Infinite) is infinite");
+
+    CGContextRef gImgSrcCtx = CGBitmapContextCreate(NULL, 8, 8, 8, 8, grayCS, kCGImageAlphaNone);
+    CGContextSetGrayFillColor(gImgSrcCtx, 1.0, 1.0);
+    CGContextFillRect(gImgSrcCtx, CGRectMake(0, 0, 8, 8));
+    CGImageRef grayImg = CGBitmapContextCreateImage(gImgSrcCtx);
+    CHECK(grayImg != NULL, "Gray8 CGBitmapContextCreateImage");
+    CGContextRef rgbDstCtx = CGBitmapContextCreate(NULL, 8, 8, 8, 32, rgbCS,
+                                                   kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGContextDrawImage(rgbDstCtx, CGRectMake(0, 0, 8, 8), grayImg);
+    const uint8_t *dstPx = (const uint8_t *)CGBitmapContextGetData(rgbDstCtx);
+    CHECK(dstPx[0] == 255u && dstPx[1] == 255u && dstPx[2] == 255u && dstPx[3] == 255u,
+          "CGContextDrawImage supports Gray8 CGImageRef");
+    CGContextRelease(rgbDstCtx);
+    CGImageRelease(grayImg);
+    CGContextRelease(gImgSrcCtx);
+
+    /* UIFont bold/regular/italic inequality & UIFontDescriptor copy preserves fontData */
+    UIFont *uiBoldInter = [UIFont systemFontOfSize:14.0 weight:UIFontWeightBold];
+    UIFont *uiItalInter = [UIFont italicSystemFontOfSize:14.0];
+    UIFont *uiRegInter2 = [UIFont systemFontOfSize:14.0 weight:UIFontWeightRegular];
+    CHECK(![uiRegInter isEqual:uiBoldInter], "UIFont regular != bold");
+    CHECK(![uiRegInter isEqual:uiItalInter], "UIFont regular != italic");
+    CHECK([uiRegInter isEqual:uiRegInter2] && [uiRegInter hash] == [uiRegInter2 hash],
+          "equal UIFonts have equal hash");
+    char fontPath[512];
+    snprintf(fontPath, sizeof(fontPath), "%s/JetBrainsMono.ttf", fontDir);
+    NSData *jbData = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:fontPath]];
+    if (jbData.length > 0u) {
+        CTFontDescriptorRef dataCTD = CTFontManagerCreateFontDescriptorFromData((__bridge CFDataRef)jbData);
+        UIFontDescriptor *uDataD = [[UIFontDescriptor alloc] initWithCTFontDescriptor:dataCTD];
+        UIFontDescriptor *uDataCp = [uDataD copy];
+        UIFont *uFromCp = [UIFont fontWithDescriptor:uDataCp size:14.0];
+        CHECK(uFromCp != nil && (CTFontGetSymbolicTraits((__bridge CTFontRef)uFromCp) & kCTFontTraitMonoSpace) != 0u,
+              "UIFontDescriptor copy preserves in-memory fontData");
+        T_RELEASE(uDataCp);
+        T_RELEASE(uDataD);
+        CFRelease(dataCTD);
+    }
+
+    /* Concurrent GCKeyboard.handlerQueue swap + HID feed stress test */
+    KidoGCKeyboardResetForTesting();
+    GCKeyboard *kb = [GCKeyboard coalescedKeyboard];
+    kb.keyboardInput.keyChangedHandler = ^(GCKeyboardInput *ki, GCControllerButtonInput *btn, GCKeyCode c, BOOL p) {
+        (void)ki; (void)btn; (void)c; (void)p;
+    };
+    gc_qswap_arg_t qArg = { 0, 0 };
+    pthread_t qTh;
+    pthread_create(&qTh, NULL, gc_queue_swap_worker, &qArg);
+    for (int i = 0; i < 600; i++) {
+        KidoGCKeyboardFeedKeyState(GCKeyCodeKeyA, YES);
+        KidoGCKeyboardFeedKeyState(GCKeyCodeKeyA, NO);
+    }
+    qArg.stop = 1;
+    pthread_join(qTh, NULL);
+    CHECK(qArg.swapped > 0, "concurrent handlerQueue swap stress completed");
+    CHECK(kb.keyboardInput.lastEventTimestamp > 0.0, "atomic lastEventTimestamp populated");
+    CHECK(!kb.keyboardInput.isAnyKeyPressed && ![kb.keyboardInput buttonForKeyCode:GCKeyCodeKeyA].isPressed,
+          "button state and pressedCodes stay consistent");
+    KidoGCKeyboardResetForTesting();
+
+    CFRelease(mtFont);
+    CGColorSpaceRelease(grayCS);
+    CGColorSpaceRelease(rgbCS);
+}
+
 int main(int argc, const char *argv[])
 {
     @autoreleasepool {
@@ -756,6 +1164,7 @@ int main(int argc, const char *argv[])
         test_coretext_full(fontDir);
         test_appkit_catalyst_compat();
         test_gamecontroller();
+        test_coretext_cg_gc_edge_cases(fontDir);
         printf("PASS: CoreTextCGGamectrlTest (%s) - %d/%d assertions passed!\n",
 #if __has_feature(objc_arc)
                "ARC",

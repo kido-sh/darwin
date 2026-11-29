@@ -38,11 +38,23 @@ typedef enum kct_font_slot {
     KCT_SLOT_COUNT  = 4,
 } kct_font_slot_t;
 
-@interface KidoCTFontDescriptor : NSObject
+@interface KidoCTFontDescriptor : NSObject <NSCopying>
 @property (nonatomic, copy) NSDictionary *attributes;
 @property (nonatomic, copy) NSData *fontData;
 @property (nonatomic, copy) NSString *filePath;
 @property (nonatomic) uint32_t faceIndex;
+- (CTFontDescriptorRef)kidoCTFontDescriptorRef;
+- (NSDictionary *)fontAttributes;
+- (NSString *)postscriptName;
+- (CGFloat)pointSize;
+- (CGAffineTransform)matrix;
+- (uint32_t)symbolicTraits;
+- (id)objectForKey:(NSString *)anAttribute;
+- (id)fontDescriptorByAddingAttributes:(NSDictionary *)attributes;
+- (id)fontDescriptorWithSymbolicTraits:(uint32_t)symbolicTraits;
+- (id)fontDescriptorWithSize:(CGFloat)newPointSize;
+- (id)fontDescriptorWithFace:(NSString *)newFace;
+- (id)fontDescriptorWithFamily:(NSString *)newFamily;
 @end
 
 @interface KidoCTFontCollection : NSObject
@@ -55,7 +67,7 @@ typedef enum kct_font_slot {
 @property (nonatomic) int forcedEmbeddingLevel;
 @end
 
-@interface KidoCTFont : NSObject {
+@interface KidoCTFont : NSObject <NSCopying> {
 @public
     hb_face_t *_hbFace;
     hb_font_t *_hbFont;
@@ -91,6 +103,18 @@ typedef enum kct_font_slot {
 - (uint64_t)slugCacheKeyForGlyph:(CGGlyph)gid;
 - (hb_font_t *)hbFont;
 - (CGFloat)scaleToPoints;
+- (CTFontRef)kidoCTFontRef;
+- (NSString *)fontName;
+- (NSString *)familyName;
+- (CGFloat)pointSize;
+- (CGFloat)ascender;
+- (CGFloat)descender;
+- (CGFloat)leading;
+- (CGFloat)lineHeight;
+- (CGFloat)capHeight;
+- (CGFloat)xHeight;
+- (id)fontDescriptor;
+- (id)fontWithSize:(CGFloat)fontSize;
 @end
 
 @interface KidoCTRun : NSObject {

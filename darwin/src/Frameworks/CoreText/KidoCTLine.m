@@ -81,17 +81,12 @@ typedef struct kct_tls_raster {
 
 static pthread_key_t gKctRasterKey;
 static pthread_once_t gKctRasterOnce = PTHREAD_ONCE_INIT;
-static kct_tls_raster_t *gKctMainRaster = NULL;
-static pthread_mutex_t gKctRasterMainLock = PTHREAD_MUTEX_INITIALIZER;
+static bool gKctRasterKeyValid = false;
 
 static void kct_tls_raster_destroy(void *ptr)
 {
     kct_tls_raster_t *r = (kct_tls_raster_t *)ptr;
     if (!r) return;
-    pthread_mutex_lock(&gKctRasterMainLock);
-    if (gKctMainRaster == r)
-        gKctMainRaster = NULL;
-    pthread_mutex_unlock(&gKctRasterMainLock);
     if (r->draw) hb_raster_draw_destroy(r->draw);
     if (r->paint) hb_raster_paint_destroy(r->paint);
     free(r);
@@ -100,25 +95,25 @@ static void kct_tls_raster_destroy(void *ptr)
 __attribute__((destructor))
 static void kct_tls_raster_fini(void)
 {
-    pthread_mutex_lock(&gKctRasterMainLock);
-    kct_tls_raster_t *r = gKctMainRaster;
-    gKctMainRaster = NULL;
-    pthread_mutex_unlock(&gKctRasterMainLock);
+    if (!gKctRasterKeyValid)
+        return;
+    kct_tls_raster_t *r = (kct_tls_raster_t *)pthread_getspecific(gKctRasterKey);
     if (r) {
-        if (r->draw) hb_raster_draw_destroy(r->draw);
-        if (r->paint) hb_raster_paint_destroy(r->paint);
-        free(r);
+        pthread_setspecific(gKctRasterKey, NULL);
+        kct_tls_raster_destroy(r);
     }
 }
 
 static void kct_tls_raster_init_key(void)
 {
-    pthread_key_create(&gKctRasterKey, kct_tls_raster_destroy);
+    gKctRasterKeyValid = (pthread_key_create(&gKctRasterKey, kct_tls_raster_destroy) == 0);
 }
 
 static kct_tls_raster_t *kct_tls_raster_get(void)
 {
     pthread_once(&gKctRasterOnce, kct_tls_raster_init_key);
+    if (!gKctRasterKeyValid)
+        return NULL;
     kct_tls_raster_t *r = (kct_tls_raster_t *)pthread_getspecific(gKctRasterKey);
     if (!r) {
         r = (kct_tls_raster_t *)calloc(1u, sizeof(kct_tls_raster_t));
@@ -128,11 +123,9 @@ static kct_tls_raster_t *kct_tls_raster_get(void)
             free(r);
             return NULL;
         }
-        pthread_setspecific(gKctRasterKey, r);
-        if (pthread_main_np() != 0) {
-            pthread_mutex_lock(&gKctRasterMainLock);
-            gKctMainRaster = r;
-            pthread_mutex_unlock(&gKctRasterMainLock);
+        if (pthread_setspecific(gKctRasterKey, r) != 0) {
+            kct_tls_raster_destroy(r);
+            return NULL;
         }
     }
     return r;
@@ -140,7 +133,8 @@ static kct_tls_raster_t *kct_tls_raster_get(void)
 
 static inline uint8_t kct_u8_ch(float v)
 {
-    int iv = (int)((v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v)) * 255.0f + 0.5f);
+    float c = (!(v > 0.0f)) ? 0.0f : (v > 1.0f ? 1.0f : v);
+    int iv = (int)(c * 255.0f + 0.5f);
     return (uint8_t)(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
 }
 
@@ -164,8 +158,9 @@ void KidoCTRasterizeGlyphsCPU(CGContextRef ctx,
         return;
 
     CGAffineTransform ctm = CGContextGetCTM(ctx);
-    CGPoint textPos = CGContextGetTextPosition(ctx);
-    CGAffineTransform M = CGAffineTransformConcat(font->_matrix, ctm);
+    CGAffineTransform textMatrix = CGContextGetTextMatrix(ctx);
+    CGAffineTransform textToDev = CGAffineTransformConcat(textMatrix, ctm);
+    CGAffineTransform M = CGAffineTransformConcat(font->_matrix, textToDev);
     double ptScale = (double)[font scaleToPoints];
     if (!isfinite(ptScale) || ptScale <= 0.0)
         return;
@@ -196,16 +191,17 @@ void KidoCTRasterizeGlyphsCPU(CGContextRef ctx,
     uint32_t rflags = KidoCGContextGetTextRenderFlags(ctx);
     BOOL useSubpixPos = (rflags & kKcgTxtFlagSubpixPos) != 0u;
     BOOL useSubpixQuant = (rflags & kKcgTxtFlagSubpixQuant) != 0u;
-    BOOL tryColor = ((font->_symbolicTraits & kCTFontTraitColorGlyphs) != 0u) &&
-                    (CGBitmapContextGetBytesPerRow(ctx) >= ctxW * 4u);
+    CGColorSpaceRef dstCS = CGBitmapContextGetColorSpace(ctx);
+    CGImageAlphaInfo dstAI = CGBitmapContextGetAlphaInfo(ctx);
+    BOOL isRGBDst = (dstCS != NULL && CGColorSpaceGetModel(dstCS) == kCGColorSpaceModelRGB &&
+                     dstAI != kCGImageAlphaOnly);
+    BOOL tryColor = ((font->_symbolicTraits & kCTFontTraitColorGlyphs) != 0u) && isRGBDst;
 
     for (size_t i = 0; i < count; i++) {
         CGGlyph gid = glyphs[i];
         if (gid == 0u) continue;
 
-        CGPoint userPt = CGPointMake(textPos.x + positions[i].x,
-                                     textPos.y + positions[i].y);
-        CGPoint devPt = CGPointApplyAffineTransform(userPt, ctm);
+        CGPoint devPt = CGPointApplyAffineTransform(positions[i], textToDev);
         if (!isfinite(devPt.x) || !isfinite(devPt.y) ||
             fabs(devPt.x) > 1048576.0 || fabs(devPt.y) > 1048576.0) {
             continue;
@@ -571,9 +567,12 @@ const CGGlyph *CTRunGetGlyphsPtr(CTRunRef run)
 static void kct_clamp_range(CFIndex total, CFRange *r)
 {
     if (total < 0) total = 0;
-    if (r->location < 0) r->location = 0;
-    if (r->location > total) r->location = total;
-    if (r->length <= 0 || r->length > total - r->location)
+    if (r->location < 0 || r->length < 0 || r->location > total) {
+        r->location = 0;
+        r->length = 0;
+        return;
+    }
+    if (r->length == 0 || r->length > total - r->location)
         r->length = total - r->location;
 }
 
@@ -688,12 +687,15 @@ CTLineRef KidoCTLineCreateWithRangeAndLevel(CFAttributedStringRef attrString,
         NSAttributedString *nsAttr = KCT_BRIDGE(NSAttributedString *, attrString);
         NSString *str = [nsAttr string];
         NSUInteger totalLen = str.length;
-        NSUInteger startLoc = (range.location >= 0 && (NSUInteger)range.location <= totalLen)
-                                  ? (NSUInteger)range.location
-                                  : totalLen;
-        NSUInteger sliceLen = (range.length > 0 && (NSUInteger)range.length <= totalLen - startLoc)
-                                  ? (NSUInteger)range.length
-                                  : (totalLen - startLoc);
+        NSUInteger startLoc = totalLen;
+        NSUInteger sliceLen = 0u;
+        if (range.location >= 0 && range.length >= 0 && (NSUInteger)range.location <= totalLen) {
+            startLoc = (NSUInteger)range.location;
+            if (range.length == 0 || (NSUInteger)range.length > totalLen - startLoc)
+                sliceLen = totalLen - startLoc;
+            else
+                sliceLen = (NSUInteger)range.length;
+        }
         NSUInteger endLoc = startLoc + sliceLen;
         line->_stringRange = CFRangeMake((CFIndex)startLoc, (CFIndex)sliceLen);
 
