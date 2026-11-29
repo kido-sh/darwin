@@ -58,7 +58,13 @@ static int mn_cmp_double(const void *a, const void *b)
 
 static BOOL mn_rect_contains(yz_rect_t r, int32_t x, int32_t y)
 {
-    return x >= r.x && y >= r.y && x < (r.x + r.w) && y < (r.y + r.h);
+    int64_t rx = (int64_t)r.x;
+    int64_t ry = (int64_t)r.y;
+    int64_t rw = (int64_t)r.w;
+    int64_t rh = (int64_t)r.h;
+    int64_t px = (int64_t)x;
+    int64_t py = (int64_t)y;
+    return rw > 0 && rh > 0 && px >= rx && py >= ry && px < (rx + rw) && py < (ry + rh);
 }
 
 static uint32_t mn_parse_suisei_action(NSString *name)
@@ -184,6 +190,8 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     int32_t _pointerX;
     int32_t _pointerY;
     BOOL _dragging;
+    BOOL _bgDragPending;
+    BOOL _dragFromBg;
     uint32_t _dragWinID;
     int32_t _dragStartPtrX;
     int32_t _dragStartPtrY;
@@ -458,7 +466,10 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     int32_t minH = freeSz ? kMnMinFreeWinDim : kMnMinWinH;
     if (b->w < minW) b->w = minW;
     if (b->h < minH) b->h = minH;
+    if (b->w > 16384) b->w = 16384;
+    if (b->h > 16384) b->h = 16384;
     if (w && [w isStatusItem]) {
+        if (b->w > 512) b->w = 512;
         b->y = 0;
         b->h = kMnMenubarH;
         return;
@@ -514,6 +525,18 @@ static uint32_t mn_parse_suisei_action(NSString *name)
         if (!w) {
             if (op == YZ_OP_WIN_CONFIG)
                 return;
+            NSUInteger peerWinCount = 0u;
+            NSUInteger peerSiCount = 0u;
+            for (MinatoWindow *ew in _windows) {
+                if (ew.clientID == peer.clientID) {
+                    peerWinCount++;
+                    if ([ew isStatusItem]) peerSiCount++;
+                }
+            }
+            if (peerWinCount >= 128u)
+                return;
+            if (ws.config.role == YZ_WIN_STATUS_ITEM && peerSiCount >= 32u)
+                return;
             w = MN_AUTORELEASE([[MinatoWindow alloc] init]);
             w.globalID = _nextGlobalWinID++;
             w.clientID = peer.clientID;
@@ -523,6 +546,10 @@ static uint32_t mn_parse_suisei_action(NSString *name)
             w.visible = YES;
             [_windows addObject:w];
             created = YES;
+        } else if (op == YZ_OP_WIN_CONFIG) {
+            /* Disallow status-item role transitions on existing windows. */
+            if ([w isStatusItem] != (ws.config.role == YZ_WIN_STATUS_ITEM))
+                return;
         }
         w.surfaceID = ws.config.surface_id;
         w.role = ws.config.role;
@@ -574,8 +601,12 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     if (!w)
         return;
     MinatoWindow *retained = MN_RETAIN(w);
-    if (_dragging && _dragWinID == retained.globalID)
+    if ((_dragging || _bgDragPending) && _dragWinID == retained.globalID) {
         _dragging = NO;
+        _bgDragPending = NO;
+        _dragFromBg = NO;
+        _dragWinID = 0u;
+    }
     if (_activePopupWindowID == retained.globalID)
         [self dismissActivePopup];
     [_windows removeObject:retained];
@@ -782,8 +813,12 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     outEv.type = ev.type;
     outEv.code = ev.code;
     outEv.flags = ev.flags;
-    outEv.x_q16 = lx << 16;
-    outEv.y_q16 = ly << 16;
+    if (lx < -32768) lx = -32768;
+    if (lx > 32767) lx = 32767;
+    if (ly < -32768) ly = -32768;
+    if (ly > 32767) ly = 32767;
+    outEv.x_q16 = (int32_t)((uint32_t)lx << 16);
+    outEv.y_q16 = (int32_t)((uint32_t)ly << 16);
     outEv.dx_q16 = ev.dx_q16;
     outEv.dy_q16 = ev.dy_q16;
     [_server sendInputEvent:outEv toPeer:peer];
@@ -870,6 +905,8 @@ static uint32_t mn_parse_suisei_action(NSString *name)
                 [self closeWindowID:hit.globalID];
             } else {
                 _dragging = YES;
+                _bgDragPending = NO;
+                _dragFromBg = NO;
                 _dragWinID = hit.globalID;
                 _dragStartPtrX = _pointerX;
                 _dragStartPtrY = _pointerY;
@@ -877,7 +914,9 @@ static uint32_t mn_parse_suisei_action(NSString *name)
                 _dragOrigWinY = hit.logicalBounds.y;
             }
         } else if (ev.code == 0u && [hit isMovableByBackground]) {
-            _dragging = YES;
+            _dragging = NO;
+            _bgDragPending = YES;
+            _dragFromBg = YES;
             _dragWinID = hit.globalID;
             _dragStartPtrX = _pointerX;
             _dragStartPtrY = _pointerY;
@@ -900,10 +939,22 @@ static uint32_t mn_parse_suisei_action(NSString *name)
                 _needsComposite = YES;
             }
         }
+        if (_bgDragPending && !_dragging) {
+            int64_t ddx = (int64_t)_pointerX - (int64_t)_dragStartPtrX;
+            int64_t ddy = (int64_t)_pointerY - (int64_t)_dragStartPtrY;
+            if (ddx * ddx + ddy * ddy >= 16) {
+                _dragging = YES;
+                _bgDragPending = NO;
+            }
+        }
         if (_dragging) {
-            int32_t nx = _dragOrigWinX + (_pointerX - _dragStartPtrX);
-            int32_t ny = _dragOrigWinY + (_pointerY - _dragStartPtrY);
-            [self moveWindowID:_dragWinID toX:nx y:ny];
+            int64_t nx64 = (int64_t)_dragOrigWinX + ((int64_t)_pointerX - (int64_t)_dragStartPtrX);
+            int64_t ny64 = (int64_t)_dragOrigWinY + ((int64_t)_pointerY - (int64_t)_dragStartPtrY);
+            if (nx64 < -32768) nx64 = -32768;
+            if (nx64 > 32767) nx64 = 32767;
+            if (ny64 < -32768) ny64 = -32768;
+            if (ny64 > 32767) ny64 = 32767;
+            [self moveWindowID:_dragWinID toX:(int32_t)nx64 y:(int32_t)ny64];
         } else {
             BOOL inTitle = NO;
             MinatoWindow *hit = [self hitTestX:_pointerX y:_pointerY outInTitlebar:&inTitle];
@@ -916,9 +967,20 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     }
 
     case KMTL_IN_EV_BTN_UP: {
-        if (_dragging && ev.code == 0u) {
+        if ((_dragging || _bgDragPending) && ev.code == 0u) {
+            BOOL wasBg = _dragFromBg;
+            uint32_t bid = _dragWinID;
             _dragging = NO;
+            _bgDragPending = NO;
+            _dragFromBg = NO;
             _dragWinID = 0u;
+            if (wasBg && bid != 0u) {
+                MinatoWindow *bw = [self windowForGlobalID:bid];
+                if (bw) {
+                    yz_rect_t cb = [bw contentBounds];
+                    [self forwardInput:ev toWindow:bw localX:(_pointerX - cb.x) localY:(_pointerY - cb.y)];
+                }
+            }
         } else {
             BOOL inTitle = NO;
             MinatoWindow *hit = [self hitTestX:_pointerX y:_pointerY outInTitlebar:&inTitle];

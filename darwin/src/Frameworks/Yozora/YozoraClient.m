@@ -548,6 +548,8 @@ enum {
                count:(uint32_t)count
            forWindow:(uint32_t)windowID
 {
+    if (count > 512u || (count > 0u && !items))
+        return NO;
     yz_menu_hdr_t mh = {.item_count = count, .reserved = 0};
     NSMutableData *buf = [NSMutableData dataWithBytes:&mh length:sizeof(mh)];
     for (uint32_t i = 0; i < count; i++) {

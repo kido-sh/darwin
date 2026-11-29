@@ -139,6 +139,7 @@ typedef struct ksl_region {
 
 static pthread_mutex_t gKslLock = PTHREAD_MUTEX_INITIALIZER;
 static KidoSLConnection *gKslMainConn = nil;
+static uint64_t gKslConnGen = 0ULL;
 static char gKslAppID[64] = "sh.kido.appkit";
 
 static void ksl_pump_handshake_unlocked(YozoraClient *cli)
@@ -155,6 +156,7 @@ static KidoSLConnection *ksl_ensure_main_conn_locked(YozoraClient **outNeedEnvCl
     if (!gKslMainConn) {
         NSString *appID = [NSString stringWithUTF8String:gKslAppID];
         gKslMainConn = [[KidoSLConnection alloc] initWithCID:kKslMainConnID appID:appID];
+        gKslConnGen++;
     }
     if (!gKslMainConn.client.connected && !gKslMainConn.attemptedEnvConnect) {
         gKslMainConn.attemptedEnvConnect = YES;
@@ -908,6 +910,15 @@ uint32_t KidoSkyLightGetScale120(CGSConnectionID cid)
                      : YZ_SCALE_1X;
     pthread_mutex_unlock(&gKslLock);
     return s;
+}
+
+uint64_t KidoSkyLightGetConnectionGeneration(CGSConnectionID cid)
+{
+    (void)cid;
+    pthread_mutex_lock(&gKslLock);
+    uint64_t gen = gKslMainConn ? gKslConnGen : 0ULL;
+    pthread_mutex_unlock(&gKslLock);
+    return gen;
 }
 
 YozoraClient *KidoSkyLightGetYozoraClient(CGSConnectionID cid)

@@ -39,7 +39,7 @@ static void kak_on_signal(int sig)
     BOOL _running;
     BOOL _active;
     BOOL _didFinishLaunching;
-    __unsafe_unretained YozoraClient *_boundClient;
+    uint64_t _boundClientGen;
     BOOL _frameDoneWoke;
 }
 
@@ -170,13 +170,19 @@ static void kak_on_signal(int sig)
     [_keyWindow kidoSetKeyWindowFlag:YES];
 }
 
-- (NSWindow *)kidoWindowForYozoraID:(uint32_t)yzWinID
+- (NSWindow *)kidoWindowForYozoraID:(uint32_t)yzWinID allowFallback:(BOOL)allowFallback
 {
     NSArray *snap = [self windows];
-    for (NSWindow *w in snap) {
-        if ([w kidoYozoraWindowID] == yzWinID)
-            return w;
+    if (yzWinID != 0u) {
+        for (NSWindow *w in snap) {
+            if ([w kidoYozoraWindowID] == yzWinID)
+                return w;
+        }
+        if (!allowFallback)
+            return nil;
     }
+    if (!allowFallback)
+        return nil;
     return _keyWindow ?: (snap.count > 0u ? snap[0] : nil);
 }
 
@@ -184,25 +190,26 @@ static void kak_on_signal(int sig)
 {
     CGSConnectionID cid = CGSMainConnectionID();
     YozoraClient *cli = KidoSkyLightGetYozoraClient(cid);
-    if (!cli || _boundClient == cli) return;
-    _boundClient = cli;
+    uint64_t gen = KidoSkyLightGetConnectionGeneration(cid);
+    if (!cli || gen == 0ULL || _boundClientGen == gen) return;
+    _boundClientGen = gen;
 
     __unsafe_unretained NSApplication *weakSelf = self;
     cli.onInputEvent = ^(yz_input_ev_t ev) {
-        NSWindow *w = [weakSelf kidoWindowForYozoraID:ev.window_id];
+        NSWindow *w = [weakSelf kidoWindowForYozoraID:ev.window_id allowFallback:(ev.window_id == 0u)];
         NSEvent *nsEv = [NSEvent kidoEventFromYozora:ev window:w];
         if (nsEv)
             [weakSelf postEvent:nsEv atStart:NO];
     };
     cli.onWindowConfig = ^(uint32_t winID, yz_win_config_t cfg) {
-        NSWindow *w = [weakSelf kidoWindowForYozoraID:winID];
+        NSWindow *w = [weakSelf kidoWindowForYozoraID:winID allowFallback:NO];
         if (w) [w kidoHandleYozoraWindowConfig:cfg];
     };
     cli.onMenuInvoke = ^(uint32_t winID, uint32_t itemID) {
         [weakSelf kidoHandleMenuInvoke:itemID forYozoraWindow:winID];
     };
     cli.onSemanticAction = ^(yz_sem_action_t act, NSString *val) {
-        NSWindow *w = [weakSelf kidoWindowForYozoraID:act.window_id];
+        NSWindow *w = [weakSelf kidoWindowForYozoraID:act.window_id allowFallback:NO];
         if (w) [w kidoHandleSemanticAction:act value:val];
     };
     cli.onFrameDone = ^(uint32_t surfID, yz_surf_frame_done_t done) {

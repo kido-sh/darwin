@@ -18,6 +18,12 @@ typedef struct kido_nib_stats {
     uint32_t classCount;
 } kido_nib_stats_t;
 
+/* Internal-only non-retaining wrapper for self entries in NSViewController external object tables. */
+@interface KidoAKWeakExternalBox : NSObject
+@property (nonatomic, assign) id target;
++ (instancetype)boxWithTarget:(id)target;
+@end
+
 @interface KidoAKNibDecoder : NSObject
 
 /* Validate a raw NIBArchive buffer without instantiating any ObjC objects. */

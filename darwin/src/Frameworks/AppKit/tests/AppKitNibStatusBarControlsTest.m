@@ -311,12 +311,29 @@ static void nb_put_varint(NSMutableData *d, uint32_t v)
 - (void)onApply:(id)sender { (void)sender; _actionHits++; }
 @end
 
-/* Dynamic CAShapeLayer-compatible mock layer (proves zero QuartzCore header coupling). */
+typedef struct {
+    CGPathRef path;
+    CGColorRef fillColor;
+    CGColorRef strokeColor;
+    CGFloat lineWidth;
+    CGFloat miterLimit;
+    CGFloat strokeStart;
+    CGFloat strokeEnd;
+    CGFloat lineDashPhase;
+    uint32_t fillRule;
+    uint32_t lineCap;
+    uint32_t lineJoin;
+    uint64_t geometryGen;
+} ak_synth_shape_state_t;
+
+/* Dynamic CAShapeLayer-compatible mock layer implementing KidoCAShapeState snapshot SPI. */
 @interface SynthShapeLayer : CALayer
 @property (nonatomic) CGPathRef path;
 @property (nonatomic) CGColorRef fillColor;
 @property (nonatomic) CGColorRef strokeColor;
 @property (nonatomic) CGFloat lineWidth;
+- (void)kidoCopyShapeState:(ak_synth_shape_state_t *)outState;
++ (void)kidoReleaseShapeState:(ak_synth_shape_state_t *)state;
 @end
 
 @implementation SynthShapeLayer
@@ -344,6 +361,22 @@ static void nb_put_varint(NSMutableData *d, uint32_t v)
     if (_strokeColor == c) return;
     if (_strokeColor) CGColorRelease(_strokeColor);
     _strokeColor = c ? CGColorRetain(c) : NULL;
+}
+- (void)kidoCopyShapeState:(ak_synth_shape_state_t *)outState
+{
+    memset(outState, 0, sizeof(*outState));
+    outState->path = _path ? CGPathRetain(_path) : NULL;
+    outState->fillColor = _fillColor ? CGColorRetain(_fillColor) : NULL;
+    outState->strokeColor = _strokeColor ? CGColorRetain(_strokeColor) : NULL;
+    outState->lineWidth = _lineWidth > 0.0 ? _lineWidth : 1.0;
+}
++ (void)kidoReleaseShapeState:(ak_synth_shape_state_t *)state
+{
+    if (!state) return;
+    if (state->path) CGPathRelease(state->path);
+    if (state->fillColor) CGColorRelease(state->fillColor);
+    if (state->strokeColor) CGColorRelease(state->strokeColor);
+    memset(state, 0, sizeof(*state));
 }
 @end
 
@@ -894,8 +927,9 @@ static void test_minato_statusbar_controls_and_metal_gpu(void)
     kmtl_input_event_t up = { .timestamp_ns = 3000, .type = KMTL_IN_EV_BTN_UP, .code = 0,
                               .x_q16 = (origX + 120) << 16, .y_q16 = (origY + 50) << 16 };
     [comp processInputEvent:dn];
-    CHECK(comp.dragging, "Background drag activated on borderless window");
+    CHECK(!comp.dragging, "Background drag waits for drag threshold on BTN_DOWN");
     [comp processInputEvent:mv];
+    CHECK(comp.dragging, "Background drag activated once PTR_MOVE crossed threshold");
     [comp processInputEvent:up];
     CHECK(mwFloat.logicalBounds.x == origX + 80 && mwFloat.logicalBounds.y == origY + 30,
           "Background drag moved borderless window by (+80, +30)");
@@ -1028,6 +1062,583 @@ static void test_iosurface_values_and_purgeable(void)
     printf("PASS: IOSurface purgeable state + key/value metadata\n");
 }
 
+/* --- NIBArchive, CAShapeLayer, and Control Safety Regression Helpers --- */
+
+@interface TestScalarOutletTarget : NSObject
+@property (nonatomic) int countValue;
+@property (nonatomic) BOOL flagValue;
+@property (nonatomic) void *rawPtrValue;
+@property (nonatomic, retain) id objOutlet;
+@end
+
+@implementation TestScalarOutletTarget
+- (void)dealloc
+{
+    T_RELEASE(_objOutlet);
+    T_SUPER_DEALLOC();
+}
+@end
+
+@interface TestSelfReplacingCoderObj : NSObject
+@end
+
+@implementation TestSelfReplacingCoderObj
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    /* Trigger cycle lookup back to self, then replace self with a new instance! */
+    (void)[coder decodeObjectForKey:@"cycleBack"];
+    T_RELEASE(self);
+    return (TestSelfReplacingCoderObj *)[[NSObject alloc] init];
+}
+@end
+
+typedef struct {
+    CGPathRef path;
+    CGColorRef fillColor;
+    CGColorRef strokeColor;
+    CGFloat lineWidth;
+    CGFloat miterLimit;
+    CGFloat strokeStart;
+    CGFloat strokeEnd;
+    CGFloat lineDashPhase;
+    uint32_t fillRule;
+    uint32_t lineCap;
+    uint32_t lineJoin;
+    uint64_t geometryGen;
+} ak_test_shape_state_t;
+
+static int gShapeCopyCount = 0;
+static int gShapeReleaseCount = 0;
+
+@interface TestSnapshotShapeLayer : CALayer {
+    CGPathRef _path;
+    CGColorRef _fill;
+    CGColorRef _stroke;
+    uint64_t _gen;
+}
+@property (nonatomic) uint64_t gen;
+- (void)setTestPath:(CGPathRef)p fill:(CGColorRef)f stroke:(CGColorRef)s;
+- (void)kidoCopyShapeState:(ak_test_shape_state_t *)outState;
++ (void)kidoReleaseShapeState:(ak_test_shape_state_t *)state;
+- (uint64_t)kidoGeometryGeneration;
+@end
+
+@implementation TestSnapshotShapeLayer
+@synthesize gen = _gen;
+
+- (void)setTestPath:(CGPathRef)p fill:(CGColorRef)f stroke:(CGColorRef)s
+{
+    if (_path) CGPathRelease(_path);
+    if (_fill) CGColorRelease(_fill);
+    if (_stroke) CGColorRelease(_stroke);
+    _path = p ? CGPathRetain(p) : NULL;
+    _fill = f ? CGColorRetain(f) : NULL;
+    _stroke = s ? CGColorRetain(s) : NULL;
+    _gen++;
+}
+
+- (void)dealloc
+{
+    if (_path) CGPathRelease(_path);
+    if (_fill) CGColorRelease(_fill);
+    if (_stroke) CGColorRelease(_stroke);
+    T_SUPER_DEALLOC();
+}
+
+- (void)kidoCopyShapeState:(ak_test_shape_state_t *)outState
+{
+    gShapeCopyCount++;
+    memset(outState, 0, sizeof(*outState));
+    outState->path = _path ? CGPathRetain(_path) : NULL;
+    outState->fillColor = _fill ? CGColorRetain(_fill) : NULL;
+    outState->strokeColor = _stroke ? CGColorRetain(_stroke) : NULL;
+    outState->lineWidth = 3.0;
+    outState->fillRule = 0u;
+    outState->lineCap = 1u;
+    outState->lineJoin = 1u;
+    outState->geometryGen = _gen;
+}
+
++ (void)kidoReleaseShapeState:(ak_test_shape_state_t *)state
+{
+    gShapeReleaseCount++;
+    if (!state) return;
+    if (state->path) CGPathRelease(state->path);
+    if (state->fillColor) CGColorRelease(state->fillColor);
+    if (state->strokeColor) CGColorRelease(state->strokeColor);
+    memset(state, 0, sizeof(*state));
+}
+
+- (uint64_t)kidoGeometryGeneration { return _gen; }
+@end
+
+/* Non-shape CALayer subclass returning NSString* from -path (must NOT be misread as CGPathRef!). */
+@interface TestStringPathLayer : CALayer
+- (NSString *)path;
+@end
+
+@implementation TestStringPathLayer
+- (NSString *)path { return @"/tmp/not-a-cgpath"; }
+@end
+
+@interface TestReentrantTableDelegate : NSObject <NSTableViewDataSource, NSTableViewDelegate>
+@property (nonatomic) int viewCalls;
+@property (nonatomic) int reenterAttempts;
+@end
+
+@implementation TestReentrantTableDelegate
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tv { (void)tv; return 3; }
+- (NSView *)tableView:(NSTableView *)tv viewForTableColumn:(NSTableColumn *)col row:(NSInteger)row
+{
+    _viewCalls++;
+    if (_reenterAttempts < 2) {
+        _reenterAttempts++;
+        [tv reloadData]; /* Re-entrant reloadData must be ignored cleanly! */
+    }
+    NSTableCellView *cell = (NSTableCellView *)[tv makeViewWithIdentifier:col.identifier owner:self];
+    cell.textField.stringValue = [NSString stringWithFormat:@"Row-%ld", (long)row];
+    return cell;
+}
+@end
+
+@interface TestClickCounter : NSObject
+@property (nonatomic) int clicks;
+- (void)onClick:(id)sender;
+@end
+
+@implementation TestClickCounter
+- (void)onClick:(id)sender { (void)sender; _clicks++; }
+@end
+
+static void test_nib_security_and_memory_safety(void)
+{
+    /* --- Public NSValue in externalObjects MUST NOT be dereferenced; KidoAKWeakExternalBox blocked from NIB --- */
+    {
+        SynthNibBuilder *b = [[SynthNibBuilder alloc] init];
+        uint32_t root = [b beginObjectOfClass:@"NSObject"];
+        [b addRef:1 forKey:@"IB.objectdata"];
+        [b endObject:root];
+
+        uint32_t od = [b beginObjectOfClass:@"NSIBObjectData"];
+        [b addRef:2 forKey:@"NSRoot"];
+        [b addRef:3 forKey:@"NSObjectsKeys"];
+        [b endObject:od];
+
+        uint32_t ownerObj = [b beginObjectOfClass:@"NSCustomObject"];
+        [b addRef:4 forKey:@"NSClassName"];
+        [b endObject:ownerObj];
+
+        uint32_t topArr = [b beginObjectOfClass:@"NSArray"];
+        [b addBool:YES forKey:@"NSInlinedValue"];
+        [b addRef:5 forKey:@"UINibEncoderEmptyKey"];
+        [b addRef:7 forKey:@"UINibEncoderEmptyKey"];
+        [b endObject:topArr];
+
+        [b addStringObj:@"NSObject" className:@"NSString"]; /* 4 */
+
+        uint32_t extPh = [b beginObjectOfClass:@"NSNibExternalObjectPlaceholder"]; /* 5 */
+        [b addRef:6 forKey:@"NSExternalObjectPlaceholderIdentifier"];
+        [b endObject:extPh];
+        [b addStringObj:@"EvilPtr" className:@"NSString"]; /* 6 */
+
+        uint32_t evilBox = [b beginObjectOfClass:@"KidoAKWeakExternalBox"]; /* 7 */
+        [b endObject:evilBox];
+
+        NSData *nibData = [b build];
+        T_RELEASE(b);
+
+        /* Pass a public NSValue holding an unmapped address (0xdeadbeef) - must stay NSValue, NEVER deref! */
+        NSValue *evilVal = [NSValue valueWithPointer:(const void *)(uintptr_t)0xdeadbeefULL];
+        NSArray *tops = nil;
+        NSError *err = nil;
+        CHECK([KidoAKNibDecoder instantiateArchiveData:nibData
+                                                 owner:nil
+                                       externalObjects:@{ @"EvilPtr": evilVal }
+                                       topLevelObjects:&tops
+                                                 error:&err],
+              "NIB with public NSValue external placeholder instantiated safely");
+        CHECK(tops.count == 1u && tops[0] == evilVal && [tops[0] isKindOfClass:[NSValue class]],
+              "Public NSValue returned intact (never dereferenced) and KidoAKWeakExternalBox blocked");
+    }
+
+    /* --- Scalar/C-pointer outlet signature guard + KVC runtime attribute unboxing --- */
+    {
+        SynthNibBuilder *b = [[SynthNibBuilder alloc] init];
+        uint32_t root = [b beginObjectOfClass:@"NSObject"]; /* 0 */
+        [b addRef:1 forKey:@"IB.objectdata"];
+        [b endObject:root];
+
+        uint32_t od = [b beginObjectOfClass:@"NSIBObjectData"]; /* 1 */
+        [b addRef:2 forKey:@"NSRoot"];
+        [b addRef:3 forKey:@"NSConnections"];
+        [b endObject:od];
+
+        uint32_t ownerObj = [b beginObjectOfClass:@"NSCustomObject"]; /* 2 */
+        [b addRef:4 forKey:@"NSClassName"];
+        [b endObject:ownerObj];
+
+        uint32_t conns = [b beginObjectOfClass:@"NSArray"]; /* 3 */
+        [b addBool:YES forKey:@"NSInlinedValue"];
+        [b addRef:5 forKey:@"UINibEncoderEmptyKey"];
+        [b addRef:8 forKey:@"UINibEncoderEmptyKey"];
+        [b addRef:11 forKey:@"UINibEncoderEmptyKey"];
+        [b endObject:conns];
+
+        [b addStringObj:@"TestScalarOutletTarget" className:@"NSString"]; /* 4 */
+
+        /* Outlet targeting raw C pointer setter setRawPtrValue: (must be rejected safely!) */
+        uint32_t cRaw = [b beginObjectOfClass:@"NSNibOutletConnector"]; /* 5 */
+        [b addRef:2 forKey:@"NSSource"];
+        [b addRef:6 forKey:@"NSDestination"];
+        [b addRef:7 forKey:@"NSLabel"];
+        [b endObject:cRaw];
+        [b addStringObj:@"notAPointer" className:@"NSString"]; /* 6 */
+        [b addStringObj:@"rawPtrValue" className:@"NSString"]; /* 7 */
+
+        /* Valid object outlet targeting setObjOutlet: */
+        uint32_t cObj = [b beginObjectOfClass:@"NSNibOutletConnector"]; /* 8 */
+        [b addRef:2 forKey:@"NSSource"];
+        [b addRef:9 forKey:@"NSDestination"];
+        [b addRef:10 forKey:@"NSLabel"];
+        [b endObject:cObj];
+        [b addStringObj:@"okOutlet" className:@"NSString"]; /* 9 */
+        [b addStringObj:@"objOutlet" className:@"NSString"]; /* 10 */
+
+        /* Runtime attribute connector with NSNumber scalars (must unbox via KVC, never cast objc_msgSend!) */
+        uint32_t cAttr = [b beginObjectOfClass:@"NSIBUserDefinedRuntimeAttributesConnector"]; /* 11 */
+        [b addRef:2 forKey:@"NSObject"];
+        [b addRef:12 forKey:@"NSKeyPaths"];
+        [b addRef:13 forKey:@"NSValues"];
+        [b endObject:cAttr];
+
+        uint32_t kps = [b beginObjectOfClass:@"NSArray"]; /* 12 */
+        [b addBool:YES forKey:@"NSInlinedValue"];
+        [b addRef:14 forKey:@"UINibEncoderEmptyKey"];
+        [b addRef:15 forKey:@"UINibEncoderEmptyKey"];
+        [b endObject:kps];
+
+        uint32_t vals = [b beginObjectOfClass:@"NSArray"]; /* 13 */
+        [b addBool:YES forKey:@"NSInlinedValue"];
+        [b addRef:16 forKey:@"UINibEncoderEmptyKey"];
+        [b addRef:17 forKey:@"UINibEncoderEmptyKey"];
+        [b endObject:vals];
+
+        [b addStringObj:@"countValue" className:@"NSString"]; /* 14 */
+        [b addStringObj:@"flagValue" className:@"NSString"];  /* 15 */
+
+        uint32_t n42 = [b beginObjectOfClass:@"NSNumber"]; /* 16 */
+        [b addInt32:42 forKey:@"NS.intval"];
+        [b endObject:n42];
+
+        uint32_t nYes = [b beginObjectOfClass:@"NSNumber"]; /* 17 */
+        [b addBool:YES forKey:@"NS.boolval"];
+        [b endObject:nYes];
+
+        NSData *nibData = [b build];
+        T_RELEASE(b);
+
+        TestScalarOutletTarget *tgt = [[TestScalarOutletTarget alloc] init];
+        NSError *err = nil;
+        CHECK([KidoAKNibDecoder instantiateArchiveData:nibData owner:tgt externalObjects:nil topLevelObjects:nil error:&err],
+              "NIB with scalar runtime attributes + C-pointer outlet decoded safely");
+        CHECK(tgt.rawPtrValue == NULL && [tgt.objOutlet isEqual:@"okOutlet"] &&
+              tgt.countValue == 42 && tgt.flagValue == YES,
+              "C-pointer outlet skipped, object outlet set, scalar runtime attrs unboxed via KVC");
+        T_RELEASE(tgt);
+    }
+
+    /* --- Non-NSCopying dict key, NaN rect/float-to-int, wrong-typed keys, and vended cycle replacement --- */
+    {
+        SynthNibBuilder *b = [[SynthNibBuilder alloc] init];
+        uint32_t root = [b beginObjectOfClass:@"NSObject"]; /* 0 */
+        [b addRef:1 forKey:@"IB.objectdata"];
+        [b endObject:root];
+
+        uint32_t od = [b beginObjectOfClass:@"NSIBObjectData"]; /* 1 */
+        [b addRef:2 forKey:@"NSRoot"];
+        [b addRef:3 forKey:@"NSObjectsKeys"];
+        [b endObject:od];
+
+        uint32_t ownerObj = [b beginObjectOfClass:@"NSCustomObject"]; /* 2 */
+        [b addRef:4 forKey:@"NSClassName"]; /* wrong type: NSNumber instead of NSString! */
+        [b endObject:ownerObj];
+
+        uint32_t tops = [b beginObjectOfClass:@"NSArray"]; /* 3 */
+        [b addBool:YES forKey:@"NSInlinedValue"];
+        [b addRef:5 forKey:@"UINibEncoderEmptyKey"];
+        [b addRef:8 forKey:@"UINibEncoderEmptyKey"];
+        [b endObject:tops];
+
+        uint32_t badNum = [b beginObjectOfClass:@"NSNumber"]; /* 4 */
+        [b addDouble:NAN forKey:@"NS.intval"];
+        [b endObject:badNum];
+
+        /* Dictionary with non-NSCopying NSObject key (must skip safely without throwing!) */
+        uint32_t dictObj = [b beginObjectOfClass:@"NSDictionary"]; /* 5 */
+        [b addBool:YES forKey:@"NSInlinedValue"];
+        [b addRef:6 forKey:@"UINibEncoderEmptyKey"];
+        [b addRef:7 forKey:@"UINibEncoderEmptyKey"];
+        [b endObject:dictObj];
+        uint32_t nonCopyKey = [b beginObjectOfClass:@"NSObject"]; /* 6 */
+        [b endObject:nonCopyKey];
+        [b addStringObj:@"val" className:@"NSString"]; /* 7 */
+
+        /* NSView with 32-byte NaN rect (must clamp to NSZeroRect safely!) */
+        uint32_t nanView = [b beginObjectOfClass:@"NSView"]; /* 8 */
+        double nanRect[4] = { NAN, INFINITY, 100.0, 50.0 };
+        [b addBytes:nanRect length:sizeof(nanRect) forKey:@"NSFrame"];
+        [b endObject:nanView];
+
+        NSData *nibData = [b build];
+        T_RELEASE(b);
+
+        NSArray *topOut = nil;
+        NSError *err = nil;
+        CHECK([KidoAKNibDecoder instantiateArchiveData:nibData owner:nil externalObjects:nil topLevelObjects:&topOut error:&err],
+              "Malformed types (non-NSCopying dict key, NaN rect, NaN int) handled without crash/UBSan");
+        CHECK(topOut.count == 2u && [topOut[0] isKindOfClass:[NSDictionary class]] && [(NSDictionary *)topOut[0] count] == 0u,
+              "Non-NSCopying dictionary key cleanly skipped");
+        CHECK([topOut[1] isKindOfClass:[NSView class]] && NSEqualRects(((NSView *)topOut[1]).frame, NSZeroRect),
+              "NaN 32-byte NSFrame rejected to NSZeroRect");
+    }
+    {
+        /* Cycle where initWithCoder: replaces self after _inProgress was vended -> must abort decode! */
+        SynthNibBuilder *b = [[SynthNibBuilder alloc] init];
+        uint32_t root = [b beginObjectOfClass:@"NSObject"]; /* 0 */
+        [b addRef:1 forKey:@"IB.objectdata"];
+        [b endObject:root];
+        uint32_t od = [b beginObjectOfClass:@"NSIBObjectData"]; /* 1 */
+        [b addRef:2 forKey:@"NSRoot"];
+        [b addRef:3 forKey:@"NSObjectsKeys"];
+        [b endObject:od];
+        uint32_t ownerObj = [b beginObjectOfClass:@"NSObject"]; /* 2 */
+        [b endObject:ownerObj];
+        uint32_t tops = [b beginObjectOfClass:@"NSArray"]; /* 3 */
+        [b addBool:YES forKey:@"NSInlinedValue"];
+        [b addRef:4 forKey:@"UINibEncoderEmptyKey"];
+        [b endObject:tops];
+        uint32_t cyc = [b beginObjectOfClass:@"TestSelfReplacingCoderObj"]; /* 4 */
+        [b addRef:4 forKey:@"cycleBack"];
+        [b endObject:cyc];
+
+        NSData *nibData = [b build];
+        T_RELEASE(b);
+
+        NSError *err = nil;
+        CHECK(![KidoAKNibDecoder instantiateArchiveData:nibData owner:nil externalObjects:nil topLevelObjects:nil error:&err],
+              "Self-replacing initWithCoder: with vended cycle aborts archive decode cleanly");
+    }
+
+    /* --- CAShapeLayer kidoCopyShapeState:/kidoReleaseShapeState: + non-shape NSString -path safety --- */
+    {
+        gShapeCopyCount = 0;
+        gShapeReleaseCount = 0;
+        NSView *host = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 64.0, 64.0)];
+        host.wantsLayer = YES;
+        TestSnapshotShapeLayer *sl = [[TestSnapshotShapeLayer alloc] init];
+        sl.frame = CGRectMake(0.0, 0.0, 64.0, 64.0);
+        CGMutablePathRef mp = CGPathCreateMutable();
+        CGPathAddRect(mp, NULL, CGRectMake(8.0, 8.0, 48.0, 48.0));
+        CGColorRef fillC = CGColorCreateGenericRGB(0.2, 0.8, 0.4, 1.0);
+        CGColorRef strokeC = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 1.0);
+        [sl setTestPath:mp fill:fillC stroke:strokeC];
+        CGPathRelease(mp);
+        CGColorRelease(fillC);
+        CGColorRelease(strokeC);
+        [host.layer addSublayer:sl];
+
+        /* Add a non-shape CALayer returning NSString* from -path (must NOT crash!) */
+        TestStringPathLayer *strLayer = [[TestStringPathLayer alloc] init];
+        strLayer.frame = CGRectMake(0.0, 0.0, 64.0, 64.0);
+        [host.layer addSublayer:strLayer];
+
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef ctx = CGBitmapContextCreate(NULL, 64, 64, 8, 64 * 4, cs,
+                                                 kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+        NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:NO];
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:gc];
+        [host kidoDrawRecursiveInContext:ctx];
+        [NSGraphicsContext restoreGraphicsState];
+
+        const uint8_t *px = (const uint8_t *)CGBitmapContextGetData(ctx);
+        size_t off = (32u * 64u + 32u) * 4u;
+        CHECK(gShapeCopyCount == 1 && gShapeReleaseCount == 1 && px[off + 1] > 150u,
+              "kidoCopyShapeState:/kidoReleaseShapeState: rendered shape cleanly and ignored non-shape -path");
+
+        CGContextRelease(ctx);
+        CGColorSpaceRelease(cs);
+        T_RELEASE(strLayer);
+        T_RELEASE(sl);
+        T_RELEASE(host);
+    }
+
+    /* --- IOSurfaceLock + IOSurfaceSetValue/CopyValue zero self-deadlock + KeepCurrent --- */
+    {
+        NSDictionary *props = @{
+            (__bridge NSString *)kKidoIOSurfaceWidth: @16,
+            (__bridge NSString *)kKidoIOSurfaceHeight: @16,
+        };
+        KidoIOSurfaceRef surf = KidoIOSurfaceCreate((__bridge CFDictionaryRef)props);
+        CHECK(KidoIOSurfaceLock(surf, 0u, NULL) == 0, "KidoIOSurfaceLock acquired");
+        KidoIOSurfaceSetValue(surf, kKidoIOSurfaceColorSpace, CFSTR("DisplayP3"));
+        CFTypeRef val = KidoIOSurfaceCopyValue(surf, kKidoIOSurfaceColorSpace);
+        CHECK(val != NULL && CFEqual(val, CFSTR("DisplayP3")),
+              "SetValue/CopyValue under IOSurfaceLock succeeded with zero self-deadlock");
+        if (val) CFRelease(val);
+        CHECK(KidoIOSurfaceUnlock(surf, 0u, NULL) == 0, "KidoIOSurfaceUnlock released");
+        uint32_t oldSt = 99u;
+        CHECK(KidoIOSurfaceSetPurgeable(surf, 2u, &oldSt) == 0 && oldSt == 0u,
+              "atomic_exchange SetPurgeable 0 -> 2");
+        CHECK(KidoIOSurfaceSetPurgeable(surf, 3u, &oldSt) == 0 && oldSt == 2u,
+              "KeepCurrent (3) reads state without mutating");
+        CHECK(KidoIOSurfaceSetPurgeable(surf, 0u, &oldSt) == 0 && oldSt == 2u,
+              "state stayed 2 after KeepCurrent");
+        KidoIOSurfaceRelease(surf);
+    }
+
+    /* --- Minato huge bounds clamp, negative local scroll, movable-bg BTN_UP delivery --- */
+    {
+        char sockPath[128];
+        snprintf(sockPath, sizeof(sockPath), "/tmp/kido-ak-sec-%d.sock", (int)getpid());
+        unlink(sockPath);
+        KidoSkyLightResetForTesting();
+        MinatoCompositor *comp = [[MinatoCompositor alloc] initWithSocketPath:[NSString stringWithUTF8String:sockPath]
+                                                                 logicalWidth:800u
+                                                                logicalHeight:600u
+                                                                     scale120:YZ_SCALE_1X];
+        NSError *err = nil;
+        CHECK([comp start:&err], "Minato started");
+        CHECK(KidoSkyLightConnectToPath(CGSMainConnectionID(), sockPath), "SkyLight connected");
+
+        NSWindow *bgWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(100.0, 200.0, 180.0, 100.0)
+                                                      styleMask:NSWindowStyleMaskBorderless
+                                                        backing:NSBackingStoreBuffered
+                                                          defer:NO];
+        bgWin.movableByWindowBackground = YES;
+        TestClickCounter *cc = [[TestClickCounter alloc] init];
+        NSButton *btn = [NSButton buttonWithTitle:@"Tap" target:cc action:@selector(onClick:)];
+        btn.frame = NSMakeRect(20.0, 20.0, 140.0, 60.0);
+        [bgWin.contentView addSubview:btn];
+        [bgWin makeKeyAndOrderFront:nil];
+        for (int i = 0; i < 8; i++) {
+            [comp pollYozoraTimeoutMs:2];
+            [NSApp kidoPumpOnceTimeoutMs:2];
+        }
+        MinatoWindow *mw = [comp windowsOrdered].firstObject;
+        CHECK(mw != nil, "Borderless movable-bg window registered in Minato");
+
+        /* 1. Huge bounds sent over Yozora wire MUST clamp to <= 16384 in YozoraServer + Minato */
+        YozoraClient *cli = KidoSkyLightGetYozoraClient(CGSMainConnectionID());
+        yz_win_config_t hugeCfg;
+        memset(&hugeCfg, 0, sizeof(hugeCfg));
+        hugeCfg.role = mw.role;
+        hugeCfg.style_mask = mw.styleMask;
+        hugeCfg.flags = mw.winFlags;
+        hugeCfg.surface_id = mw.surfaceID;
+        hugeCfg.logical_bounds = (yz_rect_t){ 10, 40, 1000000, 1000000 };
+        hugeCfg.scale_120 = YZ_SCALE_1X;
+        [cli updateWindowConfig:hugeCfg forWindow:mw.clientWinID];
+        for (int i = 0; i < 6; i++) [comp pollYozoraTimeoutMs:2];
+        CHECK(mw.logicalBounds.w <= 16384 && mw.logicalBounds.h <= 16384,
+              "Huge window bounds sent over Yozora wire clamped to <= 16384");
+        /* Restore 180x100 bounds for button click test. */
+        hugeCfg.logical_bounds = (yz_rect_t){ 100, 200, 180, 100 };
+        [cli updateWindowConfig:hugeCfg forWindow:mw.clientWinID];
+        for (int i = 0; i < 6; i++) [comp pollYozoraTimeoutMs:2];
+
+        /* 2. Negative local pointer scroll causes zero signed-shift UB */
+        kmtl_input_event_t negEv;
+        memset(&negEv, 0, sizeof(negEv));
+        negEv.type = KMTL_IN_EV_SCROLL;
+        negEv.x_q16 = 5 << 16;
+        negEv.y_q16 = 5 << 16;
+        negEv.dy_q16 = -(2 << 16);
+        [comp processInputEvent:negEv];
+
+        /* 3. Clicking button inside movable-bg window (<4px delta) MUST deliver BTN_DOWN + BTN_UP! */
+        int32_t cx = mw.logicalBounds.x + mw.logicalBounds.w / 2;
+        int32_t cy = mw.logicalBounds.y + mw.logicalBounds.h / 2;
+        [comp synthesizeClickAtX:cx y:cy];
+        for (int i = 0; i < 12; i++) {
+            [comp pollYozoraTimeoutMs:2];
+            [NSApp kidoPumpOnceTimeoutMs:2];
+            NSEvent *ev = nil;
+            while ((ev = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:nil inMode:NSDefaultRunLoopMode dequeue:YES]) != nil)
+                [NSApp sendEvent:ev];
+        }
+        CHECK(cc.clicks == 1 && !comp.dragging,
+              "Click on button inside movableByWindowBackground delivered BTN_UP and fired action");
+
+        [bgWin close];
+        T_RELEASE(bgWin);
+        T_RELEASE(cc);
+        [comp stop];
+        T_RELEASE(comp);
+        KidoSkyLightResetForTesting();
+        unlink(sockPath);
+    }
+
+    /* --- NSLayoutConstraint dealloc UAF fix, NSTableView re-entrancy & NSMenu purge/hidden --- */
+    {
+        NSView *parent = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 200.0, 100.0)];
+        NSLayoutConstraint *lc = nil;
+        @autoreleasepool {
+            NSView *child = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 50.0, 50.0)];
+            [parent addSubview:child];
+            lc = T_RETAIN([NSLayoutConstraint constraintWithItem:child
+                                                        attribute:NSLayoutAttributeLeft
+                                                        relatedBy:NSLayoutRelationEqual
+                                                           toItem:parent
+                                                        attribute:NSLayoutAttributeLeft
+                                                       multiplier:1.0
+                                                         constant:10.0]);
+            lc.active = YES;
+            [child removeFromSuperview];
+            T_RELEASE(child);
+        }
+        /* Child is now deallocated; deactivating constraint must NOT UAF! */
+        CHECK(lc.firstItem == nil && !lc.isActive, "Detached child cleared NSLayoutConstraint.firstItem");
+        lc.active = NO;
+        T_RELEASE(lc);
+        T_RELEASE(parent);
+
+        NSTableColumn *col = [[NSTableColumn alloc] initWithIdentifier:@"c0"];
+        TestReentrantTableDelegate *rd = [[TestReentrantTableDelegate alloc] init];
+        @autoreleasepool {
+            NSTableView *tv = [[NSTableView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 200.0, 100.0)];
+            [tv addTableColumn:col];
+            tv.dataSource = rd;
+            tv.delegate = rd;
+            [tv reloadData];
+            CHECK(rd.viewCalls == 3 && rd.reenterAttempts == 2,
+                  "NSTableView re-entrant reloadData guarded cleanly without infinite recursion");
+            [tv selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)(NSNotFound - 2)] byExtendingSelection:NO];
+            CHECK(tv.selectedRow == -1, "Out-of-range NSIndexSet selection safely clamped to -1");
+            T_RELEASE(tv);
+        }
+        CHECK(col.tableView == nil, "NSTableView dealloc cleared column.tableView");
+        T_RELEASE(col);
+        T_RELEASE(rd);
+
+        /* NSMenu removeItem purges _idToItem and hidden items are not invoked */
+        TestClickCounter *mc = [[TestClickCounter alloc] init];
+        NSMenu *m = [[NSMenu alloc] initWithTitle:@"Test"];
+        NSMenuItem *it1 = [m addItemWithTitle:@"Visible" action:@selector(onClick:) keyEquivalent:@""];
+        it1.target = mc;
+        NSMenuItem *it2 = [m addItemWithTitle:@"Hidden" action:@selector(onClick:) keyEquivalent:@""];
+        it2.target = mc;
+        it2.hidden = YES;
+        CHECK(![m kidoInvokeItemID:2u] && mc.clicks == 0, "Hidden NSMenuItem is not invoked");
+        [m removeItem:it1];
+        CHECK(![m kidoInvokeItemID:1u] && mc.clicks == 0, "Removed NSMenuItem cannot be invoked");
+        T_RELEASE(m);
+        T_RELEASE(mc);
+    }
+
+    printf("PASS: NIBArchive, IOSurface, Minato, and control memory-safety regressions\n");
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -1060,6 +1671,7 @@ int main(int argc, char **argv)
         test_vector_drawing_and_color_coding();
         test_minato_statusbar_controls_and_metal_gpu();
         test_iosurface_values_and_purgeable();
+        test_nib_security_and_memory_safety();
         printf("ALL APPKIT NIB/STATUSBAR/CONTROLS TESTS PASSED (%d checks)\n", gPass);
     }
     return 0;

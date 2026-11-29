@@ -8,6 +8,7 @@
 #import "KidoAppKitInternal.h"
 
 #include <math.h>
+#include <objc/message.h>
 
 const CGFloat NSVariableStatusItemLength = -1.0;
 const CGFloat NSSquareStatusItemLength   = -2.0;
@@ -182,16 +183,24 @@ enum {
 - (void)setMenu:(NSMenu *)menu
 {
     if (_menu == menu) return;
-    KAK_RELEASE(_menu);
+    NSMenu *old = _menu;
     _menu = KAK_RETAIN(menu);
+    KAK_RELEASE(old);
     [self syncMenuToYozora];
 }
 
 - (void)syncMenuToYozora
 {
     uint32_t yzWinID = [_hostWindow kidoYozoraWindowID];
-    if (yzWinID != 0u && _menu)
+    if (yzWinID == 0u)
+        return;
+    if (_menu) {
         [_menu kidoSyncToYozoraWindow:yzWinID];
+    } else {
+        YozoraClient *cli = KidoSkyLightGetYozoraClient(CGSMainConnectionID());
+        if (cli && cli.connected)
+            [cli setMenuItems:NULL titles:@[] count:0u forWindow:yzWinID];
+    }
 }
 
 - (void)popUpStatusItemMenu:(NSMenu *)menu
@@ -208,12 +217,21 @@ enum {
     h = (h ^ (uint64_t)(uintptr_t)(__bridge void *)v) * 1099511628211ULL;
     if (_button.title)
         h = (h ^ (uint64_t)[_button.title hash]) * 1099511628211ULL;
+    SEL genSel = NSSelectorFromString(@"kidoGeometryGeneration");
     if (v.layer) {
+        if (genSel && [v.layer respondsToSelector:genSel]) {
+            uint64_t g = ((uint64_t (*)(id, SEL))objc_msgSend)(v.layer, genSel);
+            h = (h ^ g) * 1099511628211ULL;
+        }
         NSArray *subs = v.layer.sublayers;
         h = (h ^ (uint64_t)subs.count) * 1099511628211ULL;
         for (CALayer *sl in subs) {
             h = (h ^ (uint64_t)(uintptr_t)(__bridge void *)sl) * 1099511628211ULL;
             h = (h ^ (sl.isHidden ? 1ULL : 2ULL)) * 1099511628211ULL;
+            if (genSel && [sl respondsToSelector:genSel]) {
+                uint64_t g = ((uint64_t (*)(id, SEL))objc_msgSend)(sl, genSel);
+                h = (h ^ g) * 1099511628211ULL;
+            }
         }
     }
     return h;
@@ -225,7 +243,8 @@ enum {
     uint64_t h = 1469598103934665603ULL;
     for (NSMenuItem *it in _menu.itemArray) {
         h = (h ^ (uint64_t)[it.title hash]) * 1099511628211ULL;
-        h = (h ^ (uint64_t)((it.state + 2) | (it.isEnabled ? 8 : 0) | (it.isSeparatorItem ? 16 : 0))) * 1099511628211ULL;
+        h = (h ^ (uint64_t)((it.state + 2) | (it.isEnabled ? 8 : 0) |
+                            (it.isSeparatorItem ? 16 : 0) | (it.isHidden ? 32 : 0))) * 1099511628211ULL;
     }
     return h;
 }
@@ -240,7 +259,7 @@ enum {
     }
     [_hostWindow kidoCompositeIfNeeded];
     uint64_t mh = [self computeMenuHash];
-    if (_menu && mh != _lastMenuHash) {
+    if (mh != _lastMenuHash) {
         _lastMenuHash = mh;
         [self syncMenuToYozora];
     }

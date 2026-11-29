@@ -97,6 +97,8 @@ BOOL KidoAKParseNibPointString(NSString *str, NSPoint *outPoint);
 - (void)kidoSetNibName:(NSString *)nibName;
 @end
 
+void KidoAKDetachConstraintsForView(NSView *view);
+
 @interface NSApplication (KidoInternal)
 - (void)kidoRegisterWindow:(NSWindow *)win;
 - (void)kidoUnregisterWindow:(NSWindow *)win;

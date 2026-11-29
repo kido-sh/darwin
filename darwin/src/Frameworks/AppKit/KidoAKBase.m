@@ -309,6 +309,10 @@ static BOOL kak_parse_color_bytes(const uint8_t *bytes, NSUInteger len, double o
     int n = sscanf(buf, " %lf %lf %lf %lf", &outC[0], &outC[1], &outC[2], &outC[3]);
     if (n <= 0)
         return NO;
+    for (int i = 0; i < n; i++) {
+        if (!isfinite(outC[i]))
+            return NO;
+    }
     if (outCount) *outCount = n;
     return YES;
 }
@@ -403,6 +407,10 @@ static BOOL kak_parse_color_bytes(const uint8_t *bytes, NSUInteger len, double o
             }
         }
     }
+    if (!isfinite((double)r)) r = 0.0;
+    if (!isfinite((double)g)) g = 0.0;
+    if (!isfinite((double)b)) b = 0.0;
+    if (!isfinite((double)a)) a = 1.0;
     return [self initWithR:r g:g b:b a:a];
 }
 
@@ -569,7 +577,7 @@ static BOOL kak_parse_color_bytes(const uint8_t *bytes, NSUInteger len, double o
 {
     NSString *nm = [coder decodeObjectForKey:@"NSName"];
     CGFloat sz = [coder containsValueForKey:@"NSSize"] ? (CGFloat)[coder decodeDoubleForKey:@"NSSize"] : 13.0;
-    if (sz <= 0.0) sz = 13.0;
+    if (!isfinite((double)sz) || sz <= 0.0 || sz > 4096.0) sz = 13.0;
     CFStringRef cfName = ([nm isKindOfClass:[NSString class]] && nm.length > 0u)
                              ? (__bridge CFStringRef)nm
                              : CFSTR("Inter");
@@ -1062,14 +1070,17 @@ static NSMutableArray *kak_gc_thread_stack(void)
     if (!item) return;
     item.menu = nil;
     [_items removeObject:item];
+    for (NSNumber *k in [_idToItem allKeys]) {
+        if (_idToItem[k] == item)
+            [_idToItem removeObjectForKey:k];
+    }
 }
 
 - (void)removeItemAtIndex:(NSInteger)index
 {
     if (index < 0 || (NSUInteger)index >= _items.count) return;
     NSMenuItem *it = _items[(NSUInteger)index];
-    it.menu = nil;
-    [_items removeObjectAtIndex:(NSUInteger)index];
+    [self removeItem:it];
 }
 
 - (void)removeAllItems
@@ -1180,12 +1191,10 @@ static NSMutableArray *kak_gc_thread_stack(void)
         }
     }
 
-    if (titles.count > 0u) {
-        [cli setMenuItems:(const yz_menu_item_t *)itemBuf.bytes
-                   titles:titles
-                    count:(uint32_t)titles.count
-                forWindow:yzWinID];
-    }
+    [cli setMenuItems:(titles.count > 0u ? (const yz_menu_item_t *)itemBuf.bytes : NULL)
+               titles:titles
+                count:(uint32_t)titles.count
+            forWindow:yzWinID];
 }
 
 - (BOOL)kidoInvokeItemID:(uint32_t)itemID
@@ -1193,7 +1202,7 @@ static NSMutableArray *kak_gc_thread_stack(void)
     NSMenuItem *it = _idToItem[@(itemID)];
     if (!it && itemID > 0u && itemID <= _items.count)
         it = _items[itemID - 1u];
-    if (!it || !it.isEnabled || it.isSeparatorItem || !it.action)
+    if (!it || it.isHidden || !it.isEnabled || it.isSeparatorItem || !it.action)
         return NO;
     id rec = it.target ?: (id)NSApp.keyWindow.firstResponder ?: (id)NSApp.keyWindow.delegate ?: (id)NSApp.delegate ?: (id)NSApp;
     if (rec && [rec respondsToSelector:it.action]) {

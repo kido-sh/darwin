@@ -225,6 +225,7 @@ KSL_EXPORT CGSWindowID KidoSkyLightWindowForYozoraID(CGSConnectionID cid, uint32
 KSL_EXPORT bool KidoSkyLightConnectToPath(CGSConnectionID cid, const char *socketPath);
 KSL_EXPORT void KidoSkyLightSetAppID(const char *appID);
 KSL_EXPORT uint32_t KidoSkyLightGetScale120(CGSConnectionID cid);
+KSL_EXPORT uint64_t KidoSkyLightGetConnectionGeneration(CGSConnectionID cid);
 KSL_EXPORT void KidoSkyLightResetForTesting(void);
 
 #ifdef __OBJC__

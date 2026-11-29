@@ -8,6 +8,7 @@
 #import "KidoAKNib.h"
 
 #include <ctype.h>
+#include <float.h>
 #include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -16,15 +17,17 @@
 #include <string.h>
 
 enum {
-    kNibHeaderSize   = 50u,
-    kNibMaxObjects   = 65536u,
-    kNibMaxKeys      = 65536u,
-    kNibMaxValues    = 262144u,
-    kNibMaxClasses   = 16384u,
-    kNibMaxExtras    = 64u,
-    kNibMaxBytesLen  = 16u * 1024u * 1024u,
-    kNibMaxDepth     = 64u,
-    kNibMaxVarintLen = 5u,
+    kNibHeaderSize     = 50u,
+    kNibMaxArchiveLen  = 64u * 1024u * 1024u,
+    kNibMaxObjects     = 65536u,
+    kNibMaxKeys        = 65536u,
+    kNibMaxValues      = 262144u,
+    kNibMaxClasses     = 16384u,
+    kNibMaxExtras      = 64u,
+    kNibMaxBytesLen    = 16u * 1024u * 1024u,
+    kNibMaxDepth       = 64u,
+    kNibMaxVarintLen   = 5u,
+    kNibMaxValueBudget = 2097152u,
 };
 
 enum {
@@ -154,6 +157,10 @@ static BOOL nib_parse_buffer(const uint8_t *buf, size_t len, nib_parsed_t *out, 
     memset(out, 0, sizeof(*out));
     if (!buf || len < kNibHeaderSize) {
         if (errorOut) *errorOut = nib_make_error(1, @"truncated NIBArchive header");
+        return NO;
+    }
+    if (len > kNibMaxArchiveLen) {
+        if (errorOut) *errorOut = nib_make_error(18, @"NIBArchive exceeds 64 MiB safety cap");
         return NO;
     }
     if (memcmp(buf, "NIBArchive", 10u) != 0) {
@@ -410,7 +417,16 @@ BOOL KidoAKParseNibPointString(NSString *str, NSPoint *outPoint)
     return YES;
 }
 
-/* --- Internal Connector & Placeholder Helper Objects --- */
+/* --- Internal Weak External Box & Connector Helper Objects --- */
+
+@implementation KidoAKWeakExternalBox
++ (instancetype)boxWithTarget:(id)target
+{
+    KidoAKWeakExternalBox *box = KAK_AUTORELEASE([[KidoAKWeakExternalBox alloc] init]);
+    box.target = target;
+    return box;
+}
+@end
 
 @interface KidoAKNibConnector : NSObject
 @property (nonatomic, assign) NSInteger kind; /* 1=outlet, 2=control, 3=runtimeAttrs */
@@ -422,30 +438,56 @@ BOOL KidoAKParseNibPointString(NSString *str, NSPoint *outPoint)
 - (void)establish;
 @end
 
+static BOOL kak_method_arg_is_type(id target, SEL sel, unsigned int argIdx, char expected1, char expected2)
+{
+    if (!target || !sel) return NO;
+    Method m = class_getInstanceMethod(object_getClass(target), sel);
+    if (!m || method_getNumberOfArguments(m) <= argIdx)
+        return NO;
+    char buf[32];
+    memset(buf, 0, sizeof(buf));
+    method_getArgumentType(m, argIdx, buf, sizeof(buf));
+    return buf[0] == expected1 || (expected2 != '\0' && buf[0] == expected2);
+}
+
 static BOOL kak_try_set_outlet(id target, NSString *label, id value)
 {
-    if (!target || label.length == 0u)
+    if (!target || ![label isKindOfClass:[NSString class]] || label.length == 0u)
         return NO;
-    /* 1. Try standard ObjC setter set<CapLabel>: first (fast and safe, no exception risk). */
+    /* 1. Try standard ObjC setter set<CapLabel>: ONLY if signature expects 3 args and arg 2 is '@' or '#'. */
     NSString *first = [[label substringToIndex:1u] uppercaseString];
     NSString *rest = [label substringFromIndex:1u];
     NSString *selName = [NSString stringWithFormat:@"set%@%@:", first, rest];
     SEL setter = NSSelectorFromString(selName);
     if (setter && [target respondsToSelector:setter]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(target, setter, value);
-        return YES;
+        Method m = class_getInstanceMethod(object_getClass(target), setter);
+        if (m && method_getNumberOfArguments(m) == 3u) {
+            char argType[32];
+            memset(argType, 0, sizeof(argType));
+            method_getArgumentType(m, 2u, argType, sizeof(argType));
+            if (argType[0] == '@' || argType[0] == '#') {
+                ((void (*)(id, SEL, id))objc_msgSend)(target, setter, value);
+                return YES;
+            }
+            /* Non-object setter: never cast objc_msgSend; fall through to KVC below. */
+            return NO;
+        }
     }
-    /* 2. Check for direct ivar match (_label or label) via ObjC runtime. */
+    /* 2. Safe KVC fallback (never raw-write object_setIvar on MRC/weak ivars). */
     Class cls = object_getClass(target);
     NSString *under = [NSString stringWithFormat:@"_%@", label];
     Ivar iv = class_getInstanceVariable(cls, under.UTF8String);
     if (!iv) iv = class_getInstanceVariable(cls, label.UTF8String);
     if (iv) {
         const char *enc = ivar_getTypeEncoding(iv);
-        if (enc && enc[0] == '@') {
-            object_setIvar(target, iv, value);
-            return YES;
-        }
+        if (!enc || (enc[0] != '@' && enc[0] != '#'))
+            return NO;
+    }
+    @try {
+        [target setValue:value forKey:label];
+        return YES;
+    } @catch (NSException *ex) {
+        (void)ex;
     }
     return NO;
 }
@@ -468,26 +510,26 @@ static BOOL kak_try_set_outlet(id target, NSString *label, id value)
         (void)kak_try_set_outlet(_source, _label, _destination);
     } else if (_kind == 2) {
         /* NSNibControlConnector (target/action) */
-        if (_source && _label.length > 0u) {
+        if (_source && [_label isKindOfClass:[NSString class]] && _label.length > 0u) {
             SEL act = NSSelectorFromString(_label);
-            if ([_source respondsToSelector:@selector(setAction:)])
+            if (act && kak_method_arg_is_type(_source, @selector(setAction:), 2u, ':', '\0'))
                 ((void (*)(id, SEL, SEL))objc_msgSend)(_source, @selector(setAction:), act);
-            if (_destination && [_source respondsToSelector:@selector(setTarget:)])
+            if (_destination && kak_method_arg_is_type(_source, @selector(setTarget:), 2u, '@', '#'))
                 ((void (*)(id, SEL, id))objc_msgSend)(_source, @selector(setTarget:), _destination);
         }
     } else if (_kind == 3) {
-        /* NSIBUserDefinedRuntimeAttributesConnector */
+        /* NSIBUserDefinedRuntimeAttributesConnector: always route through KVC so scalars/structs unbox safely. */
+        if (!_source || ![_keyPaths isKindOfClass:[NSArray class]] || ![_values isKindOfClass:[NSArray class]])
+            return;
         NSUInteger n = _keyPaths.count < _values.count ? _keyPaths.count : _values.count;
         for (NSUInteger i = 0u; i < n; i++) {
             NSString *kp = [_keyPaths[i] isKindOfClass:[NSString class]] ? _keyPaths[i] : nil;
             id val = _values[i];
             if (kp.length == 0u) continue;
-            if (!kak_try_set_outlet(_source, kp, val)) {
-                @try {
-                    [_source setValue:val forKeyPath:kp];
-                } @catch (NSException *ex) {
-                    (void)ex;
-                }
+            @try {
+                [_source setValue:val forKeyPath:kp];
+            } @catch (NSException *ex) {
+                (void)ex;
             }
         }
     }
@@ -514,7 +556,14 @@ static BOOL kak_try_set_outlet(id target, NSString *label, id value)
 
 static Class kak_resolve_nib_class(NSString *name)
 {
-    if (name.length == 0u) return nil;
+    if (![name isKindOfClass:[NSString class]] || name.length == 0u) return nil;
+    /* Explicitly block internal NIB decoder helper classes from archive instantiation. */
+    if ([name isEqualToString:@"KidoAKWeakExternalBox"] ||
+        [name isEqualToString:@"KidoAKNibConnector"] ||
+        [name isEqualToString:@"KidoAKNibObjectData"] ||
+        [name isEqualToString:@"KidoAKNibUnarchiver"] ||
+        [name isEqualToString:@"KidoAKNibDecoder"])
+        return nil;
     if ([name isEqualToString:@"NSLayoutConstraint"]) return [NSLayoutConstraint class];
     if ([name isEqualToString:@"NSView"]) return [NSView class];
     if ([name isEqualToString:@"NSControl"]) return [NSControl class];
@@ -544,7 +593,10 @@ static Class kak_resolve_nib_class(NSString *name)
     if ([name isEqualToString:@"NSPopUpButtonCell"]) return [NSPopUpButtonCell class];
     if ([name isEqualToString:@"NSTextFieldCell"]) return [NSTextFieldCell class];
     if ([name isEqualToString:@"NSTableHeaderCell"]) return [NSTableHeaderCell class];
-    return NSClassFromString(name);
+    Class c = NSClassFromString(name);
+    if (c && ![c isSubclassOfClass:[NSObject class]])
+        return nil;
+    return c;
 }
 
 /* --- Concrete NSCoder Subclass for NIBArchive Instantiation --- */
@@ -559,8 +611,11 @@ static Class kak_resolve_nib_class(NSString *name)
     NSMutableDictionary *_instances; /* @(objIdx) -> id (or NSNull for nil) */
     uint8_t *_state;                 /* 0=unvisited, 1=decoding, 2=done */
     void **_inProgress;              /* non-retaining pointer while initWithCoder: runs */
+    uint8_t *_vended;                /* 1 if _inProgress[idx] was returned during a cycle */
     uint32_t _rootObjIdx;
     BOOL _hasRootObjIdx;
+    BOOL _aborted;
+    uint32_t _decodedValueOps;
     uint32_t _stack[kNibMaxDepth];
     uint32_t _depth;
     NSMutableArray *_awakeList;
@@ -570,7 +625,7 @@ static Class kak_resolve_nib_class(NSString *name)
                        owner:(id)owner
              externalObjects:(NSDictionary *)externalObjects
                        error:(NSError **)errorOut;
-- (BOOL)instantiateWithTopLevelObjects:(NSArray **)outTopLevel;
+- (BOOL)instantiateWithTopLevelObjects:(NSArray **)outTopLevel error:(NSError **)errorOut;
 @end
 
 @implementation KidoAKNibUnarchiver
@@ -596,6 +651,12 @@ static Class kak_resolve_nib_class(NSString *name)
         if (_parsed.stats.objectCount > 0u) {
             _state = (uint8_t *)calloc(_parsed.stats.objectCount, 1u);
             _inProgress = (void **)calloc(_parsed.stats.objectCount, sizeof(void *));
+            _vended = (uint8_t *)calloc(_parsed.stats.objectCount, 1u);
+            if (!_state || !_inProgress || !_vended) {
+                if (errorOut) *errorOut = nib_make_error(17, @"out of memory allocating decoder state");
+                KAK_RELEASE(self);
+                return nil;
+            }
         }
 
         _classNames = [[NSMutableArray alloc] initWithCapacity:_parsed.stats.classCount];
@@ -623,6 +684,7 @@ static Class kak_resolve_nib_class(NSString *name)
 
 - (void)dealloc
 {
+    free(_vended);
     free(_inProgress);
     free(_state);
     nib_parsed_free(&_parsed);
@@ -640,13 +702,17 @@ static Class kak_resolve_nib_class(NSString *name)
 
 - (const nib_val_rec_t *)findValueForKey:(NSString *)key inObject:(uint32_t)objIdx
 {
-    if (!key || objIdx >= _parsed.stats.objectCount)
+    if (_aborted || !key || objIdx >= _parsed.stats.objectCount)
         return NULL;
     nib_obj_rec_t obj = _parsed.objs[objIdx];
     const char *ckey = key.UTF8String;
     if (!ckey) return NULL;
     size_t klen = strlen(ckey);
     for (uint32_t i = 0u; i < obj.valCount; i++) {
+        if (++_decodedValueOps > kNibMaxValueBudget) {
+            _aborted = YES;
+            return NULL;
+        }
         const nib_val_rec_t *v = &_parsed.vals[obj.valStart + i];
         nib_str_rec_t kr = _parsed.keys[v->keyIdx];
         if (kr.len == klen && memcmp(_parsed.buf + kr.off, ckey, klen) == 0)
@@ -662,7 +728,11 @@ static Class kak_resolve_nib_class(NSString *name)
 
 - (id)decodeValueRecord:(const nib_val_rec_t *)v
 {
-    if (!v) return nil;
+    if (_aborted || !v) return nil;
+    if (++_decodedValueOps > kNibMaxValueBudget) {
+        _aborted = YES;
+        return nil;
+    }
     switch (v->type) {
     case kNibValInt8:
     case kNibValInt16:
@@ -673,10 +743,13 @@ static Class kak_resolve_nib_class(NSString *name)
         return [NSNumber numberWithBool:NO];
     case kNibValTrue:
         return [NSNumber numberWithBool:YES];
-    case kNibValFloat:
-        return [NSNumber numberWithFloat:(float)v->u.f64];
+    case kNibValFloat: {
+        double d = v->u.f64;
+        float f = (isfinite(d) && fabs(d) <= (double)FLT_MAX) ? (float)d : 0.0f;
+        return [NSNumber numberWithFloat:f];
+    }
     case kNibValDouble:
-        return [NSNumber numberWithDouble:v->u.f64];
+        return [NSNumber numberWithDouble:(isfinite(v->u.f64) ? v->u.f64 : 0.0)];
     case kNibValBytes:
         return [NSData dataWithBytes:(_parsed.buf + v->u.bytes.off) length:v->u.bytes.len];
     case kNibValNil:
@@ -720,7 +793,8 @@ static Class kak_resolve_nib_class(NSString *name)
     if (v->type == kNibValTrue) return YES;
     if (v->type == kNibValFalse || v->type == kNibValNil) return NO;
     if (v->type <= kNibValInt64) return v->u.i64 != 0;
-    if (v->type == kNibValFloat || v->type == kNibValDouble) return v->u.f64 != 0.0;
+    if (v->type == kNibValFloat || v->type == kNibValDouble)
+        return isfinite(v->u.f64) && v->u.f64 != 0.0;
     return NO;
 }
 
@@ -730,7 +804,12 @@ static Class kak_resolve_nib_class(NSString *name)
     if (!v) return 0;
     if (v->type <= kNibValInt64) return v->u.i64;
     if (v->type == kNibValTrue) return 1;
-    if (v->type == kNibValFloat || v->type == kNibValDouble) return (int64_t)v->u.f64;
+    if (v->type == kNibValFloat || v->type == kNibValDouble) {
+        double d = v->u.f64;
+        if (!isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0)
+            return 0;
+        return (int64_t)d;
+    }
     return 0;
 }
 
@@ -742,13 +821,20 @@ static Class kak_resolve_nib_class(NSString *name)
 {
     const nib_val_rec_t *v = [self findValueForKey:key inObject:[self currentObjIdx]];
     if (!v) return 0.0;
-    if (v->type == kNibValFloat || v->type == kNibValDouble) return v->u.f64;
+    if (v->type == kNibValFloat || v->type == kNibValDouble)
+        return isfinite(v->u.f64) ? v->u.f64 : 0.0;
     if (v->type <= kNibValInt64) return (double)v->u.i64;
     if (v->type == kNibValTrue) return 1.0;
     return 0.0;
 }
 
-- (float)decodeFloatForKey:(NSString *)key { return (float)[self decodeDoubleForKey:key]; }
+- (float)decodeFloatForKey:(NSString *)key
+{
+    double d = [self decodeDoubleForKey:key];
+    if (!isfinite(d) || fabs(d) > (double)FLT_MAX)
+        return 0.0f;
+    return (float)d;
+}
 
 - (const uint8_t *)decodeBytesForKey:(NSString *)key returnedLength:(NSUInteger *)lengthp
 {
@@ -768,6 +854,8 @@ static Class kak_resolve_nib_class(NSString *name)
     if (v->type == kNibValBytes && v->u.bytes.len == 32u) {
         double d[4];
         memcpy(d, _parsed.buf + v->u.bytes.off, 32u);
+        if (!isfinite(d[0]) || !isfinite(d[1]) || !isfinite(d[2]) || !isfinite(d[3]))
+            return NSZeroRect;
         return NSMakeRect((CGFloat)d[0], (CGFloat)d[1], (CGFloat)d[2], (CGFloat)d[3]);
     }
     id obj = [self decodeValueRecord:v];
@@ -786,6 +874,8 @@ static Class kak_resolve_nib_class(NSString *name)
     if (v->type == kNibValBytes && v->u.bytes.len == 16u) {
         double d[2];
         memcpy(d, _parsed.buf + v->u.bytes.off, 16u);
+        if (!isfinite(d[0]) || !isfinite(d[1]))
+            return NSZeroSize;
         return NSMakeSize((CGFloat)d[0], (CGFloat)d[1]);
     }
     id obj = [self decodeValueRecord:v];
@@ -810,6 +900,7 @@ static Class kak_resolve_nib_class(NSString *name)
     nib_obj_rec_t obj = _parsed.objs[objIdx];
     NSMutableArray *items = [NSMutableArray array];
     for (uint32_t i = 0u; i < obj.valCount; i++) {
+        if (_aborted) break;
         const nib_val_rec_t *v = &_parsed.vals[obj.valStart + i];
         NSString *k = _keyNames[v->keyIdx];
         if ([k isEqualToString:@"UINibEncoderEmptyKey"]) {
@@ -822,14 +913,19 @@ static Class kak_resolve_nib_class(NSString *name)
 
 - (id)decodeObjectAtIndex:(uint32_t)objIdx
 {
-    if (objIdx >= _parsed.stats.objectCount)
+    if (_aborted || objIdx >= _parsed.stats.objectCount)
         return nil;
     NSNumber *key = @(objIdx);
     id cached = _instances[key];
     if (cached)
         return (cached == [NSNull null]) ? nil : cached;
-    if (_state[objIdx] == 1u)
-        return (_inProgress && _inProgress[objIdx]) ? (__bridge id)_inProgress[objIdx] : nil;
+    if (_state[objIdx] == 1u) {
+        if (_inProgress && _inProgress[objIdx]) {
+            if (_vended) _vended[objIdx] = 1u;
+            return (__bridge id)_inProgress[objIdx];
+        }
+        return nil;
+    }
     if (_state[objIdx] != 0u || _depth >= kNibMaxDepth)
         return nil;
 
@@ -908,7 +1004,8 @@ static Class kak_resolve_nib_class(NSString *name)
         for (NSUInteger i = 0u; i + 1u < raw.count; i += 2u) {
             id dk = raw[i];
             id dv = raw[i + 1u];
-            if (dk != [NSNull null] && dv != [NSNull null])
+            if (dk != [NSNull null] && dv != [NSNull null] &&
+                [dk conformsToProtocol:@protocol(NSCopying)])
                 dict[dk] = dv;
         }
         result = dict;
@@ -916,22 +1013,24 @@ static Class kak_resolve_nib_class(NSString *name)
         if (_hasRootObjIdx && objIdx == _rootObjIdx) {
             result = _owner;
         } else {
-            NSString *targetClsName = [self decodeObjectForKey:@"NSClassName"];
+            id rawName = [self decodeObjectForKey:@"NSClassName"];
+            NSString *targetClsName = [rawName isKindOfClass:[NSString class]] ? (NSString *)rawName : nil;
             if ([targetClsName isEqualToString:@"NSApplication"]) {
                 result = [NSApplication sharedApplication];
             } else if ([targetClsName isEqualToString:@"NSObject"] || targetClsName.length == 0u) {
                 result = _owner ?: KAK_AUTORELEASE([[NSObject alloc] init]);
             } else {
-                Class c = NSClassFromString(targetClsName);
+                Class c = kak_resolve_nib_class(targetClsName);
                 result = c ? KAK_AUTORELEASE([[c alloc] init]) : KAK_AUTORELEASE([[NSObject alloc] init]);
             }
         }
     } else if ([clsName isEqualToString:@"NSNibExternalObjectPlaceholder"]) {
-        NSString *ident = [self decodeObjectForKey:@"NSExternalObjectPlaceholderIdentifier"];
+        id rawIdent = [self decodeObjectForKey:@"NSExternalObjectPlaceholderIdentifier"];
+        NSString *ident = [rawIdent isKindOfClass:[NSString class]] ? (NSString *)rawIdent : nil;
         if (ident.length > 0u && _externalObjects) {
             id ext = _externalObjects[ident];
-            if ([ext isKindOfClass:[NSValue class]])
-                ext = (__bridge id)[(NSValue *)ext pointerValue];
+            if ([ext isKindOfClass:[KidoAKWeakExternalBox class]])
+                ext = ((KidoAKWeakExternalBox *)ext).target;
             result = ext;
         }
     } else if ([clsName isEqualToString:@"NSNibOutletConnector"] ||
@@ -940,7 +1039,8 @@ static Class kak_resolve_nib_class(NSString *name)
         c.kind = 1;
         c.source = [self decodeObjectForKey:@"NSSource"];
         c.destination = [self decodeObjectForKey:@"NSDestination"];
-        c.label = [self decodeObjectForKey:@"NSLabel"];
+        id lbl = [self decodeObjectForKey:@"NSLabel"];
+        c.label = [lbl isKindOfClass:[NSString class]] ? (NSString *)lbl : nil;
         result = c;
     } else if ([clsName isEqualToString:@"NSNibControlConnector"] ||
                [clsName isEqualToString:@"NSIBControlConnector"]) {
@@ -948,14 +1048,17 @@ static Class kak_resolve_nib_class(NSString *name)
         c.kind = 2;
         c.source = [self decodeObjectForKey:@"NSSource"];
         c.destination = [self decodeObjectForKey:@"NSDestination"];
-        c.label = [self decodeObjectForKey:@"NSLabel"];
+        id lbl = [self decodeObjectForKey:@"NSLabel"];
+        c.label = [lbl isKindOfClass:[NSString class]] ? (NSString *)lbl : nil;
         result = c;
     } else if ([clsName isEqualToString:@"NSIBUserDefinedRuntimeAttributesConnector"]) {
         KidoAKNibConnector *c = KAK_AUTORELEASE([[KidoAKNibConnector alloc] init]);
         c.kind = 3;
         c.source = [self decodeObjectForKey:@"NSObject"];
-        c.keyPaths = [self decodeObjectForKey:@"NSKeyPaths"];
-        c.values = [self decodeObjectForKey:@"NSValues"];
+        id kps = [self decodeObjectForKey:@"NSKeyPaths"];
+        id vals = [self decodeObjectForKey:@"NSValues"];
+        c.keyPaths = [kps isKindOfClass:[NSArray class]] ? (NSArray *)kps : nil;
+        c.values = [vals isKindOfClass:[NSArray class]] ? (NSArray *)vals : nil;
         result = c;
     } else if ([clsName isEqualToString:@"NSIBObjectData"]) {
         KidoAKNibObjectData *od = KAK_AUTORELEASE([[KidoAKNibObjectData alloc] init]);
@@ -966,11 +1069,13 @@ static Class kak_resolve_nib_class(NSString *name)
             _hasRootObjIdx = YES;
         }
         od.rootObject = [self decodeObjectForKey:@"NSRoot"];
-        od.visibleWindows = [self decodeObjectForKey:@"NSVisibleWindows"];
-        od.connections = [self decodeObjectForKey:@"NSConnections"];
-        NSArray *objsKeys = [self decodeObjectForKey:@"NSObjectsKeys"];
+        id vw = [self decodeObjectForKey:@"NSVisibleWindows"];
+        if ([vw isKindOfClass:[NSSet class]]) od.visibleWindows = (NSSet *)vw;
+        id conns = [self decodeObjectForKey:@"NSConnections"];
+        if ([conns isKindOfClass:[NSArray class]]) od.connections = (NSArray *)conns;
+        id objsKeys = [self decodeObjectForKey:@"NSObjectsKeys"];
         if ([objsKeys isKindOfClass:[NSArray class]])
-            od.topLevelObjects = objsKeys;
+            od.topLevelObjects = (NSArray *)objsKeys;
         result = od;
     } else if ([clsName isEqualToString:@"NSWindowTemplate"]) {
         NSRect winRect = [self decodeRectForKey:@"NSWindowRect"];
@@ -978,7 +1083,8 @@ static Class kak_resolve_nib_class(NSString *name)
             winRect = NSMakeRect(100.0, 100.0, 480.0, 320.0);
         NSWindowStyleMask sm = (NSWindowStyleMask)[self decodeIntegerForKey:@"NSWindowStyleMask"];
         NSBackingStoreType backing = (NSBackingStoreType)[self decodeIntegerForKey:@"NSWindowBacking"];
-        NSString *winClsName = [self decodeObjectForKey:@"NSWindowClass"];
+        id rawWinCls = [self decodeObjectForKey:@"NSWindowClass"];
+        NSString *winClsName = [rawWinCls isKindOfClass:[NSString class]] ? (NSString *)rawWinCls : nil;
         Class winCls = winClsName.length > 0u ? kak_resolve_nib_class(winClsName) : nil;
         if (!winCls || ![winCls isSubclassOfClass:[NSWindow class]])
             winCls = [NSWindow class];
@@ -987,20 +1093,27 @@ static Class kak_resolve_nib_class(NSString *name)
                                                   styleMask:sm
                                                     backing:(backing ?: NSBackingStoreBuffered)
                                                       defer:YES];
-        _instances[key] = win;
-        NSString *title = [self decodeObjectForKey:@"NSWindowTitle"];
-        if ([title isKindOfClass:[NSString class]])
-            win.title = title;
-        if ([self containsValueForKey:@"NSTitlebarAppearsTransparent"])
-            win.titlebarAppearsTransparent = [self decodeBoolForKey:@"NSTitlebarAppearsTransparent"];
-        NSView *cv = [self decodeObjectForKey:@"NSWindowView"];
-        if ([cv isKindOfClass:[NSView class]])
-            win.contentView = cv;
-        result = KAK_AUTORELEASE(win);
-        [_awakeList addObject:result];
+        if (win) {
+            _instances[key] = win;
+            id title = [self decodeObjectForKey:@"NSWindowTitle"];
+            if ([title isKindOfClass:[NSString class]])
+                win.title = (NSString *)title;
+            if ([self containsValueForKey:@"NSTitlebarAppearsTransparent"])
+                win.titlebarAppearsTransparent = [self decodeBoolForKey:@"NSTitlebarAppearsTransparent"];
+            id cv = [self decodeObjectForKey:@"NSWindowView"];
+            if ([cv isKindOfClass:[NSView class]])
+                win.contentView = (NSView *)cv;
+            result = KAK_AUTORELEASE(win);
+            if (result)
+                [_awakeList addObject:result];
+        } else {
+            result = nil;
+        }
     } else if ([clsName isEqualToString:@"NSClassSwapper"]) {
-        NSString *targetName = [self decodeObjectForKey:@"NSClassName"];
-        NSString *origName = [self decodeObjectForKey:@"NSOriginalClassName"];
+        id rawTarget = [self decodeObjectForKey:@"NSClassName"];
+        id rawOrig = [self decodeObjectForKey:@"NSOriginalClassName"];
+        NSString *targetName = [rawTarget isKindOfClass:[NSString class]] ? (NSString *)rawTarget : nil;
+        NSString *origName = [rawOrig isKindOfClass:[NSString class]] ? (NSString *)rawOrig : nil;
         BOOL useInit = [self decodeBoolForKey:@"NSInitializeWithInit"];
         Class cls = targetName.length > 0u ? kak_resolve_nib_class(targetName) : nil;
         if (!cls && origName.length > 0u)
@@ -1016,7 +1129,11 @@ static Class kak_resolve_nib_class(NSString *name)
         else
             inited = [allocObj init];
         if (_inProgress) _inProgress[objIdx] = NULL;
-        if (inited) {
+        if (_vended && _vended[objIdx] && inited != allocObj) {
+            KAK_RELEASE(inited);
+            _aborted = YES;
+            result = nil;
+        } else if (inited) {
             result = KAK_AUTORELEASE(inited);
             [_awakeList addObject:result];
         } else {
@@ -1043,7 +1160,11 @@ static Class kak_resolve_nib_class(NSString *name)
             else
                 inited = [allocObj init];
             if (_inProgress) _inProgress[objIdx] = NULL;
-            if (inited) {
+            if (_vended && _vended[objIdx] && inited != allocObj) {
+                KAK_RELEASE(inited);
+                _aborted = YES;
+                result = nil;
+            } else if (inited) {
                 result = KAK_AUTORELEASE(inited);
                 if ([result respondsToSelector:@selector(awakeFromNib)])
                     [_awakeList addObject:result];
@@ -1061,26 +1182,34 @@ static Class kak_resolve_nib_class(NSString *name)
     return result;
 }
 
-- (BOOL)instantiateWithTopLevelObjects:(NSArray **)outTopLevel
+- (BOOL)instantiateWithTopLevelObjects:(NSArray **)outTopLevel error:(NSError **)errorOut
 {
-    if (_parsed.stats.objectCount == 0u)
+    if (_parsed.stats.objectCount == 0u) {
+        if (errorOut) *errorOut = nib_make_error(19, @"empty NIBArchive");
         return NO;
+    }
 
     /* Root object 0 holds IB.objectdata pointing to NSIBObjectData. */
     _stack[_depth++] = 0u;
     KidoAKNibObjectData *od = [self decodeObjectForKey:@"IB.objectdata"];
     _depth--;
-    if (![od isKindOfClass:[KidoAKNibObjectData class]]) {
+    if (!_aborted && ![od isKindOfClass:[KidoAKNibObjectData class]]) {
         /* Fallback: scan for an NSIBObjectData object directly. */
-        for (uint32_t i = 0u; i < _parsed.stats.objectCount; i++) {
+        for (uint32_t i = 0u; i < _parsed.stats.objectCount && !_aborted; i++) {
             if ([_classNames[_parsed.objs[i].classIdx] isEqualToString:@"NSIBObjectData"]) {
                 od = [self decodeObjectAtIndex:i];
                 break;
             }
         }
     }
-    if (![od isKindOfClass:[KidoAKNibObjectData class]])
+    if (_aborted) {
+        if (errorOut) *errorOut = nib_make_error(20, @"NIBArchive decode aborted (budget or unsafe cycle replacement)");
         return NO;
+    }
+    if (![od isKindOfClass:[KidoAKNibObjectData class]]) {
+        if (errorOut) *errorOut = nib_make_error(21, @"NIBArchive missing NSIBObjectData");
+        return NO;
+    }
 
     /* Establish all outlet, target/action, and runtime attribute connections. */
     if ([od.connections isKindOfClass:[NSArray class]]) {
@@ -1153,7 +1282,7 @@ static Class kak_resolve_nib_class(NSString *name)
                                                                  error:errorOut];
     if (!u)
         return NO;
-    BOOL ok = [u instantiateWithTopLevelObjects:outTopLevelObjects];
+    BOOL ok = [u instantiateWithTopLevelObjects:outTopLevelObjects error:errorOut];
     KAK_RELEASE(u);
     return ok;
 }

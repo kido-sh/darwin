@@ -27,6 +27,7 @@ struct __KidoIOSurface {
     void *base_addr;
     CFMutableDictionaryRef values;
     pthread_mutex_t lock;
+    pthread_mutex_t meta_lock;
 };
 
 const CFStringRef kKidoIOSurfaceWidth        = CFSTR("IOSurfaceWidth");
@@ -131,6 +132,7 @@ static KidoIOSurfaceRef alloc_surface_common(uint32_t width,
     s->alloc_size = finalAlloc;
     s->values = NULL;
     pthread_mutex_init(&s->lock, NULL);
+    pthread_mutex_init(&s->meta_lock, NULL);
     return s;
 }
 
@@ -183,6 +185,7 @@ KidoIOSurfaceRelease(KidoIOSurfaceRef surface)
     if (!surface || surface->abi.magic != KIDO_IOSURF_MAGIC)
         return;
     if (atomic_fetch_sub_explicit(&surface->ref_count, 1u, memory_order_acq_rel) == 1u) {
+        pthread_mutex_destroy(&surface->meta_lock);
         pthread_mutex_destroy(&surface->lock);
         if (surface->values)
             CFRelease(surface->values);
@@ -232,11 +235,13 @@ KidoIOSurfaceSetPurgeable(KidoIOSurfaceRef s, uint32_t newState, uint32_t *oldSt
 {
     if (!s || s->abi.magic != KIDO_IOSURF_MAGIC)
         return -1;
-    uint32_t prev = atomic_load_explicit(&s->purgeable_state, memory_order_acquire);
+    uint32_t prev;
+    if (newState == 3u) /* kIOSurfacePurgeableKeepCurrent = 3 */
+        prev = atomic_load_explicit(&s->purgeable_state, memory_order_acquire);
+    else
+        prev = atomic_exchange_explicit(&s->purgeable_state, newState, memory_order_acq_rel);
     if (oldState)
         *oldState = prev;
-    if (newState != 3u) /* kIOSurfacePurgeableKeepCurrent = 3 */
-        atomic_store_explicit(&s->purgeable_state, newState, memory_order_release);
     return 0;
 }
 
@@ -245,7 +250,7 @@ KidoIOSurfaceSetValue(KidoIOSurfaceRef s, CFStringRef key, CFTypeRef value)
 {
     if (!s || !key || s->abi.magic != KIDO_IOSURF_MAGIC)
         return;
-    pthread_mutex_lock(&s->lock);
+    pthread_mutex_lock(&s->meta_lock);
     if (!s->values && value) {
         s->values = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
                                               &kCFTypeDictionaryKeyCallBacks,
@@ -257,7 +262,7 @@ KidoIOSurfaceSetValue(KidoIOSurfaceRef s, CFStringRef key, CFTypeRef value)
         else
             CFDictionaryRemoveValue(s->values, key);
     }
-    pthread_mutex_unlock(&s->lock);
+    pthread_mutex_unlock(&s->meta_lock);
 }
 
 CFTypeRef
@@ -266,13 +271,13 @@ KidoIOSurfaceCopyValue(KidoIOSurfaceRef s, CFStringRef key)
     if (!s || !key || s->abi.magic != KIDO_IOSURF_MAGIC)
         return NULL;
     CFTypeRef out = NULL;
-    pthread_mutex_lock(&s->lock);
+    pthread_mutex_lock(&s->meta_lock);
     if (s->values) {
         out = CFDictionaryGetValue(s->values, key);
         if (out)
             CFRetain(out);
     }
-    pthread_mutex_unlock(&s->lock);
+    pthread_mutex_unlock(&s->meta_lock);
     return out;
 }
 
@@ -306,9 +311,9 @@ KidoIOSurfaceHasToken(KidoIOSurfaceRef s)
 {
     if (!s || s->abi.magic != KIDO_IOSURF_MAGIC)
         return false;
-    pthread_mutex_lock(&s->lock);
+    pthread_mutex_lock(&s->meta_lock);
     bool has = (s->abi.has_token != 0) && !token_is_zero(s->abi.token);
-    pthread_mutex_unlock(&s->lock);
+    pthread_mutex_unlock(&s->meta_lock);
     return has;
 }
 
@@ -317,11 +322,11 @@ KidoIOSurfaceGetToken(KidoIOSurfaceRef s, uint8_t outToken[KIDO_IOSURF_TOK_LEN])
 {
     if (!s || !outToken || s->abi.magic != KIDO_IOSURF_MAGIC)
         return false;
-    pthread_mutex_lock(&s->lock);
+    pthread_mutex_lock(&s->meta_lock);
     bool ok = (s->abi.has_token != 0) && !token_is_zero(s->abi.token);
     if (ok)
         memcpy(outToken, s->abi.token, KIDO_IOSURF_TOK_LEN);
-    pthread_mutex_unlock(&s->lock);
+    pthread_mutex_unlock(&s->meta_lock);
     return ok;
 }
 
@@ -330,10 +335,10 @@ KidoIOSurfaceSetToken(KidoIOSurfaceRef s, const uint8_t token[KIDO_IOSURF_TOK_LE
 {
     if (!s || !token || s->abi.magic != KIDO_IOSURF_MAGIC || token_is_zero(token))
         return false;
-    pthread_mutex_lock(&s->lock);
+    pthread_mutex_lock(&s->meta_lock);
     memcpy(s->abi.token, token, KIDO_IOSURF_TOK_LEN);
     s->abi.has_token = 1u;
-    pthread_mutex_unlock(&s->lock);
+    pthread_mutex_unlock(&s->meta_lock);
     return true;
 }
 
@@ -345,7 +350,7 @@ KidoIOSurfaceCreateXPCObject(KidoIOSurfaceRef s)
     kido_iosurface_xpc_t *x = (kido_iosurface_xpc_t *)calloc(1, sizeof(*x));
     if (!x)
         return NULL;
-    pthread_mutex_lock(&s->lock);
+    pthread_mutex_lock(&s->meta_lock);
     bool hasTok = (s->abi.has_token != 0) && !token_is_zero(s->abi.token);
     x->magic = KIDO_IOSURF_XPC_MAGIC;
     x->version = KIDO_IOSURF_VER;
@@ -357,7 +362,7 @@ KidoIOSurfaceCreateXPCObject(KidoIOSurfaceRef s)
     x->flags = hasTok ? 1u : 0u;
     if (hasTok)
         memcpy(x->token, s->abi.token, KIDO_IOSURF_TOK_LEN);
-    pthread_mutex_unlock(&s->lock);
+    pthread_mutex_unlock(&s->meta_lock);
     if (!hasTok) {
         free(x);
         return NULL;

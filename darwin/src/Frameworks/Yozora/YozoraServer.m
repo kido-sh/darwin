@@ -470,6 +470,8 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
     case YZ_DOM_SURFACE: {
         NSNumber *sk = @(hdr.obj_id);
         if (hdr.op == YZ_OP_SURF_CREATE && hdr.obj_id != 0) {
+            if (!peer->_surfaces[sk] && peer->_surfaces.count >= 256u)
+                break;
             YozoraSurfaceState *st = YZ_AUTORELEASE([[YozoraSurfaceState alloc] init]);
             st.surfaceID = hdr.obj_id;
             peer->_surfaces[sk] = st;
@@ -505,10 +507,23 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
     case YZ_DOM_WINDOW: {
         NSNumber *wk = @(hdr.obj_id);
         if (hdr.op == YZ_OP_WIN_CREATE && hdr.obj_id != 0 && hdr.payload_len == sizeof(yz_win_config_t)) {
-            YozoraWindowState *ws = YZ_AUTORELEASE([[YozoraWindowState alloc] init]);
-            ws.windowID = hdr.obj_id;
+            if (!peer->_windows[wk] && peer->_windows.count >= 128u)
+                break;
             yz_win_config_t cfg;
             memcpy(&cfg, pay, sizeof(cfg));
+            if (cfg.role == YZ_WIN_STATUS_ITEM && !peer->_windows[wk]) {
+                NSUInteger siCount = 0u;
+                for (YozoraWindowState *ew in [peer->_windows allValues]) {
+                    if (ew.config.role == YZ_WIN_STATUS_ITEM)
+                        siCount++;
+                }
+                if (siCount >= 32u)
+                    break;
+            }
+            if (cfg.logical_bounds.w > 16384) cfg.logical_bounds.w = 16384;
+            if (cfg.logical_bounds.h > 16384) cfg.logical_bounds.h = 16384;
+            YozoraWindowState *ws = YZ_AUTORELEASE([[YozoraWindowState alloc] init]);
+            ws.windowID = hdr.obj_id;
             ws.config = cfg;
             peer->_windows[wk] = ws;
             if (_onWindowChange)
@@ -524,6 +539,11 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
             if (ws) {
                 yz_win_config_t cfg;
                 memcpy(&cfg, pay, sizeof(cfg));
+                /* Disallow toggling status-item role on an existing window. */
+                if ((ws.config.role == YZ_WIN_STATUS_ITEM) != (cfg.role == YZ_WIN_STATUS_ITEM))
+                    break;
+                if (cfg.logical_bounds.w > 16384) cfg.logical_bounds.w = 16384;
+                if (cfg.logical_bounds.h > 16384) cfg.logical_bounds.h = 16384;
                 ws.config = cfg;
                 if (_onWindowChange)
                     _onWindowChange(peer, ws, hdr.op);

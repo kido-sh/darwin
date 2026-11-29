@@ -278,7 +278,7 @@ static NSString *kak_find_storyboard_dir(NSString *name, NSBundle *bundle)
     NSString *_title;
     NSStoryboard *_storyboard;
     id _representedObject;
-    NSDictionary *_externalObjectsTable; /* self entries stored as non-retaining NSValue(pointer) */
+    NSDictionary *_externalObjectsTable; /* self entries stored via internal KidoAKWeakExternalBox */
     BOOL _didLoad;
 }
 
@@ -351,14 +351,17 @@ static NSString *kak_find_storyboard_dir(NSString *name, NSBundle *bundle)
 {
     NSMutableDictionary *safe = [NSMutableDictionary dictionaryWithCapacity:table.count];
     for (id k in table) {
+        if (![k conformsToProtocol:@protocol(NSCopying)])
+            continue;
         id v = table[k];
         if (v == self)
-            safe[k] = [NSValue valueWithPointer:(__bridge const void *)self];
+            safe[k] = [KidoAKWeakExternalBox boxWithTarget:self];
         else if (v)
             safe[k] = v;
     }
+    NSDictionary *next = [[NSDictionary alloc] initWithDictionary:safe];
     KAK_RELEASE(_externalObjectsTable);
-    _externalObjectsTable = [[NSDictionary alloc] initWithDictionary:safe];
+    _externalObjectsTable = next;
 }
 
 - (BOOL)isViewLoaded { return _view != nil; }
@@ -366,8 +369,9 @@ static NSString *kak_find_storyboard_dir(NSString *name, NSBundle *bundle)
 - (void)setView:(NSView *)view
 {
     if (_view == view) return;
-    KAK_RELEASE(_view);
+    NSView *old = _view;
     _view = KAK_RETAIN(view);
+    KAK_RELEASE(old);
 }
 
 - (NSView *)view
@@ -516,8 +520,9 @@ static NSString *kak_find_storyboard_dir(NSString *name, NSBundle *bundle)
 - (void)setWindow:(NSWindow *)window
 {
     if (_window == window) return;
-    KAK_RELEASE(_window);
+    NSWindow *old = _window;
     _window = KAK_RETAIN(window);
+    KAK_RELEASE(old);
     if (_window) {
         _didLoadWindow = YES;
         if (_contentViewController && !_window.contentViewController)
@@ -530,8 +535,9 @@ static NSString *kak_find_storyboard_dir(NSString *name, NSBundle *bundle)
 - (void)setContentViewController:(NSViewController *)contentViewController
 {
     if (_contentViewController == contentViewController) return;
-    KAK_RELEASE(_contentViewController);
+    NSViewController *old = _contentViewController;
     _contentViewController = KAK_RETAIN(contentViewController);
+    KAK_RELEASE(old);
     if (_window)
         _window.contentViewController = _contentViewController;
 }
@@ -576,12 +582,13 @@ static NSString *kak_find_storyboard_dir(NSString *name, NSBundle *bundle)
 
 - (void)close
 {
-    NSViewController *vc = _contentViewController ?: _window.contentViewController;
+    NSViewController *vc = KAK_RETAIN(_contentViewController ?: _window.contentViewController);
     if (vc && vc.isViewLoaded)
         [vc viewWillDisappear];
     [_window close];
     if (vc && vc.isViewLoaded)
         [vc viewDidDisappear];
+    KAK_RELEASE(vc);
 }
 
 @end

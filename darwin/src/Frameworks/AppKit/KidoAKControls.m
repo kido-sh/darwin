@@ -14,13 +14,80 @@
 #import "KidoAppKitInternal.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-/* --- NSLayoutConstraint --- */
+/* --- NSLayoutConstraint (Weak-Safe Live Registry to Prevent UAF on View Dealloc) --- */
+
+static pthread_mutex_t gConstraintLock = PTHREAD_MUTEX_INITIALIZER;
+static void **gLiveConstraints = NULL;
+static size_t gLiveConstraintCount = 0u;
+static size_t gLiveConstraintCap = 0u;
+
+static void kak_register_live_constraint(NSLayoutConstraint *c)
+{
+    if (!c) return;
+    pthread_mutex_lock(&gConstraintLock);
+    if (gLiveConstraintCount == gLiveConstraintCap) {
+        size_t ncap = gLiveConstraintCap ? (gLiveConstraintCap * 2u) : 32u;
+        void **narr = (void **)realloc(gLiveConstraints, ncap * sizeof(void *));
+        if (narr) {
+            gLiveConstraints = narr;
+            gLiveConstraintCap = ncap;
+        }
+    }
+    if (gLiveConstraintCount < gLiveConstraintCap)
+        gLiveConstraints[gLiveConstraintCount++] = (__bridge void *)c;
+    pthread_mutex_unlock(&gConstraintLock);
+}
+
+static void kak_unregister_live_constraint(NSLayoutConstraint *c)
+{
+    if (!c) return;
+    void *ptr = (__bridge void *)c;
+    pthread_mutex_lock(&gConstraintLock);
+    for (size_t i = 0u; i < gLiveConstraintCount; i++) {
+        if (gLiveConstraints[i] == ptr) {
+            gLiveConstraints[i] = gLiveConstraints[--gLiveConstraintCount];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&gConstraintLock);
+}
+
+@interface NSLayoutConstraint (KidoDetachPrivate)
+- (void)kidoDetachView:(NSView *)view;
+@end
+
+void KidoAKDetachConstraintsForView(NSView *view)
+{
+    if (!view) return;
+    pthread_mutex_lock(&gConstraintLock);
+    for (size_t i = 0u; i < gLiveConstraintCount; i++) {
+        NSLayoutConstraint *c = (__bridge NSLayoutConstraint *)gLiveConstraints[i];
+        [c kidoDetachView:view];
+    }
+    pthread_mutex_unlock(&gConstraintLock);
+}
 
 @implementation NSLayoutConstraint
+
+- (void)kidoDetachView:(NSView *)view
+{
+    BOOL matched = NO;
+    if (_firstItem == view) {
+        _firstItem = nil;
+        matched = YES;
+    }
+    if (_secondItem == view) {
+        _secondItem = nil;
+        matched = YES;
+    }
+    if (matched)
+        _active = NO;
+}
 
 + (instancetype)constraintWithItem:(id)view1
                          attribute:(NSLayoutAttribute)attr1
@@ -39,7 +106,7 @@
     lc.multiplier = (multiplier != 0.0) ? multiplier : 1.0;
     lc.constant = c;
     lc.priority = 1000.0f;
-    lc.active = NO;
+    lc->_active = NO;
     return KAK_AUTORELEASE(lc);
 }
 
@@ -50,8 +117,15 @@
         _multiplier = 1.0;
         _priority = 1000.0f;
         _active = YES;
+        kak_register_live_constraint(self);
     }
     return self;
+}
+
+- (void)dealloc
+{
+    kak_unregister_live_constraint(self);
+    KAK_SUPER_DEALLOC();
 }
 
 - (instancetype)initWithCoder:(NSCoder *)coder
@@ -325,8 +399,11 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
         _selectedIndex = -1;
         if ([self.cell isKindOfClass:[NSPopUpButtonCell class]]) {
             NSPopUpButtonCell *pc = (NSPopUpButtonCell *)self.cell;
-            if (pc.menu)
-                _menu = KAK_RETAIN(pc.menu);
+            if (pc.menu && pc.menu != _menu) {
+                NSMenu *nm = KAK_RETAIN(pc.menu);
+                KAK_RELEASE(_menu);
+                _menu = nm;
+            }
             if (!_menu)
                 _menu = [[NSMenu alloc] initWithTitle:@""];
             if (pc.selectedItem) {
@@ -335,7 +412,7 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
             }
             if (_selectedIndex < 0 && _menu.numberOfItems > 0)
                 _selectedIndex = 0;
-        } else {
+        } else if (!_menu) {
             _menu = [[NSMenu alloc] initWithTitle:@""];
         }
         [self syncDisplayedTitle];
@@ -682,10 +759,13 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
     if (self && coder) {
         _drawsBackground = YES;
         id bg = [coder decodeObjectForKey:@"NSBGColor"];
-        if ([bg isKindOfClass:[NSColor class]])
-            _backgroundColor = [(NSColor *)bg copy];
-        else
+        if ([bg isKindOfClass:[NSColor class]]) {
+            NSColor *nb = [(NSColor *)bg copy];
+            KAK_RELEASE(_backgroundColor);
+            _backgroundColor = nb;
+        } else if (!_backgroundColor) {
             _backgroundColor = KAK_RETAIN([NSColor controlBackgroundColor]);
+        }
         id dv = [coder decodeObjectForKey:@"NSDocView"];
         if ([dv isKindOfClass:[NSView class]])
             [self setDocumentView:(NSView *)dv];
@@ -998,6 +1078,7 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
     SEL _doubleAction;
     NSColor *_backgroundColor;
     BOOL _usesAlternatingRowBackgroundColors;
+    BOOL _reloading;
 }
 
 @synthesize dataSource = _dataSource;
@@ -1033,29 +1114,35 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
 {
     self = [super initWithCoder:coder];
     if (self) {
-        _columns = [[NSMutableArray alloc] init];
-        _registeredNibs = [[NSMutableDictionary alloc] init];
-        _rowViews = [[NSMutableArray alloc] init];
+        if (!_columns) _columns = [[NSMutableArray alloc] init];
+        if (!_registeredNibs) _registeredNibs = [[NSMutableDictionary alloc] init];
+        if (!_rowViews) _rowViews = [[NSMutableArray alloc] init];
         _rowHeight = 22.0;
         _intercellSpacing = NSMakeSize(3.0, 2.0);
         _selectedRow = -1;
         _clickedRow = -1;
         _clickedColumn = -1;
-        _backgroundColor = KAK_RETAIN([NSColor controlBackgroundColor]);
+        if (!_backgroundColor)
+            _backgroundColor = KAK_RETAIN([NSColor controlBackgroundColor]);
 
         if (coder) {
             if ([coder containsValueForKey:@"NSRowHeight"]) {
                 CGFloat rh = (CGFloat)[coder decodeDoubleForKey:@"NSRowHeight"];
-                if (rh > 4.0) _rowHeight = rh;
+                if (isfinite((double)rh) && rh > 4.0 && rh < 4096.0) _rowHeight = rh;
             }
-            if ([coder containsValueForKey:@"NSIntercellSpacingWidth"])
-                _intercellSpacing.width = (CGFloat)[coder decodeDoubleForKey:@"NSIntercellSpacingWidth"];
-            if ([coder containsValueForKey:@"NSIntercellSpacingHeight"])
-                _intercellSpacing.height = (CGFloat)[coder decodeDoubleForKey:@"NSIntercellSpacingHeight"];
+            if ([coder containsValueForKey:@"NSIntercellSpacingWidth"]) {
+                CGFloat sw = (CGFloat)[coder decodeDoubleForKey:@"NSIntercellSpacingWidth"];
+                if (isfinite((double)sw) && sw >= 0.0 && sw < 512.0) _intercellSpacing.width = sw;
+            }
+            if ([coder containsValueForKey:@"NSIntercellSpacingHeight"]) {
+                CGFloat sh = (CGFloat)[coder decodeDoubleForKey:@"NSIntercellSpacingHeight"];
+                if (isfinite((double)sh) && sh >= 0.0 && sh < 512.0) _intercellSpacing.height = sh;
+            }
             id bg = [coder decodeObjectForKey:@"NSBackgroundColor"];
             if ([bg isKindOfClass:[NSColor class]]) {
+                NSColor *nb = [(NSColor *)bg copy];
                 KAK_RELEASE(_backgroundColor);
-                _backgroundColor = [(NSColor *)bg copy];
+                _backgroundColor = nb;
             }
             NSArray *cols = [coder decodeObjectForKey:@"NSTableColumns"];
             if ([cols isKindOfClass:[NSArray class]]) {
@@ -1083,6 +1170,10 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
 
 - (void)dealloc
 {
+    for (NSTableColumn *col in _columns) {
+        if (col.tableView == self)
+            col.tableView = nil;
+    }
     KAK_RELEASE(_columns);
     KAK_RELEASE(_registeredNibs);
     KAK_RELEASE(_rowViews);
@@ -1159,24 +1250,33 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
 
 - (void)reloadData
 {
-    for (NSView *rv in _rowViews)
-        [rv removeFromSuperview];
+    if (_reloading)
+        return;
+    _reloading = YES;
+
+    NSArray *oldRows = [NSArray arrayWithArray:_rowViews];
     [_rowViews removeAllObjects];
+    for (NSView *rv in oldRows)
+        [rv removeFromSuperview];
 
     NSInteger rows = 0;
     if (_dataSource && [_dataSource respondsToSelector:@selector(numberOfRowsInTableView:)])
         rows = [_dataSource numberOfRowsInTableView:self];
     if (rows < 0) rows = 0;
+    if (rows > 65536) rows = 65536;
     _numberOfRows = rows;
     if (_selectedRow >= _numberOfRows)
         _selectedRow = -1;
 
     CGFloat step = _rowHeight + _intercellSpacing.height;
+    if (!isfinite((double)step) || step <= 0.0) step = 24.0;
     CGFloat totalH = fmax(self.frame.size.height, (CGFloat)_numberOfRows * step);
     if (fabs(totalH - self.frame.size.height) > 0.5)
         [self setFrameSize:NSMakeSize(self.frame.size.width, totalH)];
 
-    NSArray *cols = _columns.count > 0u ? _columns : @[ KAK_AUTORELEASE([[NSTableColumn alloc] initWithIdentifier:@"col0"]) ];
+    NSArray *cols = (_columns.count > 0u)
+                        ? [NSArray arrayWithArray:_columns]
+                        : @[ KAK_AUTORELEASE([[NSTableColumn alloc] initWithIdentifier:@"col0"]) ];
     for (NSInteger r = 0; r < _numberOfRows; r++) {
         CGFloat x = 0.0;
         for (NSUInteger c = 0u; c < cols.count; c++) {
@@ -1187,15 +1287,20 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
                 cell = [_delegate tableView:self viewForTableColumn:col row:r];
             } else if (_dataSource && [_dataSource respondsToSelector:@selector(tableView:objectValueForTableColumn:row:)]) {
                 id val = [_dataSource tableView:self objectValueForTableColumn:col row:r];
-                NSTableCellView *tcv = (NSTableCellView *)[self makeViewWithIdentifier:col.identifier owner:self];
-                tcv.objectValue = val;
-                if ([val isKindOfClass:[NSString class]])
-                    tcv.textField.stringValue = (NSString *)val;
-                else if (val)
-                    tcv.textField.stringValue = [val description];
-                cell = tcv;
+                NSView *made = [self makeViewWithIdentifier:col.identifier owner:self];
+                if ([made isKindOfClass:[NSTableCellView class]]) {
+                    NSTableCellView *tcv = (NSTableCellView *)made;
+                    tcv.objectValue = val;
+                    if (tcv.textField) {
+                        if ([val isKindOfClass:[NSString class]])
+                            tcv.textField.stringValue = (NSString *)val;
+                        else if (val)
+                            tcv.textField.stringValue = [val description];
+                    }
+                }
+                cell = made;
             }
-            if (cell) {
+            if (cell && [cell isKindOfClass:[NSView class]]) {
                 cell.frame = NSMakeRect(x, (CGFloat)r * step, cw, _rowHeight);
                 if ([cell isKindOfClass:[NSTableCellView class]]) {
                     NSTableCellView *tcv = (NSTableCellView *)cell;
@@ -1209,6 +1314,7 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
         }
     }
 
+    _reloading = NO;
     [self setNeedsDisplay:YES];
     if (self.window)
         [self.window kidoPublishSemanticTree];
@@ -1232,8 +1338,13 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
 - (void)selectRowIndexes:(NSIndexSet *)indexes byExtendingSelection:(BOOL)extend
 {
     (void)extend;
-    NSInteger next = (indexes && indexes.count > 0u) ? (NSInteger)indexes.firstIndex : -1;
-    if (next >= _numberOfRows) next = -1;
+    NSInteger next = -1;
+    if (indexes && indexes.count > 0u) {
+        NSUInteger idx = indexes.firstIndex;
+        if (idx < (NSUInteger)_numberOfRows && idx <= (NSUInteger)INT32_MAX)
+            next = (NSInteger)idx;
+    }
+    if (next < 0 || next >= _numberOfRows) next = -1;
     if (next != _selectedRow) {
         _selectedRow = next;
         [self setNeedsDisplay:YES];
@@ -1270,7 +1381,12 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
     /* Note: convertPoint returns bottom-left coords; flip Y since NSTableView isFlipped. */
     CGFloat y = self.bounds.size.height - local.y;
     CGFloat step = _rowHeight + _intercellSpacing.height;
-    NSInteger row = (step > 0.0) ? (NSInteger)floor(y / step) : -1;
+    NSInteger row = -1;
+    if (isfinite((double)y) && isfinite((double)step) && step > 0.0) {
+        double q = floor((double)y / (double)step);
+        if (isfinite(q) && q >= 0.0 && q < (double)_numberOfRows)
+            row = (NSInteger)q;
+    }
     if (row >= 0 && row < _numberOfRows) {
         _clickedRow = row;
         _clickedColumn = 0;

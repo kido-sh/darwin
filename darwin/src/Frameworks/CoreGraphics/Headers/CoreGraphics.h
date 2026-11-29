@@ -128,12 +128,18 @@ KCG_EXPORT CGRect CGRectApplyAffineTransform(CGRect rect, CGAffineTransform t);
 #if !defined(CGCOLORSPACE_H_) && !defined(KIDO_CG_REFS_DEFINED)
 #define KIDO_CG_REFS_DEFINED 1
 typedef struct CGColorSpace *CGColorSpaceRef;
+#ifndef _KIDO_CGCOLOR_TYPEDEF_
+#define _KIDO_CGCOLOR_TYPEDEF_
 typedef struct CGColor *CGColorRef;
+#endif
 typedef struct CGDataProvider *CGDataProviderRef;
 typedef struct CGDataConsumer *CGDataConsumerRef;
 typedef struct CGImage *CGImageRef;
 typedef struct CGLayer *CGLayerRef;
+#ifndef _KIDO_CGPATH_TYPEDEF_
+#define _KIDO_CGPATH_TYPEDEF_
 typedef const struct CGPath *CGPathRef;
+#endif
 typedef struct CGPath *CGMutablePathRef;
 typedef struct CGFont *CGFontRef;
 typedef struct CGContext *CGContextRef;

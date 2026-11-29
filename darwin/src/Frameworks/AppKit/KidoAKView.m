@@ -146,6 +146,7 @@ void KidoAKDrawCTText(CGContextRef ctx,
 
 - (void)dealloc
 {
+    KidoAKDetachConstraintsForView(self);
     if (_window)
         [_window kidoWillRemoveView:self];
     if (_layer && [_layer isKindOfClass:[CAMetalLayer class]])
@@ -372,6 +373,17 @@ void KidoAKDrawCTText(CGContextRef ctx,
     if (!parent) return;
     NSWindow *oldWin = _window;
     NSView *held = KAK_RETAIN(self);
+    /* Detach layout constraints referencing self from parent and global registry. */
+    KidoAKDetachConstraintsForView(held);
+    if (parent->_constraints.count > 0u) {
+        NSMutableArray *stale = [NSMutableArray array];
+        for (NSLayoutConstraint *c in parent->_constraints) {
+            if (!c.firstItem && !c.secondItem)
+                [stale addObject:c];
+        }
+        if (stale.count > 0u)
+            [parent->_constraints removeObjectsInArray:stale];
+    }
     [self kidoSetSuperview:nil];
     [self kidoSetWindow:nil];
     [parent->_subviews removeObject:held];
@@ -396,10 +408,11 @@ void KidoAKDrawCTText(CGContextRef ctx,
 - (void)setLayer:(CALayer *)layer
 {
     if (_layer == layer) return;
-    if (_layer && [_layer isKindOfClass:[CAMetalLayer class]])
-        [KidoAKMetalHost unbindLayer:(CAMetalLayer *)_layer];
-    KAK_RELEASE(_layer);
+    CALayer *old = _layer;
+    if (old && [old isKindOfClass:[CAMetalLayer class]])
+        [KidoAKMetalHost unbindLayer:(CAMetalLayer *)old];
     _layer = KAK_RETAIN(layer);
+    KAK_RELEASE(old);
     if (_layer) {
         _layer.frame = NSRectToCGRect(_bounds);
         if ([_layer isKindOfClass:[CAMetalLayer class]])
@@ -498,6 +511,53 @@ void KidoAKDrawCTText(CGContextRef ctx,
     return self;
 }
 
+/* ABI-compatible snapshot layout matching QuartzCore KidoCAShapeState (zero compile-time coupling). */
+typedef struct {
+    CGPathRef path;
+    CGColorRef fillColor;
+    CGColorRef strokeColor;
+    CGFloat lineWidth;
+    CGFloat miterLimit;
+    CGFloat strokeStart;
+    CGFloat strokeEnd;
+    CGFloat lineDashPhase;
+    uint32_t fillRule;
+    uint32_t lineCap;
+    uint32_t lineJoin;
+    uint64_t geometryGen;
+} kido_ak_shape_state_t;
+
+static void kak_draw_shape_geometry(CGContextRef ctx,
+                                    CGPathRef path,
+                                    CGColorRef fillCol,
+                                    CGColorRef strokeCol,
+                                    CGFloat lw,
+                                    BOOL eoFill,
+                                    uint32_t lineCap,
+                                    uint32_t lineJoin)
+{
+    if (!ctx || !path || CGPathIsEmpty(path))
+        return;
+    if (fillCol && CGColorGetAlpha(fillCol) > 0.001) {
+        CGContextSetFillColorWithColor(ctx, fillCol);
+        CGContextBeginPath(ctx);
+        CGContextAddPath(ctx, path);
+        if (eoFill) CGContextEOFillPath(ctx);
+        else CGContextFillPath(ctx);
+    }
+    if (strokeCol && CGColorGetAlpha(strokeCol) > 0.001 && isfinite((double)lw) && lw > 0.0) {
+        CGContextSetStrokeColorWithColor(ctx, strokeCol);
+        CGContextSetLineWidth(ctx, lw);
+        if (lineCap <= 2u)
+            CGContextSetLineCap(ctx, (CGLineCap)lineCap);
+        if (lineJoin <= 2u)
+            CGContextSetLineJoin(ctx, (CGLineJoin)lineJoin);
+        CGContextBeginPath(ctx);
+        CGContextAddPath(ctx, path);
+        CGContextStrokePath(ctx);
+    }
+}
+
 /* Dynamic CALayer / CAShapeLayer sublayer renderer (zero compile-time QuartzCore coupling). */
 static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
 {
@@ -506,7 +566,7 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
     float op = [layer respondsToSelector:@selector(opacity)]
                    ? ((float (*)(id, SEL))objc_msgSend)(layer, @selector(opacity))
                    : 1.0f;
-    if (op <= 0.001f) return;
+    if (!isfinite(op) || op <= 0.001f) return;
 
     CGContextSaveGState(ctx);
     CGRect lf = layer.frame;
@@ -523,40 +583,54 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
         }
     }
 
-    Class shapeCls = NSClassFromString(@"CAShapeLayer");
-    BOOL isShape = (shapeCls && [layer isKindOfClass:shapeCls]) ||
-                   [layer respondsToSelector:@selector(path)];
-    if (isShape && [layer respondsToSelector:@selector(path)]) {
-        CGPathRef path = ((CGPathRef (*)(id, SEL))objc_msgSend)(layer, @selector(path));
-        if (path && !CGPathIsEmpty(path)) {
-            CGColorRef fillCol = [layer respondsToSelector:@selector(fillColor)]
-                                     ? ((CGColorRef (*)(id, SEL))objc_msgSend)(layer, @selector(fillColor))
-                                     : NULL;
-            CGColorRef strokeCol = [layer respondsToSelector:@selector(strokeColor)]
-                                       ? ((CGColorRef (*)(id, SEL))objc_msgSend)(layer, @selector(strokeColor))
-                                       : NULL;
-            CGFloat lw = [layer respondsToSelector:@selector(lineWidth)]
-                             ? ((CGFloat (*)(id, SEL))objc_msgSend)(layer, @selector(lineWidth))
-                             : 1.0;
-            BOOL eoFill = NO;
-            if ([layer respondsToSelector:@selector(fillRule)]) {
-                id fr = ((id (*)(id, SEL))objc_msgSend)(layer, @selector(fillRule));
-                if ([fr isKindOfClass:[NSString class]] && [(NSString *)fr isEqualToString:@"even-odd"])
-                    eoFill = YES;
-            }
-            if (fillCol && CGColorGetAlpha(fillCol) > 0.001) {
-                CGContextSetFillColorWithColor(ctx, fillCol);
-                CGContextBeginPath(ctx);
-                CGContextAddPath(ctx, path);
-                if (eoFill) CGContextEOFillPath(ctx);
-                else CGContextFillPath(ctx);
-            }
-            if (strokeCol && CGColorGetAlpha(strokeCol) > 0.001 && lw > 0.0) {
-                CGContextSetStrokeColorWithColor(ctx, strokeCol);
-                CGContextSetLineWidth(ctx, lw);
-                CGContextBeginPath(ctx);
-                CGContextAddPath(ctx, path);
-                CGContextStrokePath(ctx);
+    SEL copySel = NSSelectorFromString(@"kidoCopyShapeState:");
+    SEL relSel = NSSelectorFromString(@"kidoReleaseShapeState:");
+    Class layerCls = [layer class];
+    if (copySel && relSel &&
+        [layer respondsToSelector:copySel] &&
+        [layerCls respondsToSelector:relSel]) {
+        kido_ak_shape_state_t st;
+        memset(&st, 0, sizeof(st));
+        ((void (*)(id, SEL, kido_ak_shape_state_t *))objc_msgSend)(layer, copySel, &st);
+        kak_draw_shape_geometry(ctx, st.path, st.fillColor, st.strokeColor,
+                                st.lineWidth, (st.fillRule == 1u), st.lineCap, st.lineJoin);
+        ((void (*)(id, SEL, kido_ak_shape_state_t *))objc_msgSend)(layerCls, relSel, &st);
+    } else {
+        Class shapeCls = NSClassFromString(@"CAShapeLayer");
+        if (shapeCls && [layer isKindOfClass:shapeCls] && [layer respondsToSelector:@selector(path)]) {
+            CGPathRef path = ((CGPathRef (*)(id, SEL))objc_msgSend)(layer, @selector(path));
+            if (path && !CGPathIsEmpty(path)) {
+                CGColorRef fillCol = [layer respondsToSelector:@selector(fillColor)]
+                                         ? ((CGColorRef (*)(id, SEL))objc_msgSend)(layer, @selector(fillColor))
+                                         : NULL;
+                CGColorRef strokeCol = [layer respondsToSelector:@selector(strokeColor)]
+                                           ? ((CGColorRef (*)(id, SEL))objc_msgSend)(layer, @selector(strokeColor))
+                                           : NULL;
+                CGFloat lw = [layer respondsToSelector:@selector(lineWidth)]
+                                 ? ((CGFloat (*)(id, SEL))objc_msgSend)(layer, @selector(lineWidth))
+                                 : 1.0;
+                BOOL eoFill = NO;
+                if ([layer respondsToSelector:@selector(fillRule)]) {
+                    id fr = ((id (*)(id, SEL))objc_msgSend)(layer, @selector(fillRule));
+                    if ([fr isKindOfClass:[NSString class]] && [(NSString *)fr isEqualToString:@"even-odd"])
+                        eoFill = YES;
+                }
+                uint32_t cap = 0u, join = 0u;
+                if ([layer respondsToSelector:@selector(lineCap)]) {
+                    id lc = ((id (*)(id, SEL))objc_msgSend)(layer, @selector(lineCap));
+                    if ([lc isKindOfClass:[NSString class]]) {
+                        if ([(NSString *)lc isEqualToString:@"round"]) cap = 1u;
+                        else if ([(NSString *)lc isEqualToString:@"square"]) cap = 2u;
+                    }
+                }
+                if ([layer respondsToSelector:@selector(lineJoin)]) {
+                    id lj = ((id (*)(id, SEL))objc_msgSend)(layer, @selector(lineJoin));
+                    if ([lj isKindOfClass:[NSString class]]) {
+                        if ([(NSString *)lj isEqualToString:@"round"]) join = 1u;
+                        else if ([(NSString *)lj isEqualToString:@"bevel"]) join = 2u;
+                    }
+                }
+                kak_draw_shape_geometry(ctx, path, fillCol, strokeCol, lw, eoFill, cap, join);
             }
         }
     }
@@ -651,8 +725,10 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
     self = [super initWithCoder:coder];
     if (self) {
         _enabled = YES;
-        _stringValue = @"";
-        _font = KAK_RETAIN([NSFont systemFontOfSize:13.0]);
+        if (!_stringValue)
+            _stringValue = @"";
+        if (!_font)
+            _font = KAK_RETAIN([NSFont systemFontOfSize:13.0]);
         _alignment = NSTextAlignmentLeft;
         if (coder) {
             if ([coder containsValueForKey:@"NSEnabled"])
@@ -661,14 +737,21 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
                 _alignment = (NSTextAlignment)[coder decodeIntegerForKey:@"NSControlTextAlignment"];
             id c = [coder decodeObjectForKey:@"NSCell"];
             if ([c isKindOfClass:[NSCell class]]) {
+                if (_cell && _cell != c) {
+                    if (_cell.controlView == self) _cell.controlView = nil;
+                    KAK_RELEASE(_cell);
+                }
                 _cell = KAK_RETAIN((NSCell *)c);
+                _cell.controlView = self;
                 if (_cell.stringValue.length > 0u) {
+                    NSString *sv = [_cell.stringValue copy];
                     KAK_RELEASE(_stringValue);
-                    _stringValue = [_cell.stringValue copy];
+                    _stringValue = sv;
                 }
                 if (_cell.font) {
+                    NSFont *nf = KAK_RETAIN(_cell.font);
                     KAK_RELEASE(_font);
-                    _font = KAK_RETAIN(_cell.font);
+                    _font = nf;
                 }
                 if (_cell.alignment != NSTextAlignmentLeft)
                     _alignment = _cell.alignment;
@@ -680,6 +763,8 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
 
 - (void)dealloc
 {
+    if (_cell && _cell.controlView == self)
+        _cell.controlView = nil;
     KAK_RELEASE(_stringValue);
     KAK_RELEASE(_font);
     KAK_RELEASE(_cell);
@@ -1028,8 +1113,10 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
 {
     self = [super initWithCoder:coder];
     if (self) {
-        _textColor = KAK_RETAIN([NSColor textColor]);
-        _backgroundColor = KAK_RETAIN([NSColor textBackgroundColor]);
+        if (!_textColor)
+            _textColor = KAK_RETAIN([NSColor textColor]);
+        if (!_backgroundColor)
+            _backgroundColor = KAK_RETAIN([NSColor textBackgroundColor]);
         if ([self.cell isKindOfClass:[NSTextFieldCell class]]) {
             NSTextFieldCell *tc = (NSTextFieldCell *)self.cell;
             _editable = tc.isEditable;
@@ -1038,15 +1125,20 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
             _bezeled = tc.isBezeled;
             _drawsBackground = tc.drawsBackground;
             if (tc.textColor) {
+                NSColor *nt = KAK_RETAIN(tc.textColor);
                 KAK_RELEASE(_textColor);
-                _textColor = KAK_RETAIN(tc.textColor);
+                _textColor = nt;
             }
             if (tc.backgroundColor) {
+                NSColor *nb = KAK_RETAIN(tc.backgroundColor);
                 KAK_RELEASE(_backgroundColor);
-                _backgroundColor = KAK_RETAIN(tc.backgroundColor);
+                _backgroundColor = nb;
             }
-            if (tc.placeholderString)
-                _placeholderString = [tc.placeholderString copy];
+            if (tc.placeholderString) {
+                NSString *np = [tc.placeholderString copy];
+                KAK_RELEASE(_placeholderString);
+                _placeholderString = np;
+            }
         }
     }
     return self;
