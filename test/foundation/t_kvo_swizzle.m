@@ -79,7 +79,7 @@
 @interface KVOChild : NSObject {
     NSString *_label;
 }
-@property (nonatomic, copy) NSString *label;
+@property (atomic, copy) NSString *label;
 @end
 
 @implementation KVOChild
@@ -91,6 +91,7 @@
 @end
 
 @interface KVOModel : NSObject {
+@public
     NSString *_text;
     BOOL _flag;
     char _ch;
@@ -105,15 +106,16 @@
     CGRect _box;
     NSRange _span;
     void *_rawPtr;
+    NSAffineTransformStruct _affine;
     NSString *_manualProp;
     NSString *_firstName;
     NSString *_lastName;
     KVOChild *_child;
 }
-@property (nonatomic, copy) NSString *text;
+@property (atomic, copy) NSString *text;
 @property (nonatomic) BOOL flag;
 @property (nonatomic) char ch;
-@property (nonatomic) int count;
+@property (atomic) int count;
 @property (nonatomic) long longVal;
 @property (nonatomic) NSInteger signedIdx;
 @property (nonatomic) NSUInteger unsignedIdx;
@@ -124,18 +126,19 @@
 @property (nonatomic) CGRect box;
 @property (nonatomic) NSRange span;
 @property (nonatomic) void *rawPtr;
+@property (nonatomic) NSAffineTransformStruct affine;
 @property (nonatomic, copy) NSString *manualProp;
 @property (nonatomic, copy) NSString *firstName;
 @property (nonatomic, copy) NSString *lastName;
 @property (nonatomic, readonly) NSString *fullName;
-@property (nonatomic, retain) KVOChild *child;
+@property (atomic, retain) KVOChild *child;
 @end
 
 @implementation KVOModel
 @synthesize text = _text, flag = _flag, ch = _ch, count = _count, longVal = _longVal;
 @synthesize signedIdx = _signedIdx, unsignedIdx = _unsignedIdx, ratio = _ratio;
 @synthesize fontHeight = _fontHeight, origin = _origin, extent = _extent, box = _box;
-@synthesize span = _span, rawPtr = _rawPtr, manualProp = _manualProp;
+@synthesize span = _span, rawPtr = _rawPtr, affine = _affine, manualProp = _manualProp;
 @synthesize firstName = _firstName, lastName = _lastName, child = _child;
 
 + (BOOL)pdAutomaticallyNotifiesObserversForKey:(NSString *)key {
@@ -191,7 +194,9 @@
         [rec setObject:change forKey:@"change"];
     }
     (void)object;
-    [_events addObject:rec];
+    @synchronized(self) {
+        [_events addObject:rec];
+    }
 }
 @end
 
@@ -400,13 +405,207 @@ test_multithreaded_kvo(void)
     }
 }
 
+static BOOL gVictimFired = NO;
+static BOOL gVictimDeallocd = NO;
+
+@interface KVOVictimObserver : NSObject
+@end
+
+@implementation KVOVictimObserver
+- (void)pdObserveValueForKeyPath:(NSString *)keyPath
+                        ofObject:(id)object
+                          change:(NSDictionary *)change
+                         context:(void *)context {
+    (void)keyPath; (void)object; (void)change; (void)context;
+    gVictimFired = YES;
+}
+- (void)dealloc {
+    gVictimDeallocd = YES;
+    [super dealloc];
+}
+@end
+
+@interface KVOReentrantRemover : NSObject {
+@public
+    KVOVictimObserver *_victim;
+    int _fired;
+}
+@end
+
+@implementation KVOReentrantRemover
+- (void)pdObserveValueForKeyPath:(NSString *)keyPath
+                        ofObject:(id)object
+                          change:(NSDictionary *)change
+                         context:(void *)context {
+    (void)change; (void)context;
+    _fired++;
+    if (_victim != nil) {
+        [object pdRemoveObserver:_victim forKeyPath:keyPath context:NULL];
+        [_victim release];
+        _victim = nil;
+    }
+}
+@end
+
+static int gDeallocCount = 0;
+
+@interface KVODeallocTrack : KVOModel
+@end
+
+@implementation KVODeallocTrack
+- (void)dealloc {
+    gDeallocCount++;
+    [super dealloc];
+}
+@end
+
+static void
+test_reentrant_removal_nested_old_and_affine(void)
+{
+    /* 1. Re-entrant Observer A removes and frees Observer B during didChangeValueForKey: */
+    gVictimFired = NO;
+    gVictimDeallocd = NO;
+    KVOModel *m = [[KVOModel alloc] init];
+    KVOReentrantRemover *obsA = [[KVOReentrantRemover alloc] init];
+    KVOVictimObserver *obsB = [[KVOVictimObserver alloc] init];
+    obsA->_victim = obsB; /* owns the sole +1 ref to obsB */
+
+    [m pdAddObserver:obsA forKeyPath:@"text" options:NSKeyValueObservingOptionNew context:NULL];
+    [m pdAddObserver:obsB forKeyPath:@"text" options:NSKeyValueObservingOptionNew context:NULL];
+    m.text = @"boom";
+    assert(obsA->_fired == 1);
+    assert(gVictimDeallocd == YES);
+    assert(gVictimFired == NO);
+    [m pdRemoveObserver:obsA forKeyPath:@"text" context:NULL];
+    [obsA release];
+
+    /* 2. Nested willChange/didChange LIFO OptionOld stack without double-release */
+    KVORecorder *rec = [[KVORecorder alloc] init];
+    m.text = @"v0";
+    [m pdAddObserver:rec
+          forKeyPath:@"text"
+             options:(NSKeyValueObservingOptionOld | NSKeyValueObservingOptionNew)
+             context:NULL];
+    [m pdWillChangeValueForKey:@"text"]; /* pushes "v0" */
+    [m pdWillChangeValueForKey:@"text"]; /* pushes "v0" */
+    [m->_text release];
+    m->_text = [@"v1" copy];
+    [m pdDidChangeValueForKey:@"text"];  /* pops inner "v0", sees new "v1" */
+    [m->_text release];
+    m->_text = [@"v2" copy];
+    [m pdDidChangeValueForKey:@"text"];  /* pops outer "v0", sees new "v2" */
+    assert([rec->_events count] == 2);
+    assert([[[[rec->_events objectAtIndex:0] objectForKey:@"change"] objectForKey:PDKVOChangeOldKey]
+            isEqualToString:@"v0"]);
+    assert([[[[rec->_events objectAtIndex:0] objectForKey:@"change"] objectForKey:PDKVOChangeNewKey]
+            isEqualToString:@"v1"]);
+    assert([[[[rec->_events objectAtIndex:1] objectForKey:@"change"] objectForKey:PDKVOChangeOldKey]
+            isEqualToString:@"v0"]);
+    assert([[[[rec->_events objectAtIndex:1] objectForKey:@"change"] objectForKey:PDKVOChangeNewKey]
+            isEqualToString:@"v2"]);
+    [m pdRemoveObserver:rec forKeyPath:@"text" context:NULL];
+
+    /* 3. NSAffineTransformStruct ({?=dddddd}) setter swizzling */
+    [m pdAddObserver:rec forKeyPath:@"affine" options:0 context:NULL];
+    NSAffineTransformStruct at = { 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 };
+    m.affine = at;
+    assert([rec->_events count] == 3);
+    assert(fabs(m.affine.m11 - 1.0) < 1e-9 && fabs(m.affine.tY - 6.0) < 1e-9);
+    [m pdRemoveObserver:rec forKeyPath:@"affine" context:NULL];
+    [m release];
+
+    /* 4. Dynamic subclass layered on top of NSKVONotifying_<Class> (setter + dealloc) */
+    gDeallocCount = 0;
+    KVODeallocTrack *subObj = [[KVODeallocTrack alloc] init];
+    [subObj pdAddObserver:rec forKeyPath:@"count" options:NSKeyValueObservingOptionNew context:NULL];
+    Class kvoCls = object_getClass(subObj);
+    Class extraSub = objc_allocateClassPair(kvoCls, "TestExtraSubOverKVO", 0);
+    assert(extraSub != Nil);
+    objc_registerClassPair(extraSub);
+    object_setClass(subObj, extraSub);
+    subObj.count = 777;
+    assert(subObj.count == 777);
+    assert([rec->_events count] == 4);
+    assert([subObj class] == [KVODeallocTrack class]);
+    [subObj release];
+    assert(gDeallocCount == 1);
+
+    [rec release];
+}
+
+typedef struct {
+    KVOModel *shared;
+    int role;
+} shared_hammer_t;
+
+static void *
+kvo_shared_hammer(void *arg)
+{
+    shared_hammer_t *sh = (shared_hammer_t *)arg;
+    KVOModel *m = sh->shared;
+    @autoreleasepool {
+        if (sh->role < 2) {
+            for (int i = 0; i < 200; i++) {
+                KVORecorder *obs = [[KVORecorder alloc] init];
+                [m pdAddObserver:obs
+                      forKeyPath:@"count"
+                         options:(NSKeyValueObservingOptionOld | NSKeyValueObservingOptionNew |
+                                  NSKeyValueObservingOptionPrior)
+                         context:NULL];
+                [m pdAddObserver:obs
+                      forKeyPath:@"child.label"
+                         options:(NSKeyValueObservingOptionOld | NSKeyValueObservingOptionNew)
+                         context:NULL];
+                [m pdRemoveObserver:obs forKeyPath:@"child.label" context:NULL];
+                [m pdRemoveObserver:obs forKeyPath:@"count" context:NULL];
+                [obs release];
+            }
+        } else {
+            for (int i = 0; i < 200; i++) {
+                m.count = sh->role * 1000 + i;
+                KVOChild *c = [[KVOChild alloc] init];
+                c.label = [NSString stringWithFormat:@"lbl-%d-%d", sh->role, i];
+                m.child = c;
+                c.label = [NSString stringWithFormat:@"mut-%d-%d", sh->role, i];
+                [c release];
+            }
+        }
+    }
+    return NULL;
+}
+
+static void
+test_concurrent_shared_object_hammer(void)
+{
+    KVOModel *shared = [[KVOModel alloc] init];
+    KVOChild *initChild = [[KVOChild alloc] init];
+    initChild.label = @"seed";
+    shared.child = initChild;
+    [initChild release];
+
+    pthread_t th[4];
+    shared_hammer_t args[4];
+    for (int i = 0; i < 4; i++) {
+        args[i].shared = shared;
+        args[i].role = i;
+        assert(pthread_create(&th[i], NULL, kvo_shared_hammer, &args[i]) == 0);
+    }
+    for (int i = 0; i < 4; i++) {
+        assert(pthread_join(th[i], NULL) == 0);
+    }
+    assert(object_getClass(shared) == [KVOModel class]);
+    [shared release];
+}
+
 int
 main(void)
 {
     @autoreleasepool {
         test_all_setter_types_and_class_hiding();
         test_options_contexts_manual_dependent_and_nested();
+        test_reentrant_removal_nested_old_and_affine();
         test_multithreaded_kvo();
+        test_concurrent_shared_object_hammer();
     }
     printf("t_kvo_swizzle: PASS\n");
     return 0;

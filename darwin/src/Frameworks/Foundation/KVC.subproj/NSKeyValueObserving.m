@@ -116,15 +116,18 @@ static kvo_class_record_t *kvoFindRecordByKvoLocked(Class kvoClass) {
     return NULL;
 }
 
-static Class kvoLookupOriginalClass(Class cls) {
+static Class kvoResolveSuperTarget(Class cur) {
     Class orig = Nil;
     kvoLock();
-    kvo_class_record_t *rec = kvoFindRecordByKvoLocked(cls);
-    if (rec != NULL) {
-        orig = rec->origClass;
+    for (Class c = cur; c != Nil; c = class_getSuperclass(c)) {
+        kvo_class_record_t *rec = kvoFindRecordByKvoLocked(c);
+        if (rec != NULL) {
+            orig = rec->origClass;
+            break;
+        }
     }
     kvoUnlock();
-    return orig;
+    return orig != Nil ? orig : cur;
 }
 
 static BOOL kvoRecordHasSetterLocked(const kvo_class_record_t *rec, SEL setter) {
@@ -159,12 +162,14 @@ static BOOL kvoRecordAddSetterLocked(kvo_class_record_t *rec, SEL setter, NSStri
 static NSString *kvoCopyKeyForSetter(Class cls, SEL setter) {
     NSString *result = nil;
     kvoLock();
-    kvo_class_record_t *rec = kvoFindRecordByKvoLocked(cls);
-    if (rec != NULL) {
-        for (size_t i = 0; i < rec->setterCount; i++) {
-            if (rec->setters[i].setter == setter) {
-                result = [rec->setters[i].key retain];
-                break;
+    for (Class c = cls; c != Nil && result == nil; c = class_getSuperclass(c)) {
+        kvo_class_record_t *rec = kvoFindRecordByKvoLocked(c);
+        if (rec != NULL) {
+            for (size_t i = 0; i < rec->setterCount; i++) {
+                if (rec->setters[i].setter == setter) {
+                    result = [rec->setters[i].key retain];
+                    break;
+                }
             }
         }
     }
@@ -202,9 +207,11 @@ static NSString *kvoCopyKeyForSetter(Class cls, SEL setter) {
 BOOL _pdKVOClassHasSwizzledSetter(Class cls, SEL setter) {
     BOOL found = NO;
     kvoLock();
-    kvo_class_record_t *rec = kvoFindRecordByKvoLocked(cls);
-    if (rec != NULL) {
-        found = kvoRecordHasSetterLocked(rec, setter);
+    for (Class c = cls; c != Nil && !found; c = class_getSuperclass(c)) {
+        kvo_class_record_t *rec = kvoFindRecordByKvoLocked(c);
+        if (rec != NULL) {
+            found = kvoRecordHasSetterLocked(rec, setter);
+        }
     }
     kvoUnlock();
     return found;
@@ -268,33 +275,98 @@ static NSMutableArray *kvoDetachObjectListLocked(id object) {
     void *_context;
     __unsafe_unretained id _target;
     BOOL _attached;
+    BOOL _invalidated;
 }
 - (void)attachToTarget:(id)target;
 - (void)detach;
+- (void)invalidateAndDetach;
 @end
 
 @implementation NSKVOPathBridge
 
 - (void)attachToTarget:(id)target {
-    if (_attached && _target == target) {
+    id oldTarget = nil;
+    id newTarget = nil;
+    NSString *tail = nil;
+    NSKeyValueObservingOptions forwardOpts = 0;
+
+    kvoLock();
+    if (_invalidated) {
+        if (_attached && _target != nil) {
+            oldTarget = [_target retain];
+            tail = [_tailKeyPath retain];
+            _target = nil;
+            _attached = NO;
+        }
+        kvoUnlock();
+        if (oldTarget != nil) {
+            [oldTarget removeObserver:self forKeyPath:tail context:NULL];
+            [oldTarget release];
+            [tail release];
+        }
         return;
     }
-    [self detach];
+    if (_attached && _target == target) {
+        kvoUnlock();
+        return;
+    }
+    if (_attached && _target != nil) {
+        oldTarget = [_target retain];
+        _target = nil;
+        _attached = NO;
+    }
     if (target != nil) {
         _target = target;
         _attached = YES;
-        NSKeyValueObservingOptions forwardOpts = _options & ~NSKeyValueObservingOptionInitial;
-        [_target addObserver:self forKeyPath:_tailKeyPath options:forwardOpts context:NULL];
+        newTarget = [target retain];
+        forwardOpts = _options & ~NSKeyValueObservingOptionInitial;
     }
+    tail = [_tailKeyPath retain];
+    kvoUnlock();
+
+    if (oldTarget != nil) {
+        [oldTarget removeObserver:self forKeyPath:tail context:NULL];
+        [oldTarget release];
+    }
+    if (newTarget != nil) {
+        [newTarget addObserver:self forKeyPath:tail options:forwardOpts context:NULL];
+        BOOL stillMine = NO;
+        kvoLock();
+        stillMine = (!_invalidated && _attached && _target == newTarget);
+        kvoUnlock();
+        if (!stillMine) {
+            [newTarget removeObserver:self forKeyPath:tail context:NULL];
+        }
+        [newTarget release];
+    }
+    [tail release];
 }
 
 - (void)detach {
+    id oldTarget = nil;
+    NSString *tail = nil;
+
+    kvoLock();
     if (_attached && _target != nil) {
-        id oldTarget = _target;
+        oldTarget = [_target retain];
+        tail = [_tailKeyPath retain];
         _target = nil;
         _attached = NO;
-        [oldTarget removeObserver:self forKeyPath:_tailKeyPath context:NULL];
     }
+    kvoUnlock();
+
+    if (oldTarget != nil) {
+        [oldTarget removeObserver:self forKeyPath:tail context:NULL];
+        [oldTarget release];
+        [tail release];
+    }
+}
+
+- (void)invalidateAndDetach {
+    kvoLock();
+    _invalidated = YES;
+    kvoUnlock();
+    [self detach];
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath
@@ -304,11 +376,30 @@ static NSMutableArray *kvoDetachObjectListLocked(id object) {
     (void)keyPath;
     (void)object;
     (void)context;
-    [_observer observeValueForKeyPath:_fullKeyPath ofObject:_rootObject change:change context:_context];
+    NSObject *obs = nil;
+    id root = nil;
+    NSString *fullPath = nil;
+    void *ctx = NULL;
+
+    kvoLock();
+    if (!_invalidated && _observer != nil && _rootObject != nil) {
+        obs = [_observer retain];
+        root = [_rootObject retain];
+        fullPath = [_fullKeyPath retain];
+        ctx = _context;
+    }
+    kvoUnlock();
+
+    if (obs != nil) {
+        [obs observeValueForKeyPath:fullPath ofObject:root change:change context:ctx];
+        [obs release];
+        [root release];
+        [fullPath release];
+    }
 }
 
 - (void)dealloc {
-    [self detach];
+    [self invalidateAndDetach];
     [_fullKeyPath release];
     [_tailKeyPath release];
     [super dealloc];
@@ -324,8 +415,8 @@ static NSMutableArray *kvoDetachObjectListLocked(id object) {
     NSString *_tailKeyPath;
     NSKeyValueObservingOptions _options;
     void *_context;
-    id _priorValue;
-    BOOL _hasPriorValue;
+    NSMutableArray *_priorStack;
+    BOOL _invalidated;
     NSKVOPathBridge *_bridge;
 }
 @end
@@ -333,12 +424,18 @@ static NSMutableArray *kvoDetachObjectListLocked(id object) {
 @implementation NSKVOObservation
 
 - (void)dealloc {
-    [_bridge detach];
+    kvoLock();
+    _invalidated = YES;
+    NSMutableArray *stack = _priorStack;
+    _priorStack = nil;
+    kvoUnlock();
+
+    [stack release];
+    [_bridge invalidateAndDetach];
     [_bridge release];
     [_keyPath release];
     [_headKey release];
     [_tailKeyPath release];
-    [_priorValue release];
     [super dealloc];
 }
 
@@ -348,9 +445,7 @@ static NSMutableArray *kvoDetachObjectListLocked(id object) {
 
 static Class kvo_class(id self, SEL _cmd) {
     (void)_cmd;
-    Class cur = object_getClass(self);
-    Class orig = kvoLookupOriginalClass(cur);
-    return orig != Nil ? orig : class_getSuperclass(cur);
+    return kvoResolveSuperTarget(object_getClass(self));
 }
 
 static BOOL kvo_isKVOA(id self, SEL _cmd) {
@@ -365,11 +460,38 @@ static void kvo_dealloc(id self, SEL _cmd) {
     NSMutableArray *removed = nil;
 
     kvoLock();
-    kvo_class_record_t *rec = kvoFindRecordByKvoLocked(cur);
-    if (rec != NULL) {
-        orig = rec->origClass;
+    for (Class c = cur; c != Nil; c = class_getSuperclass(c)) {
+        kvo_class_record_t *rec = kvoFindRecordByKvoLocked(c);
+        if (rec != NULL) {
+            orig = rec->origClass;
+            if (cur == rec->kvoClass) {
+                object_setClass(self, orig);
+            }
+            break;
+        }
+    }
+    if (orig == Nil) {
+        orig = cur;
     }
     removed = kvoDetachObjectListLocked(self);
+    if (removed != nil) {
+        Class bridgeCls = [NSKVOPathBridge class];
+        NSUInteger n = [removed count];
+        for (NSUInteger i = 0; i < n; i++) {
+            NSKVOObservation *entry = [removed objectAtIndex:i];
+            entry->_invalidated = YES;
+            if (entry->_bridge != nil) {
+                entry->_bridge->_invalidated = YES;
+            }
+            if ([entry->_observer isKindOfClass:bridgeCls]) {
+                NSKVOPathBridge *br = (NSKVOPathBridge *)entry->_observer;
+                if (br->_target == self) {
+                    br->_target = nil;
+                    br->_attached = NO;
+                }
+            }
+        }
+    }
     kvoUnlock();
 
     if (removed != nil) {
@@ -381,11 +503,6 @@ static void kvo_dealloc(id self, SEL _cmd) {
         [removed release];
     }
 
-    if (orig != Nil) {
-        object_setClass(self, orig);
-    } else {
-        orig = class_getSuperclass(cur);
-    }
     struct objc_super sup = { self, orig };
     ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
 }
@@ -393,10 +510,7 @@ static void kvo_dealloc(id self, SEL _cmd) {
 #define KVO_DEFINE_SETTER(NAME, TYPE)                                                \
 static void NAME(id self, SEL _cmd, TYPE value) {                                    \
     Class cur = object_getClass(self);                                               \
-    Class orig = kvoLookupOriginalClass(cur);                                        \
-    if (orig == Nil) {                                                               \
-        orig = class_getSuperclass(cur);                                             \
-    }                                                                                \
+    Class orig = kvoResolveSuperTarget(cur);                                         \
     NSString *key = kvoCopyKeyForSetter(cur, _cmd);                                  \
     [self retain];                                                                   \
     if (key != nil) {                                                                \
@@ -471,7 +585,8 @@ static IMP kvoTrampolineForEncoding(const char *enc) {
             if (strncmp(enc, "{_NSRange=", 10) == 0)
                 return (IMP)kvo_set_range;
             if (strncmp(enc, "{CGAffineTransform=", 19) == 0 ||
-                strncmp(enc, "{_NSAffineTransformStruct=", 26) == 0)
+                strncmp(enc, "{_NSAffineTransformStruct=", 26) == 0 ||
+                strncmp(enc, "{?=dddddd}", 10) == 0)
                 return (IMP)kvo_set_affine;
             return NULL;
         default:
@@ -583,20 +698,26 @@ static void kvoInstallSetterForKey(Class origClass, Class kvoClass, NSString *ke
     kvoUnlock();
 }
 
-static void kvoEnsureSwizzledForKey(id object, NSString *headKey) {
+static BOOL kvoPrepareSubclassForKey(id object, NSString *headKey, Class *outOrig, Class *outKvo) {
     if (object == nil || headKey == nil || [headKey length] == 0) {
-        return;
+        return NO;
     }
 
     Class curClass = object_getClass(object);
     if (curClass == Nil || class_isMetaClass(curClass)) {
-        return;
+        return NO;
     }
 
     Class origClass = Nil;
     Class kvoClass = Nil;
     kvoLock();
-    kvo_class_record_t *existing = kvoFindRecordByKvoLocked(curClass);
+    kvo_class_record_t *existing = NULL;
+    for (Class c = curClass; c != Nil; c = class_getSuperclass(c)) {
+        existing = kvoFindRecordByKvoLocked(c);
+        if (existing != NULL) {
+            break;
+        }
+    }
     if (existing != NULL) {
         origClass = existing->origClass;
         kvoClass = existing->kvoClass;
@@ -610,7 +731,7 @@ static void kvoEnsureSwizzledForKey(id object, NSString *headKey) {
     kvoUnlock();
 
     if (kvoClass == Nil || origClass == Nil) {
-        return;
+        return NO;
     }
 
     kvoInstallSetterForKey(origClass, kvoClass, headKey);
@@ -627,11 +748,9 @@ static void kvoEnsureSwizzledForKey(id object, NSString *headKey) {
         }
     }
 
-    kvoLock();
-    if (object_getClass(object) == origClass) {
-        object_setClass(object, kvoClass);
-    }
-    kvoUnlock();
+    *outOrig = origClass;
+    *outKvo = kvoClass;
+    return YES;
 }
 
 /* --- Dependent key table --- */
@@ -753,31 +872,45 @@ static BOOL observationMatches(id object, NSKVOObservation *entry, NSString *key
         entry->_bridge = bridge;
     }
 
-    kvoEnsureSwizzledForKey(self, headKey);
+    Class origClass = Nil;
+    Class kvoClass = Nil;
+    BOOL hasKvoClass = kvoPrepareSubclassForKey(self, headKey, &origClass, &kvoClass);
 
     kvoLock();
     NSMutableArray *list = kvoObservationsForObjectLocked(self, YES);
     [list addObject:entry];
+    if (hasKvoClass && kvoClass != Nil && object_getClass(self) == origClass) {
+        object_setClass(self, kvoClass);
+    }
     kvoUnlock();
 
     if (entry->_bridge != nil) {
         id child = [self valueForKey:headKey];
         [entry->_bridge attachToTarget:child];
     }
-    [entry release];
 
     if (options & NSKeyValueObservingOptionInitial) {
-        NSMutableDictionary *change = [NSMutableDictionary dictionary];
-
-        [change setObject:[NSNumber numberWithUnsignedInteger:NSKeyValueChangeSetting]
-                   forKey:NSKeyValueChangeKindKey];
-        if (options & NSKeyValueObservingOptionNew) {
-            id value = [self valueForKeyPath:keyPath];
-            [change setObject:(value != nil ? value : (id)[NSNull null])
-                       forKey:NSKeyValueChangeNewKey];
+        NSObject *obs = nil;
+        kvoLock();
+        if (!entry->_invalidated && entry->_observer != nil) {
+            obs = [entry->_observer retain];
         }
-        [observer observeValueForKeyPath:keyPath ofObject:self change:change context:context];
+        kvoUnlock();
+        if (obs != nil) {
+            NSMutableDictionary *change = [NSMutableDictionary dictionary];
+
+            [change setObject:[NSNumber numberWithUnsignedInteger:NSKeyValueChangeSetting]
+                       forKey:NSKeyValueChangeKindKey];
+            if (options & NSKeyValueObservingOptionNew) {
+                id value = [self valueForKeyPath:keyPath];
+                [change setObject:(value != nil ? value : (id)[NSNull null])
+                           forKey:NSKeyValueChangeNewKey];
+            }
+            [obs observeValueForKeyPath:keyPath ofObject:self change:change context:context];
+            [obs release];
+        }
     }
+    [entry release];
 }
 
 - (void)_pdRemoveObserver:(NSObject *)observer
@@ -785,8 +918,6 @@ static BOOL observationMatches(id object, NSKVOObservation *entry, NSString *key
              matchContext:(BOOL)matchContext
                   context:(void *)context {
     NSKVOObservation *removedEntry = nil;
-    BOOL becameEmpty = NO;
-    Class restoreClass = Nil;
 
     kvoLock();
     NSMutableArray *list = kvoObservationsForObjectLocked(self, NO);
@@ -796,6 +927,10 @@ static BOOL observationMatches(id object, NSKVOObservation *entry, NSString *key
         NSKVOObservation *entry = [list objectAtIndex:i];
         BOOL ctxOk = !matchContext || (entry->_context == context);
         if (entry->_observer == observer && [entry->_keyPath isEqualToString:keyPath] && ctxOk) {
+            entry->_invalidated = YES;
+            if (entry->_bridge != nil) {
+                entry->_bridge->_invalidated = YES;
+            }
             removedEntry = [entry retain];
             [list removeObjectAtIndex:i];
             break;
@@ -804,10 +939,10 @@ static BOOL observationMatches(id object, NSKVOObservation *entry, NSString *key
     if (list != nil && [list count] == 0) {
         NSMutableArray *emptyList = kvoDetachObjectListLocked(self);
         [emptyList release];
-        becameEmpty = YES;
-        kvo_class_record_t *rec = kvoFindRecordByKvoLocked(object_getClass(self));
+        Class cur = object_getClass(self);
+        kvo_class_record_t *rec = kvoFindRecordByKvoLocked(cur);
         if (rec != NULL) {
-            restoreClass = rec->origClass;
+            object_setClass(self, rec->origClass);
         }
     }
     kvoUnlock();
@@ -815,16 +950,6 @@ static BOOL observationMatches(id object, NSKVOObservation *entry, NSString *key
     if (removedEntry != nil) {
         [removedEntry->_bridge detach];
         [removedEntry release];
-    }
-    if (becameEmpty && restoreClass != Nil) {
-        kvoLock();
-        if (kvoObservationsForObjectLocked(self, NO) == nil) {
-            kvo_class_record_t *rec = kvoFindRecordByKvoLocked(object_getClass(self));
-            if (rec != NULL && rec->origClass == restoreClass) {
-                object_setClass(self, restoreClass);
-            }
-        }
-        kvoUnlock();
     }
 }
 
@@ -864,34 +989,75 @@ static BOOL observationMatches(id object, NSKVOObservation *entry, NSString *key
     NSUInteger count = [list count];
     for (NSUInteger i = 0; i < count; i++) {
         NSKVOObservation *entry = [list objectAtIndex:i];
+        NSKeyValueObservingOptions opts = 0;
+        NSString *entryKeyPath = nil;
+        NSString *entryHead = nil;
+        NSKVOPathBridge *bridge = nil;
+        void *ctx = NULL;
 
-        if (!observationMatches(self, entry, key)) {
+        kvoLock();
+        if (entry->_invalidated) {
+            kvoUnlock();
             continue;
         }
-        if (entry->_options & NSKeyValueObservingOptionOld) {
-            [entry->_priorValue release];
-            entry->_priorValue = [[self valueForKeyPath:entry->_keyPath] retain];
-            entry->_hasPriorValue = YES;
-        }
-        if (entry->_bridge != nil && [entry->_headKey isEqualToString:key]) {
-            [entry->_bridge detach];
-        }
-        if (entry->_options & NSKeyValueObservingOptionPrior) {
-            NSMutableDictionary *change = [NSMutableDictionary dictionary];
+        opts = entry->_options;
+        entryKeyPath = [entry->_keyPath retain];
+        entryHead = [entry->_headKey retain];
+        bridge = [entry->_bridge retain];
+        ctx = entry->_context;
+        kvoUnlock();
 
-            [change setObject:[NSNumber numberWithUnsignedInteger:NSKeyValueChangeSetting]
-                       forKey:NSKeyValueChangeKindKey];
-            [change setObject:[NSNumber numberWithBool:YES]
-                       forKey:NSKeyValueChangeNotificationIsPriorKey];
-            if ((entry->_options & NSKeyValueObservingOptionOld) && entry->_hasPriorValue) {
-                [change setObject:(entry->_priorValue != nil ? entry->_priorValue : (id)[NSNull null])
-                           forKey:NSKeyValueChangeOldKey];
-            }
-            [entry->_observer observeValueForKeyPath:entry->_keyPath
-                                            ofObject:self
-                                              change:change
-                                             context:entry->_context];
+        if (!observationMatches(self, entry, key)) {
+            [entryKeyPath release];
+            [entryHead release];
+            [bridge release];
+            continue;
         }
+
+        id oldBoxed = nil;
+        if (opts & NSKeyValueObservingOptionOld) {
+            id rawOld = [self valueForKeyPath:entryKeyPath];
+            oldBoxed = [(rawOld != nil ? rawOld : (id)[NSNull null]) retain];
+            kvoLock();
+            if (!entry->_invalidated) {
+                if (entry->_priorStack == nil) {
+                    entry->_priorStack = [[NSMutableArray alloc] init];
+                }
+                [entry->_priorStack addObject:oldBoxed];
+            }
+            kvoUnlock();
+        }
+        if (bridge != nil && [entryHead isEqualToString:key]) {
+            [bridge detach];
+        }
+        if (opts & NSKeyValueObservingOptionPrior) {
+            NSObject *obs = nil;
+            kvoLock();
+            if (!entry->_invalidated && entry->_observer != nil) {
+                obs = [entry->_observer retain];
+            }
+            kvoUnlock();
+            if (obs != nil) {
+                NSMutableDictionary *change = [NSMutableDictionary dictionary];
+
+                [change setObject:[NSNumber numberWithUnsignedInteger:NSKeyValueChangeSetting]
+                           forKey:NSKeyValueChangeKindKey];
+                [change setObject:[NSNumber numberWithBool:YES]
+                           forKey:NSKeyValueChangeNotificationIsPriorKey];
+                if (oldBoxed != nil) {
+                    [change setObject:oldBoxed forKey:NSKeyValueChangeOldKey];
+                }
+                [obs observeValueForKeyPath:entryKeyPath
+                                   ofObject:self
+                                     change:change
+                                    context:ctx];
+                [obs release];
+            }
+        }
+        [oldBoxed release];
+        [entryKeyPath release];
+        [entryHead release];
+        [bridge release];
     }
     [list release];
 }
@@ -912,37 +1078,74 @@ static BOOL observationMatches(id object, NSKVOObservation *entry, NSString *key
     NSUInteger count = [list count];
     for (NSUInteger i = 0; i < count; i++) {
         NSKVOObservation *entry = [list objectAtIndex:i];
+        NSKeyValueObservingOptions opts = 0;
+        NSString *entryKeyPath = nil;
+        NSString *entryHead = nil;
+        NSKVOPathBridge *bridge = nil;
+        void *ctx = NULL;
+        id oldBoxed = nil;
 
-        if (!observationMatches(self, entry, key)) {
+        kvoLock();
+        if (entry->_invalidated) {
+            kvoUnlock();
             continue;
         }
-        if (entry->_bridge != nil && [entry->_headKey isEqualToString:key]) {
-            id newChild = [self valueForKey:entry->_headKey];
-            [entry->_bridge attachToTarget:newChild];
+        opts = entry->_options;
+        entryKeyPath = [entry->_keyPath retain];
+        entryHead = [entry->_headKey retain];
+        bridge = [entry->_bridge retain];
+        ctx = entry->_context;
+        kvoUnlock();
+
+        if (!observationMatches(self, entry, key)) {
+            [entryKeyPath release];
+            [entryHead release];
+            [bridge release];
+            continue;
+        }
+        if (opts & NSKeyValueObservingOptionOld) {
+            kvoLock();
+            if (!entry->_invalidated && entry->_priorStack != nil && [entry->_priorStack count] > 0) {
+                oldBoxed = [[entry->_priorStack lastObject] retain];
+                [entry->_priorStack removeLastObject];
+            }
+            kvoUnlock();
+        }
+        if (bridge != nil && [entryHead isEqualToString:key]) {
+            id newChild = [self valueForKey:entryHead];
+            [bridge attachToTarget:newChild];
         }
 
         NSMutableDictionary *change = [NSMutableDictionary dictionary];
         [change setObject:[NSNumber numberWithUnsignedInteger:NSKeyValueChangeSetting]
                    forKey:NSKeyValueChangeKindKey];
-
-        if (entry->_options & NSKeyValueObservingOptionOld) {
-            if (entry->_hasPriorValue) {
-                [change setObject:(entry->_priorValue != nil ? entry->_priorValue : (id)[NSNull null])
-                           forKey:NSKeyValueChangeOldKey];
-            }
-            [entry->_priorValue release];
-            entry->_priorValue = nil;
-            entry->_hasPriorValue = NO;
+        if (oldBoxed != nil) {
+            [change setObject:oldBoxed forKey:NSKeyValueChangeOldKey];
         }
-        if (entry->_options & NSKeyValueObservingOptionNew) {
-            id value = [self valueForKeyPath:entry->_keyPath];
+        if (opts & NSKeyValueObservingOptionNew) {
+            id value = [self valueForKeyPath:entryKeyPath];
             [change setObject:(value != nil ? value : (id)[NSNull null])
                        forKey:NSKeyValueChangeNewKey];
         }
-        [entry->_observer observeValueForKeyPath:entry->_keyPath
-                                        ofObject:self
-                                          change:change
-                                         context:entry->_context];
+
+        NSObject *obs = nil;
+        kvoLock();
+        if (!entry->_invalidated && entry->_observer != nil) {
+            obs = [entry->_observer retain];
+        }
+        kvoUnlock();
+
+        if (obs != nil) {
+            [obs observeValueForKeyPath:entryKeyPath
+                               ofObject:self
+                                 change:change
+                                context:ctx];
+            [obs release];
+        }
+        [oldBoxed release];
+        [entryKeyPath release];
+        [entryHead release];
+        [bridge release];
     }
     [list release];
 }

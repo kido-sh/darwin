@@ -12,6 +12,11 @@
 #ifdef __OBJC__
 #import <Foundation/Foundation.h>
 
+#if !defined(CGCOLOR_H_) && !defined(_KIDO_CGCOLOR_TYPEDEF_)
+#define _KIDO_CGCOLOR_TYPEDEF_
+typedef struct CGColor *CGColorRef;
+#endif
+
 @interface CALayer : NSObject
 + (instancetype)layer;
 @property CGRect frame;
@@ -24,6 +29,7 @@
 @property (getter=isOpaque) BOOL opaque;
 @property (getter=isHidden) BOOL hidden;
 @property BOOL masksToBounds;
+@property CGColorRef backgroundColor;
 @property (copy) NSString *name;
 @property (readonly) CALayer *superlayer;
 @property (copy) NSArray<CALayer *> *sublayers;

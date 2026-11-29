@@ -7,6 +7,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#include <objc/runtime.h>
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
@@ -118,7 +119,21 @@ test_shapelayer_path_copy_and_state(void)
 
 #if !__has_feature(objc_arc)
     [layer release];
+#else
+    layer = nil;
 #endif
+
+    /* Snapshot retains CG handles even after layer reset and deallocation */
+    assert(st.path != NULL);
+    CGRect snapBox = CGPathGetBoundingBox(st.path);
+    assert(fabs(snapBox.size.width - 100.0) < 1e-6);
+    assert(fabs(snapBox.size.height - 50.0) < 1e-6);
+    assert(st.fillColor != NULL);
+    assert(st.strokeColor != NULL);
+    [CAShapeLayer kidoReleaseShapeState:&st];
+    assert(st.path == NULL && st.fillColor == NULL && st.strokeColor == NULL);
+    /* Second release is a safe no-op */
+    KidoCAShapeStateRelease(&st);
 }
 
 static void
@@ -140,6 +155,20 @@ test_calayer_hierarchy_and_props(void)
     [root addSublayer:child];
     assert(child.superlayer == root);
     assert([[root sublayers] count] == 1);
+
+    /* Self-assignment of sublayers must not UAF or drop child */
+    NSArray *copySubs = [root sublayers];
+    [root setSublayers:copySubs];
+    assert(child.superlayer == root);
+    assert([[root sublayers] count] == 1);
+    Ivar subIvar = class_getInstanceVariable([CALayer class], "_sublayers");
+    assert(subIvar != NULL);
+    NSArray *rawSubs = (NSArray *)object_getIvar(root, subIvar);
+    assert(rawSubs != nil);
+    [root setSublayers:rawSubs];
+    assert(child.superlayer == root);
+    assert([[root sublayers] count] == 1);
+
     [child setNeedsDisplay];
     assert([child needsDisplay] == YES);
     assert([child kidoNeedsRasterize] == YES);

@@ -128,9 +128,6 @@
 }
 
 - (void)setTimeZone:(NSTimeZone *)timeZone {
-    if (_timeZone == timeZone) {
-        return;
-    }
     timeZone = [timeZone copy];
     [_timeZone release];
     _timeZone = timeZone;

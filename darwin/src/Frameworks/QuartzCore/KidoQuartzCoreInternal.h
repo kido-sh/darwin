@@ -67,6 +67,7 @@ typedef struct {
 } KidoCAShapeState;
 
 KCA_EXPORT CFTimeInterval CACurrentMediaTime(void);
+KCA_EXPORT void KidoCAShapeStateRelease(KidoCAShapeState *state);
 
 #ifdef __cplusplus
 }
@@ -212,6 +213,7 @@ KCA_EXPORT
 @property (nonatomic, copy) NSArray *lineDashPattern;
 @property (nonatomic) CGFloat lineDashPhase;
 - (void)kidoCopyShapeState:(KidoCAShapeState *)outState;
++ (void)kidoReleaseShapeState:(KidoCAShapeState *)state;
 - (uint64_t)kidoGeometryGeneration;
 - (BOOL)kidoNeedsRasterize;
 - (void)kidoClearNeedsRasterize;

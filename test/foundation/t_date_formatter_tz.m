@@ -43,10 +43,19 @@ main(void)
         [df setTimeZone:ny];
         assert([[df stringFromDate:fixed] isEqualToString:@"2026-01-15 07:34:56"]);
 
-        /* Resetting to nil restores default timeZone cleanly */
+        /* Resetting to nil restores default timeZone and invalidates cache even when nil -> nil */
+        NSTimeZone *origDefault = [[NSTimeZone defaultTimeZone] retain];
         [df setTimeZone:nil];
         assert([df timeZone] != nil);
-        assert([[df timeZone] isEqualToTimeZone:[NSTimeZone defaultTimeZone]]);
+        assert([[df timeZone] isEqualToTimeZone:origDefault]);
+        [NSTimeZone setDefaultTimeZone:tokyo];
+        [df setTimeZone:nil];
+        assert([[df stringFromDate:fixed] isEqualToString:@"2026-01-15 21:34:56"]);
+        [NSTimeZone setDefaultTimeZone:utc];
+        [df setTimeZone:nil];
+        assert([[df stringFromDate:fixed] isEqualToString:@"2026-01-15 12:34:56"]);
+        [NSTimeZone setDefaultTimeZone:origDefault];
+        [origDefault release];
 
         NSArray *known = [NSTimeZone knownTimeZoneNames];
         assert([known count] > 100);

@@ -425,10 +425,15 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 	uint32_t  linkeditFileOffsetEnd = (uint32_t)linkeditSegCmd->fileoff + (uint32_t)linkeditSegCmd->filesize;
 
 	if ( !inCache && (dyldInfoCmd != NULL) ) {
-		// Unconditionally validate lazy_bind_off/size against __LINKEDIT bounds
-		// even when strictMachORequired is false (pre-10.15 SDK Mach-Os).
+		// Unconditionally validate lazy_bind_off/size against mapped __LINKEDIT
+		// bounds even when strictMachORequired is false (pre-10.15 SDK Mach-Os).
+		if ( (dyldInfoCmd->lazy_bind_size != 0) && (linkeditSegCmd->vmsize == 0) )
+			throw "malformed mach-o image: dyld lazy bind info in unmapped __LINKEDIT";
+		uint64_t leValidSize = pd_linkedit_mapped_size(linkeditSegCmd->filesize,
+													   linkeditSegCmd->vmsize,
+													   (uint64_t)pageAlign(1));
 		if ( !pd_linkedit_range_valid(dyldInfoCmd->lazy_bind_off, dyldInfoCmd->lazy_bind_size,
-									  linkeditSegCmd->fileoff, linkeditSegCmd->filesize) )
+									  linkeditSegCmd->fileoff, leValidSize) )
 			throw "malformed mach-o image: dyld lazy bind info outside __LINKEDIT";
 	}
 

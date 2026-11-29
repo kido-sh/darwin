@@ -107,7 +107,10 @@ public struct TimeZone: Equatable, Hashable {
   }
 
   public init?(secondsFromGMT seconds: Int) {
-    self._wrapped = NSTimeZone(forSecondsFromGMT: seconds)
+    guard let tz = NSTimeZone(forSecondsFromGMT: seconds) else {
+      return nil
+    }
+    self._wrapped = tz
   }
 
   public var identifier: String {
@@ -327,18 +330,25 @@ extension String: _ObjectiveCBridgeable {
       if len == 0 {
         return ""
       }
-      if let ptr = utf8Data.bytes {
+      if let decoded: String = withExtendedLifetime(utf8Data, {
+        guard let ptr = utf8Data.bytes else {
+          return nil
+        }
         let buf = UnsafeBufferPointer<UInt8>(
           start: ptr.assumingMemoryBound(to: UInt8.self),
           count: len
         )
         return String(decoding: buf, as: UTF8.self)
+      }) {
+        return decoded
       }
     }
-    if let cstr = ns.utf8String {
-      return String(cString: cstr)
+    return withExtendedLifetime(ns) {
+      if let cstr = ns.utf8String {
+        return String(cString: cstr)
+      }
+      return ""
     }
-    return ""
   }
 }
 

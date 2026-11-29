@@ -128,9 +128,34 @@ public struct TestFrozenData {
     d._representation = .large(LargeSlice(slice: ref, storage: storage))
     return d
   }
+
+  public func withUnsafeBytes<R>(_ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
+    switch _representation {
+    case .empty:
+      return try body(UnsafeRawBufferPointer(start: nil, count: 0))
+    case .inline(let inline):
+      var copy = inline.bytes
+      let n = Int(inline.length)
+      return try Swift.withUnsafeBytes(of: &copy) { raw in
+        return try body(UnsafeRawBufferPointer(start: raw.baseAddress, count: n))
+      }
+    case .slice(let slice):
+      return try withExtendedLifetime(slice.storage) {
+        let start = slice.storage._bytes?.advanced(by: Int(slice.slice.lowerBound))
+        let count = Int(slice.slice.upperBound) - Int(slice.slice.lowerBound)
+        return try body(UnsafeRawBufferPointer(start: start, count: count))
+      }
+    case .large(let large):
+      return try withExtendedLifetime(large.storage) {
+        let start = large.storage._bytes?.advanced(by: large.slice.range.lowerBound)
+        return try body(UnsafeRawBufferPointer(start: start, count: large.slice.range.count))
+      }
+    }
+  }
 }
 
 import Darwin
+import Foundation
 
 typealias SwiftRetainFn = @convention(c) (UnsafeMutableRawPointer) -> UnsafeMutableRawPointer
 typealias SwiftReleaseFn = @convention(c) (UnsafeMutableRawPointer) -> Void
@@ -235,5 +260,33 @@ do {
 }
 precondition(__TestDataStorage.liveCount == 0)
 precondition(_TestRangeRef.liveCount == 0)
+
+/* 5. Ephemeral withUnsafeBytes lifetime (storage MUST stay alive during closure) */
+do {
+  precondition(__TestDataStorage.liveCount == 0)
+  let sum: Int = TestFrozenData([UInt8](repeating: 0x2A, count: 48)).withUnsafeBytes { buf in
+    precondition(__TestDataStorage.liveCount == 1)
+    precondition(buf.count == 48)
+    return buf.reduce(0) { $0 + Int($1) }
+  }
+  precondition(sum == 48 * 0x2A)
+  precondition(__TestDataStorage.liveCount == 0)
+
+  let largeSum: Int = TestFrozenData.makeLarge([UInt8](repeating: 0x05, count: 64)).withUnsafeBytes { buf in
+    precondition(__TestDataStorage.liveCount == 1)
+    precondition(buf.count == 64)
+    return buf.reduce(0) { $0 + Int($1) }
+  }
+  precondition(largeSum == 64 * 5)
+  precondition(__TestDataStorage.liveCount == 0)
+  precondition(_TestRangeRef.liveCount == 0)
+}
+
+/* 6. TimeZone(secondsFromGMT:) out-of-range returns nil cleanly */
+do {
+  precondition(TimeZone(secondsFromGMT: 999_999) == nil)
+  precondition(TimeZone(secondsFromGMT: -999_999) == nil)
+  precondition(TimeZone(secondsFromGMT: 32_400) != nil)
+}
 
 print("t_data_abi: PASS")

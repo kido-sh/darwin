@@ -39,7 +39,7 @@ __attribute__((objc_root_class))
 + (instancetype)data;
 + (instancetype)dataWithBytes:(nullable const void *)bytes length:(NSUInteger)length;
 - (instancetype)initWithBytes:(nullable const void *)bytes length:(NSUInteger)length;
-@property (readonly, nullable) const void *bytes;
+@property (readonly, nullable) const void *bytes __attribute__((objc_returns_inner_pointer));
 @property (readonly) NSUInteger length;
 @end
 
@@ -50,7 +50,7 @@ __attribute__((objc_root_class))
                                 length:(NSUInteger)len
                               encoding:(NSStringEncoding)encoding;
 - (nullable NSData *)dataUsingEncoding:(NSStringEncoding)encoding;
-@property (readonly, nullable) const char *UTF8String;
+@property (readonly, nullable) const char *UTF8String __attribute__((objc_returns_inner_pointer));
 @property (readonly) NSUInteger length;
 @end
 
@@ -114,7 +114,7 @@ __attribute__((objc_root_class))
 + (NSTimeZone *)localTimeZone;
 + (NSTimeZone *)defaultTimeZone;
 + (nullable NSTimeZone *)timeZoneWithName:(NSString *)tzName;
-+ (NSTimeZone *)timeZoneForSecondsFromGMT:(NSInteger)seconds;
++ (nullable NSTimeZone *)timeZoneForSecondsFromGMT:(NSInteger)seconds;
 + (NSArray *)knownTimeZoneNames;
 @property (readonly, copy) NSString *name;
 - (NSInteger)secondsFromGMTForDate:(NSDate *)aDate;

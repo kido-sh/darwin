@@ -25,6 +25,80 @@ test_linkedit_ranges(void)
     assert(!pd_linkedit_range_valid(0xFFFFFF00U, 0x200U, 0x10000, 0x4000));
     assert(!pd_linkedit_range_valid(0x10000, 0x80000000U, 0x10000, 0x90000000ULL));
     assert(!pd_linkedit_range_valid(0x10000, 0xFFFFFFFFU, 0x10000, 0x4000));
+
+    /* Unmapped __LINKEDIT (vmsize == 0, filesize > 0) clamped to 0 */
+    uint64_t unmapped = pd_linkedit_mapped_size(0x4000, 0, 0x4000);
+    assert(unmapped == 0);
+    assert(!pd_linkedit_range_valid(0x10000, 0x10, 0x10000, unmapped));
+    assert(pd_linkedit_range_valid(0, 0, 0x10000, unmapped));
+
+    /* Page-aligned vmSize smaller than filesize clamps cleanly */
+    assert(pd_linkedit_mapped_size(0x8000, 0x1000, 0x4000) == 0x4000);
+    assert(pd_linkedit_mapped_size(0x2000, 0x4000, 0x4000) == 0x2000);
+    assert(pd_linkedit_mapped_size(0x1000, UINT64_MAX, 0x4000) == 0x1000);
+}
+
+static void
+test_sleb128_and_ordinals(void)
+{
+    int64_t val = 0;
+
+    /* Zero, positive, negative */
+    const uint8_t sZero[] = { 0x00 };
+    const uint8_t *p = sZero;
+    assert(pd_read_sleb128_checked(&p, sZero + sizeof(sZero), &val) && val == 0);
+
+    const uint8_t sNeg1[] = { 0x7F };
+    p = sNeg1;
+    assert(pd_read_sleb128_checked(&p, sNeg1 + sizeof(sNeg1), &val) && val == -1);
+
+    /* Canonical INT64_MAX (10th byte == 0x00) and INT64_MIN (10th byte == 0x7F) */
+    const uint8_t sMax[] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
+    p = sMax;
+    assert(pd_read_sleb128_checked(&p, sMax + sizeof(sMax), &val) && val == INT64_MAX);
+
+    const uint8_t sMin[] = { 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7F };
+    p = sMin;
+    assert(pd_read_sleb128_checked(&p, sMin + sizeof(sMin), &val) && val == INT64_MIN);
+
+    /* Non-canonical 10th byte (overflow) rejected without UB */
+    const uint8_t sBad10a[] = { 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x01 };
+    p = sBad10a;
+    assert(!pd_read_sleb128_checked(&p, sBad10a + sizeof(sBad10a), &val));
+
+    const uint8_t sBad10b[] = { 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x7E };
+    p = sBad10b;
+    assert(!pd_read_sleb128_checked(&p, sBad10b + sizeof(sBad10b), &val));
+
+    /* Truncated and >10-byte SLEB128 rejected */
+    const uint8_t sTrunc[] = { 0x80 };
+    p = sTrunc;
+    assert(!pd_read_sleb128_checked(&p, sTrunc + sizeof(sTrunc), &val));
+
+    const uint8_t sTooLong[] = { 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00 };
+    p = sTooLong;
+    assert(!pd_read_sleb128_checked(&p, sTooLong + sizeof(sTooLong), &val));
+
+    /* 32-bit libraryOrdinal truncation guard (0x100000001 must NOT alias ordinal 1) */
+    assert(pd_ordinal_valid(1, 4));
+    assert(pd_ordinal_valid(4, 4));
+    assert(!pd_ordinal_valid(0, 4));
+    assert(!pd_ordinal_valid(-1, 4));
+    assert(!pd_ordinal_valid(5, 4));
+    assert(!pd_ordinal_valid((int64_t)0x100000000ULL, 4));
+    assert(!pd_ordinal_valid((int64_t)0x100000001ULL, 4));
+    assert(!pd_ordinal_valid((int64_t)INT32_MAX + 1, UINT32_MAX));
+
+    /* BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB with 0x100000001 rejected by decoder */
+    const uint8_t hugeOrd[] = {
+        (uint8_t)(kLazyOpSegOff | 3), 0x00,
+        kLazyOpDylibUleb, 0x81, 0x80, 0x80, 0x80, 0x10,
+        (uint8_t)(kLazyOpSymbol | 0x00), '_', 'x', '\0',
+        kLazyOpDoBind,
+    };
+    pd_lazy_bind_entry_t e;
+    uint32_t off = 0;
+    assert(!pd_decode_lazy_bind_entry(&off, hugeOrd, hugeOrd + sizeof(hugeOrd), &e));
 }
 
 static void
@@ -162,6 +236,7 @@ int
 main(void)
 {
     test_linkedit_ranges();
+    test_sleb128_and_ordinals();
     test_segment_targets();
     test_lazy_bind_decoder();
     printf("t_lazy_bind_bounds: PASS\n");

@@ -1932,22 +1932,25 @@ uintptr_t ImageLoader::read_uleb128(const uint8_t*& p, const uint8_t* end)
 
 intptr_t ImageLoader::read_sleb128(const uint8_t*& p, const uint8_t* end)
 {
-	int64_t result = 0;
+	uint64_t result = 0;
 	int bit = 0;
 	uint8_t byte;
 	do {
 		if (p == end)
-			throw "malformed sleb128";
+			dyld::throwf("malformed sleb128");
 		if (bit >= 64)
-			throw "sleb128 too big";
+			dyld::throwf("sleb128 too big");
 		byte = *p++;
-		result |= (((int64_t)(byte & 0x7f)) << bit);
+		uint8_t low = byte & 0x7f;
+		if (bit == 63 && low != 0 && low != 0x7f)
+			dyld::throwf("sleb128 overflow");
+		result |= (((uint64_t)low) << bit);
 		bit += 7;
 	} while (byte & 0x80);
 	// sign extend negative numbers
 	if ( ((byte & 0x40) != 0) && (bit < 64) )
 		result |= (~0ULL) << bit;
-	return (intptr_t)result;
+	return (intptr_t)(int64_t)result;
 }
 
 void ImageLoader::forEachReExportDependent( void (^callback)(const ImageLoader*, bool& stop)) const

@@ -15,14 +15,20 @@
 
 @usableFromInline
 internal final class __DataStorage {
+  @usableFromInline
   internal var _bytes: UnsafeMutableRawPointer?
+  @usableFromInline
   internal var _length: Int
+  @usableFromInline
   internal var _capacity: Int
+  @usableFromInline
+  internal var _offset: Int
 
   internal init(bytes: UnsafeRawPointer?, length: Int) {
     let clamped = max(0, length)
     self._length = clamped
     self._capacity = clamped
+    self._offset = 0
     if clamped > 0 {
       let ptr = UnsafeMutableRawPointer.allocate(byteCount: clamped, alignment: 8)
       if let src = bytes {
@@ -217,11 +223,15 @@ public struct Data {
     case .inline(let inline):
       return try inline.withUnsafeBytes(body)
     case .slice(let slice):
-      let start = slice.storage._bytes?.advanced(by: slice.lowerBound)
-      return try body(UnsafeRawBufferPointer(start: start, count: slice.count))
+      return try withExtendedLifetime(slice.storage) {
+        let start = slice.storage._bytes?.advanced(by: slice.lowerBound)
+        return try body(UnsafeRawBufferPointer(start: start, count: slice.count))
+      }
     case .large(let large):
-      let start = large.storage._bytes?.advanced(by: large.lowerBound)
-      return try body(UnsafeRawBufferPointer(start: start, count: large.count))
+      return try withExtendedLifetime(large.storage) {
+        let start = large.storage._bytes?.advanced(by: large.lowerBound)
+        return try body(UnsafeRawBufferPointer(start: start, count: large.count))
+      }
     }
   }
 }
@@ -266,11 +276,15 @@ extension Data: _ObjectiveCBridgeable {
         return NSData(bytes: buf.baseAddress, length: buf.count)
       }
     case .slice(let slice):
-      let start = slice.storage._bytes?.advanced(by: slice.lowerBound)
-      return NSData(bytes: start, length: slice.count)
+      return withExtendedLifetime(slice.storage) {
+        let start = slice.storage._bytes?.advanced(by: slice.lowerBound)
+        return NSData(bytes: start, length: slice.count)
+      }
     case .large(let large):
-      let start = large.storage._bytes?.advanced(by: large.lowerBound)
-      return NSData(bytes: start, length: large.count)
+      return withExtendedLifetime(large.storage) {
+        let start = large.storage._bytes?.advanced(by: large.lowerBound)
+        return NSData(bytes: start, length: large.count)
+      }
     }
   }
 
@@ -294,9 +308,11 @@ extension Data: _ObjectiveCBridgeable {
     if len <= 0 {
       return Data()
     }
-    guard let ptr = ns.bytes else {
-      return Data(count: len)
+    return withExtendedLifetime(ns) {
+      guard let ptr = ns.bytes else {
+        return Data(count: len)
+      }
+      return Data(bytes: ptr, count: len)
     }
-    return Data(bytes: ptr, count: len)
   }
 }

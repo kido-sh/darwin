@@ -36,6 +36,31 @@ typedef struct {
     bool doneAfterBind;
 } pd_lazy_bind_entry_t;
 
+/* Clamp __LINKEDIT file size to page-aligned mapped vmSize (0 if unmapped). */
+static inline uint64_t
+pd_linkedit_mapped_size(uint64_t fileSize, uint64_t vmSize, uint64_t pageSize)
+{
+    if (vmSize == 0)
+        return 0;
+    uint64_t mapped = vmSize;
+    if (pageSize > 1U) {
+        uint64_t mask = pageSize - 1U;
+        if (mapped > UINT64_MAX - mask)
+            mapped = UINT64_MAX;
+        else
+            mapped = (mapped + mask) & ~mask;
+    }
+    return (fileSize < mapped) ? fileSize : mapped;
+}
+
+/* Validate a positive library ordinal without 32-bit truncation. */
+static inline bool
+pd_ordinal_valid(int64_t ordinal, uint32_t libCount)
+{
+    return ordinal > 0 && ordinal <= INT32_MAX &&
+           (uint64_t)ordinal <= (uint64_t)libCount;
+}
+
 /* Validate a LINKEDIT subrange [subOff, subOff + subSize) against [leOff, leEnd). */
 static inline bool
 pd_linkedit_range_valid(uint32_t subOff, uint32_t subSize,
@@ -98,6 +123,32 @@ pd_read_uleb128_checked(const uint8_t **pp, const uint8_t *end, uint64_t *out)
         }
         shift += 7U;
     }
+}
+
+static inline bool
+pd_read_sleb128_checked(const uint8_t **pp, const uint8_t *end, int64_t *out)
+{
+    const uint8_t *p = *pp;
+    uint64_t result = 0;
+    unsigned bit = 0;
+    uint8_t byte = 0;
+
+    do {
+        if (p >= end || bit >= 64U)
+            return false;
+        byte = *p++;
+        uint8_t low = byte & 0x7FU;
+        if (bit == 63U && low != 0U && low != 0x7FU)
+            return false;
+        result |= ((uint64_t)low) << bit;
+        bit += 7U;
+    } while ((byte & 0x80U) != 0U);
+
+    if (((byte & 0x40U) != 0U) && (bit < 64U))
+        result |= (~0ULL) << bit;
+    *pp = p;
+    *out = (int64_t)result;
+    return true;
 }
 
 /*

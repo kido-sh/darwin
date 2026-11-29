@@ -820,7 +820,7 @@ uintptr_t ImageLoaderMachOCompressed::resolve(const LinkContext& context, const 
 			dyld::throwf("bad mach-o binary, unknown special library ordinal (%ld) too big for symbol %s in %s",
 				libraryOrdinal, symbolName, this->getPath());
 		}
-		else if ( (unsigned)libraryOrdinal <= libraryCount() ) {
+		else if ( (uint64_t)libraryOrdinal <= (uint64_t)libraryCount() ) {
 			*targetImage = libImage((unsigned int)libraryOrdinal-1);
 		}
 		else {
@@ -974,7 +974,8 @@ void ImageLoaderMachOCompressed::doBind(const LinkContext& context, bool forceLa
 						return ImageLoaderMachOCompressed::bindAt(ctx, image, addr, type, symbolName, symbolFlags,
 																  addend, libraryOrdinal, extraBindData,
 																  msg, *patcherPtr, last, runResolver);
-					} catch (const char*) {
+					} catch (const char* errMsg) {
+						free((void*)errMsg);
 						return (uintptr_t)0;
 					}
 				});
@@ -1302,10 +1303,14 @@ void ImageLoaderMachOCompressed::eachBind(const LinkContext& context, bind_handl
 					libraryOrdinal = immediate;
 					libraryOrdinalSet = true;
 					break;
-				case BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB:
-					libraryOrdinal = read_uleb128(p, end);
+				case BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB: {
+					uintptr_t ord = read_uleb128(p, end);
+					if ( ord > (uintptr_t)INT32_MAX )
+						dyld::throwf("bad bind library ordinal %lu", (unsigned long)ord);
+					libraryOrdinal = (long)ord;
 					libraryOrdinalSet = true;
 					break;
+				}
 				case BIND_OPCODE_SET_DYLIB_SPECIAL_IMM:
 					// the special ordinals are negative numbers
 					if ( immediate == 0 )
@@ -1511,9 +1516,13 @@ void ImageLoaderMachOCompressed::eachLazyBind(const LinkContext& context, bind_h
 				case BIND_OPCODE_SET_DYLIB_ORDINAL_IMM:
 					libraryOrdinal = immediate;
 					break;
-				case BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB:
-					libraryOrdinal = read_uleb128(p, end);
+				case BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB: {
+					uintptr_t ord = read_uleb128(p, end);
+					if ( ord > (uintptr_t)INT32_MAX )
+						dyld::throwf("bad lazy bind library ordinal %lu", (unsigned long)ord);
+					libraryOrdinal = (long)ord;
 					break;
+				}
 				case BIND_OPCODE_SET_DYLIB_SPECIAL_IMM:
 					// the special ordinals are negative numbers
 					if ( immediate == 0 )
@@ -1695,7 +1704,7 @@ uintptr_t ImageLoaderMachOCompressed::doBindFastLazySymbol(uint32_t lazyBindingI
 		if ( segIndex >= fSegmentsCount )
 			dyld::throwf("BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB has segment %d which is too large (0..%d)", 
 							segIndex, fSegmentsCount-1);
-		if ( !segWriteable(segIndex) )
+		if ( !segWriteable(segIndex) || segIsReadOnlyData(segIndex) )
 			dyld::throwf("BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB targets non-writable segment %d", segIndex);
 		if ( !pd_lazy_target_valid(true, segSize(segIndex), segOffset) )
 			dyld::throwf("BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB has offset 0x%08lX beyond segment size (0x%08lX)", segOffset, segSize(segIndex));

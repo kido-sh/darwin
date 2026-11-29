@@ -44,6 +44,7 @@ typedef CGColorRef (*kca_color_rgb_fn)(CGFloat, CGFloat, CGFloat, CGFloat);
 
 typedef struct {
     kca_path_copy_fn pathCopy;
+    kca_path_copy_fn pathRetain;
     kca_path_release_fn pathRelease;
     kca_color_retain_fn colorRetain;
     kca_color_release_fn colorRelease;
@@ -57,6 +58,7 @@ kcaResolveCGHooks(void)
     static dispatch_once_t sOnce;
     dispatch_once(&sOnce, ^{
         sHooks.pathCopy = (kca_path_copy_fn)dlsym(RTLD_DEFAULT, "CGPathCreateCopy");
+        sHooks.pathRetain = (kca_path_copy_fn)dlsym(RTLD_DEFAULT, "CGPathRetain");
         sHooks.pathRelease = (kca_path_release_fn)dlsym(RTLD_DEFAULT, "CGPathRelease");
         sHooks.colorRetain = (kca_color_retain_fn)dlsym(RTLD_DEFAULT, "CGColorRetain");
         sHooks.colorRelease = (kca_color_release_fn)dlsym(RTLD_DEFAULT, "CGColorRelease");
@@ -71,6 +73,19 @@ kcaCopyPath(CGPathRef path)
     if (!path)
         return NULL;
     const kca_cg_hooks_t *h = kcaResolveCGHooks();
+    if (h->pathCopy)
+        return h->pathCopy(path);
+    return (CGPathRef)CFRetain((CFTypeRef)path);
+}
+
+static CGPathRef
+kcaRetainPath(CGPathRef path)
+{
+    if (!path)
+        return NULL;
+    const kca_cg_hooks_t *h = kcaResolveCGHooks();
+    if (h->pathRetain)
+        return h->pathRetain(path);
     if (h->pathCopy)
         return h->pathCopy(path);
     return (CGPathRef)CFRetain((CFTypeRef)path);
@@ -269,22 +284,27 @@ CACurrentMediaTime(void)
 
 - (void)setSublayers:(NSArray *)sublayers
 {
-    NSUInteger oldN = [_sublayers count];
+    if (_sublayers == sublayers)
+        return;
+    NSArray *incoming = [sublayers copy];
+    NSMutableArray *old = _sublayers;
+    _sublayers = nil;
+    NSUInteger oldN = [old count];
     for (NSUInteger i = 0; i < oldN; i++) {
-        CALayer *sub = (CALayer *)[_sublayers objectAtIndex:i];
+        CALayer *sub = (CALayer *)[old objectAtIndex:i];
         if (sub->_superlayer == self)
             sub->_superlayer = nil;
     }
-    [_sublayers release];
-    _sublayers = nil;
-    if (sublayers && [sublayers count] > 0) {
-        _sublayers = [[NSMutableArray alloc] initWithCapacity:[sublayers count]];
-        NSUInteger newN = [sublayers count];
+    if (incoming && [incoming count] > 0) {
+        _sublayers = [[NSMutableArray alloc] initWithCapacity:[incoming count]];
+        NSUInteger newN = [incoming count];
         for (NSUInteger i = 0; i < newN; i++) {
-            CALayer *sub = (CALayer *)[sublayers objectAtIndex:i];
+            CALayer *sub = (CALayer *)[incoming objectAtIndex:i];
             [self addSublayer:sub];
         }
     }
+    [old release];
+    [incoming release];
 }
 
 - (id)delegate { return _delegate; }
@@ -641,9 +661,9 @@ kcaEncodeLineJoin(CAShapeLayerLineJoin join)
     if (!outState)
         return;
     pthread_mutex_lock(&_shapeLock);
-    outState->path = _path;
-    outState->fillColor = _fillColor;
-    outState->strokeColor = _strokeColor;
+    outState->path = kcaRetainPath(_path);
+    outState->fillColor = kcaRetainColor(_fillColor);
+    outState->strokeColor = kcaRetainColor(_strokeColor);
     outState->lineWidth = _lineWidth;
     outState->miterLimit = _miterLimit;
     outState->strokeStart = _strokeStart;
@@ -654,6 +674,11 @@ kcaEncodeLineJoin(CAShapeLayerLineJoin join)
     outState->lineJoin = kcaEncodeLineJoin(_lineJoin);
     outState->geometryGen = _geometryGen;
     pthread_mutex_unlock(&_shapeLock);
+}
+
++ (void)kidoReleaseShapeState:(KidoCAShapeState *)state
+{
+    KidoCAShapeStateRelease(state);
 }
 
 - (uint64_t)kidoGeometryGeneration
@@ -680,6 +705,19 @@ kcaEncodeLineJoin(CAShapeLayerLineJoin join)
 }
 
 @end
+
+void
+KidoCAShapeStateRelease(KidoCAShapeState *state)
+{
+    if (!state)
+        return;
+    kcaReleasePath(state->path);
+    kcaReleaseColor(state->fillColor);
+    kcaReleaseColor(state->strokeColor);
+    state->path = NULL;
+    state->fillColor = NULL;
+    state->strokeColor = NULL;
+}
 
 /* --- KidoCAMetalDrawable --- */
 
