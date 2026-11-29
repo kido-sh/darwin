@@ -815,6 +815,98 @@ test_adversarial_truncated_and_corrupted_blobs(void)
     free(valid);
 }
 
+static void
+test_ber_indefinite_length_cms(void)
+{
+    /* Minimal valid DER X.509 v3 cert with CN="BER Test", OU="TEAM123456" */
+    uint8_t cert[256];
+    size_t cert_len = 0;
+    {
+        uint8_t name[96];
+        size_t nlen = 0;
+        /* SET { SEQ { OID 2.5.4.3 (CN), UTF8 "BER Test" } } */
+        static const uint8_t rdn_cn[] = {
+            0x31, 0x11, 0x30, 0x0f, 0x06, 0x03, 0x55, 0x04, 0x03,
+            0x0c, 0x08, 'B','E','R',' ','T','e','s','t'
+        };
+        /* SET { SEQ { OID 2.5.4.11 (OU), UTF8 "TEAM123456" } } */
+        static const uint8_t rdn_ou[] = {
+            0x31, 0x13, 0x30, 0x11, 0x06, 0x03, 0x55, 0x04, 0x0b,
+            0x0c, 0x0a, 'T','E','A','M','1','2','3','4','5','6'
+        };
+        name[nlen++] = 0x30;
+        name[nlen++] = (uint8_t)(sizeof(rdn_cn) + sizeof(rdn_ou));
+        memcpy(name + nlen, rdn_cn, sizeof(rdn_cn)); nlen += sizeof(rdn_cn);
+        memcpy(name + nlen, rdn_ou, sizeof(rdn_ou)); nlen += sizeof(rdn_ou);
+
+        uint8_t tbs[220];
+        size_t tlen = 0;
+        /* [0] version v3, serial 1, sigalg SEQ{}, issuer, validity SEQ{}, subject, spki SEQ{} */
+        static const uint8_t ver_ser_alg[] = {
+            0xa0, 0x03, 0x02, 0x01, 0x02,
+            0x02, 0x01, 0x01,
+            0x30, 0x00
+        };
+        memcpy(tbs + tlen, ver_ser_alg, sizeof(ver_ser_alg)); tlen += sizeof(ver_ser_alg);
+        memcpy(tbs + tlen, name, nlen); tlen += nlen;
+        tbs[tlen++] = 0x30; tbs[tlen++] = 0x00; /* validity */
+        memcpy(tbs + tlen, name, nlen); tlen += nlen;
+        tbs[tlen++] = 0x30; tbs[tlen++] = 0x00; /* spki */
+
+        uint8_t body[240];
+        size_t blen = 0;
+        body[blen++] = 0x30;
+        body[blen++] = (uint8_t)tlen;
+        memcpy(body + blen, tbs, tlen); blen += tlen;
+        body[blen++] = 0x30; body[blen++] = 0x00; /* sigAlg */
+        body[blen++] = 0x03; body[blen++] = 0x01; body[blen++] = 0x00; /* sig BIT STRING */
+
+        cert[cert_len++] = 0x30;
+        cert[cert_len++] = 0x81;
+        cert[cert_len++] = (uint8_t)blen;
+        memcpy(cert + cert_len, body, blen); cert_len += blen;
+    }
+
+    /* Wrap in BER indefinite-length ContentInfo -> [0] SignedData -> encapContentInfo -> [0] certs */
+    uint8_t cms[512];
+    size_t clen = 0;
+    static const uint8_t ber_hdr[] = {
+        0x30, 0x80,                                     /* ContentInfo (indefinite) */
+        0x06, 0x09, 0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x07,0x02, /* signedData OID */
+        0xa0, 0x80,                                     /* [0] EXPLICIT (indefinite) */
+        0x30, 0x80,                                     /* SignedData (indefinite) */
+        0x02, 0x01, 0x01,                               /* version = 1 */
+        0x31, 0x00,                                     /* digestAlgorithms */
+        0x30, 0x80, 0x06, 0x09, 0x2a,0x86,0x48,0x86,0xf7,0x0d,0x01,0x07,0x01, 0x00, 0x00,
+        0xa0, 0x80                                      /* [0] IMPLICIT certs (indefinite) */
+    };
+    memcpy(cms + clen, ber_hdr, sizeof(ber_hdr)); clen += sizeof(ber_hdr);
+    memcpy(cms + clen, cert, cert_len); clen += cert_len;
+    /* Close [0] certs, SignedData, [0] EXPLICIT, ContentInfo with 4 EOC pairs */
+    for (int i = 0; i < 8; i++)
+        cms[clen++] = 0x00;
+
+    kido_cs_cert_chain_t chain;
+    assert(kido_cs_parse_cms_certs(cms, clen, test_hash_fn, &chain));
+    assert(chain.count == 1);
+    assert(strcmp(chain.certs[0].subject_cn, "BER Test") == 0);
+    assert(strcmp(chain.certs[0].subject_ou, "TEAM123456") == 0);
+
+    /* Reject truncated BER indefinite-length missing EOC */
+    assert(!kido_cs_parse_cms_certs(cms, clen - 2, test_hash_fn, &chain));
+
+    /* Reject illegal primitive tag (0x04 OCTET STRING) with indefinite length 0x80 */
+    uint8_t bad_prim[] = { 0x30, 0x80, 0x04, 0x80, 0x00, 0x00, 0x00, 0x00 };
+    assert(!kido_cs_parse_cms_certs(bad_prim, sizeof(bad_prim), test_hash_fn, &chain));
+
+    /* Reject excessive BER nesting (> 16 levels) */
+    uint8_t deep[64];
+    size_t dpos = 0;
+    for (int i = 0; i < 20; i++) { deep[dpos++] = 0x30; deep[dpos++] = 0x80; }
+    for (int i = 0; i < 20 && dpos + 2 <= sizeof(deep); i++) { deep[dpos++] = 0x00; deep[dpos++] = 0x00; }
+    assert(!kido_cs_parse_cms_certs(deep, dpos, test_hash_fn, &chain));
+}
+
 int
 main(void)
 {
@@ -823,6 +915,7 @@ main(void)
     test_seccode_trust_and_entitlement_validation();
     test_requirement_syntax_and_depth();
     test_adversarial_truncated_and_corrupted_blobs();
+    test_ber_indefinite_length_cms();
     printf("t_seccode: PASS\n");
     return 0;
 }

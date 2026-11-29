@@ -505,6 +505,84 @@ der_read_tlv(
     return true;
 }
 
+/*
+ * Bounds-checked BER TLV reader supporting indefinite-length constructed
+ * encodings (length byte 0x80 terminated by 0x00 0x00 EOC), as emitted by
+ * macOS codesign CMS SignedData envelopes. Individual X.509 certificates
+ * continue to use strict der_read_tlv().
+ */
+#define KIDO_BER_MAX_DEPTH 16U
+
+static bool
+ber_read_tlv_depth(
+    const uint8_t **p,
+    const uint8_t *end,
+    uint8_t *out_tag,
+    const uint8_t **out_val,
+    size_t *out_len,
+    unsigned int depth)
+{
+    if (depth > KIDO_BER_MAX_DEPTH)
+        return false;
+    const uint8_t *q = *p;
+    if (q >= end || (size_t)(end - q) < 2U)
+        return false;
+    uint8_t tag = *q++;
+    uint8_t lb = *q++;
+
+    if (lb != 0x80U) {
+        size_t len = 0;
+        if ((lb & 0x80U) == 0) {
+            len = lb;
+        } else {
+            size_t n = (size_t)(lb & 0x7fU);
+            if (n == 0 || n > 4U || (size_t)(end - q) < n)
+                return false;
+            for (size_t i = 0; i < n; i++)
+                len = (len << 8) | (size_t)(*q++);
+        }
+        if ((size_t)(end - q) < len)
+            return false;
+        *out_tag = tag;
+        *out_val = q;
+        *out_len = len;
+        *p = q + len;
+        return true;
+    }
+
+    /* Indefinite-length encoding is only legal on constructed tags (bit 5 set). */
+    if ((tag & 0x20U) == 0)
+        return false;
+
+    const uint8_t *content_start = q;
+    while (q < end) {
+        if ((size_t)(end - q) >= 2U && q[0] == 0x00U && q[1] == 0x00U) {
+            *out_tag = tag;
+            *out_val = content_start;
+            *out_len = (size_t)(q - content_start);
+            *p = q + 2U;
+            return true;
+        }
+        uint8_t ctag = 0;
+        const uint8_t *cval = NULL;
+        size_t clen = 0;
+        if (!ber_read_tlv_depth(&q, end, &ctag, &cval, &clen, depth + 1U))
+            return false;
+    }
+    return false;
+}
+
+static bool
+ber_read_tlv(
+    const uint8_t **p,
+    const uint8_t *end,
+    uint8_t *out_tag,
+    const uint8_t **out_val,
+    size_t *out_len)
+{
+    return ber_read_tlv_depth(p, end, out_tag, out_val, out_len, 0U);
+}
+
 static bool
 decode_oid_string(const uint8_t *oid, size_t len, char *out, size_t out_cap)
 {
@@ -849,33 +927,33 @@ kido_cs_parse_cms_certs(
     const uint8_t *val = NULL;
     size_t len = 0;
 
-    if (!der_read_tlv(&p, end, &tag, &val, &len) || tag != 0x30U)
+    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0x30U)
         return false;
     p = val;
     end = val + len;
 
     /* contentType OID */
-    if (!der_read_tlv(&p, end, &tag, &val, &len) || tag != 0x06U)
+    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0x06U)
         return false;
     /* [0] EXPLICIT SignedData */
-    if (!der_read_tlv(&p, end, &tag, &val, &len) || tag != 0xa0U)
+    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0xa0U)
         return false;
     p = val;
     end = val + len;
 
-    if (!der_read_tlv(&p, end, &tag, &val, &len) || tag != 0x30U)
+    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0x30U)
         return false;
     p = val;
     end = val + len;
 
     /* Skip version, digestAlgorithms, encapContentInfo */
     for (int skip = 0; skip < 3; skip++) {
-        if (!der_read_tlv(&p, end, &tag, &val, &len))
+        if (!ber_read_tlv(&p, end, &tag, &val, &len))
             return false;
     }
 
     /* [0] IMPLICIT certificates */
-    if (!der_read_tlv(&p, end, &tag, &val, &len) || tag != 0xa0U)
+    if (!ber_read_tlv(&p, end, &tag, &val, &len) || tag != 0xa0U)
         return false;
 
     kido_cs_cert_t raw[KIDO_CS_MAX_CERTS];
