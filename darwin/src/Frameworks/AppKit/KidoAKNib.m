@@ -1005,7 +1005,8 @@ static Class kak_resolve_nib_class(NSString *name)
             id dk = raw[i];
             id dv = raw[i + 1u];
             if (dk != [NSNull null] && dv != [NSNull null] &&
-                [dk conformsToProtocol:@protocol(NSCopying)])
+                ([dk conformsToProtocol:@protocol(NSCopying)] ||
+                 [dk respondsToSelector:@selector(copyWithZone:)]))
                 dict[dk] = dv;
         }
         result = dict;

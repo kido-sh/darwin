@@ -226,6 +226,7 @@ let
     "src/Frameworks/SkyLight"
     "src/Frameworks/Yozora/YozoraClient.h"
     "src/Frameworks/Yozora/yozora_proto.h"
+    "src/Frameworks/Yozora/yozora_shm_surface.h"
     "src/Frameworks/Suisei/suisei_ir.h"
     "src/Frameworks/IOSurface/IOSurface.h"
   ];
@@ -244,6 +245,7 @@ let
     "src/Frameworks/SkyLight/Headers"
     "src/Frameworks/Yozora/YozoraClient.h"
     "src/Frameworks/Yozora/yozora_proto.h"
+    "src/Frameworks/Yozora/yozora_shm_surface.h"
     "src/Frameworks/Suisei/suisei_ir.h"
     "src/Frameworks/IOSurface/IOSurface.h"
     "src/Frameworks/Metal/kmtl_proto.h"

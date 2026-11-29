@@ -38,11 +38,11 @@ stdenv.mkDerivation {
       -Isrc/Mio \
       -Isrc/Frameworks/Suisei \
       -Isrc/Frameworks/Yozora \
-      -I${foundation}/usr/include \
-      -Icf-headers \
+      -isystem ${foundation}/usr/include \
+      -isystem cf-headers \
       -I${libobjc}/usr/include \
       -I${libSystem}/usr/include \
-      -I${corefoundation}/include"
+      -isystem ${corefoundation}/include"
 
     ${cc} $CFLAGS -c src/Mio/MioServer.m -o MioServer.o
     ${cc} $CFLAGS -c src/Mio/mio_main.m -o mio_main.o

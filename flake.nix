@@ -36,6 +36,10 @@
         swift-disk = image.swiftDisk;
         swift-image = image.swiftImage;
         swift-oci = image.swiftOci;
+        desktop-rootfs = image.desktopRootfs;
+        desktop-disk = image.desktopDisk;
+        desktop-image = image.desktopImage;
+        desktop-oci = image.desktopOci;
         kernel = darwin.kernelArm64VirtBuild;
         kexts = darwin.kextsArm64Build;
         libsystem = darwin.libSystemArm64Build;

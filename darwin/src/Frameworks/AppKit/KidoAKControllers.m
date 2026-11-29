@@ -351,7 +351,8 @@ static NSString *kak_find_storyboard_dir(NSString *name, NSBundle *bundle)
 {
     NSMutableDictionary *safe = [NSMutableDictionary dictionaryWithCapacity:table.count];
     for (id k in table) {
-        if (![k conformsToProtocol:@protocol(NSCopying)])
+        if (![k conformsToProtocol:@protocol(NSCopying)] &&
+            ![k respondsToSelector:@selector(copyWithZone:)])
             continue;
         id v = table[k];
         if (v == self)

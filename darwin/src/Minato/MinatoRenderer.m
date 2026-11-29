@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #import "MinatoRenderer.h"
+#include "../Frameworks/Yozora/yozora_shm_surface.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -146,7 +147,7 @@ static NSString *const kMinatoShadersMSL =
      "  return float4(col, 1.0);\n"
      "}\n"
      "\n"
-     "static float sdRoundedBox(float2 p, float2 b, float r) {\n"
+     "float sdRoundedBox(float2 p, float2 b, float r) {\n"
      "  float2 q = abs(p) - b + float2(r);\n"
      "  return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;\n"
      "}\n"
@@ -462,6 +463,34 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
     return nw == png.length;
 }
 
+@interface MinatoShmSurfaceEntry : NSObject {
+@public
+    yz_shm_surf_reader_t _reader;
+    id<MTLTexture> _texture;
+    uint64_t _uploadedSeq;
+}
+@end
+
+@implementation MinatoShmSurfaceEntry
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        _reader.fd = -1;
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    yz_shm_reader_close(&_reader);
+    MNR_RELEASE(_texture);
+    MNR_SUPER_DEALLOC();
+}
+
+@end
+
 @interface MinatoRenderer () {
     id<MTLDevice> _device;
     id<MTLCommandQueue> _queue;
@@ -476,6 +505,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
     id<MTLSamplerState> _sampler;
     id<MTLTexture> _fallbackTex;
     NSMutableDictionary *_importCache; /* NSData(16B IOSurface token) -> id<MTLTexture> */
+    NSMutableDictionary *_shmCache;    /* NSData(16B SHM token) -> MinatoShmSurfaceEntry */
     id<MTLCommandBuffer> _lastCB;
     BOOL _headlessMode;
     uint32_t _physWidth;
@@ -615,6 +645,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
         for (int i = 0; i < 16; i++) px[i] = 0xFF282018u;
         [_fallbackTex replaceRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0 withBytes:px bytesPerRow:16];
         _importCache = [[NSMutableDictionary alloc] init];
+        _shmCache = [[NSMutableDictionary alloc] init];
     }
     return self;
 }
@@ -622,6 +653,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
 - (void)dealloc
 {
     [self waitIdle];
+    MNR_RELEASE(_shmCache);
     MNR_RELEASE(_importCache);
     MNR_RELEASE(_lastCB);
     MNR_RELEASE(_fallbackTex);
@@ -671,15 +703,57 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
 {
     BOOL hasIOSurf = [(id)_device respondsToSelector:@selector(kidoSupportsIOSurface)] &&
                      [(id)_device kidoSupportsIOSurface];
-    if (!hasIOSurf)
-        return;
 
     for (MinatoWindow *w in windows) {
         if (!w.hasSurface)
             continue;
+        const uint8_t *tok = [w surfaceTokenBytes];
+        if (yz_token_is_shm(tok)) {
+            NSData *tokKey = [NSData dataWithBytes:tok length:YZ_TOKEN_LEN];
+            MinatoShmSurfaceEntry *entry = _shmCache[tokKey];
+            if (!entry) {
+                MinatoShmSurfaceEntry *ne = [[MinatoShmSurfaceEntry alloc] init];
+                if (yz_shm_reader_open(&ne->_reader, tok)) {
+                    if (_shmCache.count >= 64u)
+                        [_shmCache removeAllObjects];
+                    _shmCache[tokKey] = ne;
+                    entry = ne;
+                }
+                MNR_RELEASE(ne);
+            }
+            if (entry) {
+                uint64_t curSeq = 0ULL;
+                const uint8_t *px = yz_shm_reader_pixels(&entry->_reader, &curSeq);
+                if (px && (!entry->_texture || curSeq != entry->_uploadedSeq)) {
+                    if (!entry->_texture) {
+                        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                                      width:entry->_reader.width
+                                                                                                     height:entry->_reader.height
+                                                                                                  mipmapped:NO];
+                        td.storageMode = MTLStorageModeShared;
+                        td.usage = MTLTextureUsageShaderRead;
+                        entry->_texture = [_device newTextureWithDescriptor:td];
+                    }
+                    if (entry->_texture) {
+                        [entry->_texture replaceRegion:MTLRegionMake2D(0, 0, entry->_reader.width, entry->_reader.height)
+                                           mipmapLevel:0
+                                             withBytes:px
+                                           bytesPerRow:entry->_reader.bytes_per_row];
+                        entry->_uploadedSeq = curSeq;
+                    }
+                }
+                if (entry->_texture) {
+                    w.importedTexture = entry->_texture;
+                    w.importedTokenVersion = w.tokenVersion;
+                }
+            }
+            continue;
+        }
+        if (!hasIOSurf)
+            continue;
         if (w.importedTexture && w.importedTokenVersion == w.tokenVersion)
             continue;
-        NSData *tokKey = [NSData dataWithBytes:[w surfaceTokenBytes] length:YZ_TOKEN_LEN];
+        NSData *tokKey = [NSData dataWithBytes:tok length:YZ_TOKEN_LEN];
         id cachedTex = _importCache[tokKey];
         if (cachedTex) {
             w.importedTexture = cachedTex;
@@ -688,7 +762,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
         }
         struct kmtl_iosurface_info info;
         memset(&info, 0, sizeof(info));
-        id tex = [(id)_device kidoImportIOSurfaceToken:[w surfaceTokenBytes]
+        id tex = [(id)_device kidoImportIOSurfaceToken:tok
                                                  usage:MTLTextureUsageShaderRead
                                                outInfo:&info];
         if (tex) {

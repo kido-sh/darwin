@@ -67,7 +67,8 @@ stdenv.mkDerivation {
     mkdir -p "$fwdir/Versions/A/Resources" "$fwdir/Versions/A/Headers"
     cp Yozora "$fwdir/Versions/A/Yozora"
     cp src/Frameworks/Yozora/Info.plist "$fwdir/Versions/A/Resources/Info.plist"
-    cp src/Frameworks/Yozora/yozora_proto.h src/Frameworks/Yozora/YozoraServer.h src/Frameworks/Yozora/YozoraClient.h \
+    cp src/Frameworks/Yozora/yozora_proto.h src/Frameworks/Yozora/yozora_shm_surface.h \
+      src/Frameworks/Yozora/YozoraServer.h src/Frameworks/Yozora/YozoraClient.h \
       "$fwdir/Versions/A/Headers/"
     ln -sf A "$fwdir/Versions/Current"
     ln -sf Versions/Current/Yozora "$fwdir/Yozora"

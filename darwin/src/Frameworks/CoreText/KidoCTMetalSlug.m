@@ -236,6 +236,14 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
     }
     id<MTLFunction> vs = [lib newFunctionWithName:@"kido_slug_vs"];
     id<MTLFunction> fs = [lib newFunctionWithName:@"kido_slug_fs"];
+    if (!vs || !fs) {
+        if (getenv("KIDO_CORETEXT_DEBUG"))
+            fprintf(stderr, "CoreText Slug functions unavailable; falling back to hb-raster\n");
+        KCT_RELEASE(vs);
+        KCT_RELEASE(fs);
+        KCT_RELEASE(lib);
+        return NO;
+    }
     MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
     desc.vertexFunction = vs;
     desc.fragmentFunction = fs;

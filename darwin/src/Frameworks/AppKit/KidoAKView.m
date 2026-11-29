@@ -450,6 +450,36 @@ void KidoAKDrawCTText(CGContextRef ctx,
 
 - (void)drawRect:(NSRect)dirtyRect { (void)dirtyRect; }
 
+static NSPoint kak_point_to_superview(NSView *v, NSPoint pt)
+{
+    NSRect fr = v.frame;
+    NSRect bd = v.bounds;
+    NSView *sup = v.superview;
+    BOOL pFlipped = sup ? [sup isFlipped] : NO;
+    BOOL vFlipped = [v isFlipped];
+    CGFloat dx = pt.x - bd.origin.x;
+    CGFloat dy = pt.y - bd.origin.y;
+    if (pFlipped != vFlipped)
+        dy = bd.size.height - dy;
+    if (sup)
+        return NSMakePoint(fr.origin.x + dx, fr.origin.y + dy);
+    return NSMakePoint(dx, dy);
+}
+
+static NSPoint kak_point_from_superview(NSView *v, NSPoint pt)
+{
+    NSRect fr = v.frame;
+    NSRect bd = v.bounds;
+    NSView *sup = v.superview;
+    BOOL pFlipped = sup ? [sup isFlipped] : NO;
+    BOOL vFlipped = [v isFlipped];
+    CGFloat dx = sup ? (pt.x - fr.origin.x) : pt.x;
+    CGFloat dy = sup ? (pt.y - fr.origin.y) : pt.y;
+    if (pFlipped != vFlipped)
+        dy = bd.size.height - dy;
+    return NSMakePoint(bd.origin.x + dx, bd.origin.y + dy);
+}
+
 - (NSPoint)convertPoint:(NSPoint)point fromView:(NSView *)view
 {
     if (view == self) return point;
@@ -457,23 +487,21 @@ void KidoAKDrawCTText(CGContextRef ctx,
     NSPoint winPt = point;
     if (view) {
         NSView *v = view;
-        while (v && v.superview) {
-            winPt.x += v.frame.origin.x - v.bounds.origin.x;
-            winPt.y += v.frame.origin.y - v.bounds.origin.y;
+        while (v) {
+            winPt = kak_point_to_superview(v, winPt);
             v = v.superview;
         }
     }
     NSMutableArray *chain = [NSMutableArray array];
     NSView *cur = self;
-    while (cur && cur.superview) {
+    while (cur) {
         [chain addObject:cur];
         cur = cur.superview;
     }
     NSPoint local = winPt;
     for (NSInteger i = (NSInteger)chain.count - 1; i >= 0; i--) {
         NSView *v = chain[(NSUInteger)i];
-        local.x -= (v.frame.origin.x - v.bounds.origin.x);
-        local.y -= (v.frame.origin.y - v.bounds.origin.y);
+        local = kak_point_from_superview(v, local);
     }
     return local;
 }
@@ -483,9 +511,8 @@ void KidoAKDrawCTText(CGContextRef ctx,
     if (view == self) return point;
     NSPoint winPt = point;
     NSView *v = self;
-    while (v && v.superview) {
-        winPt.x += v.frame.origin.x - v.bounds.origin.x;
-        winPt.y += v.frame.origin.y - v.bounds.origin.y;
+    while (v) {
+        winPt = kak_point_to_superview(v, winPt);
         v = v.superview;
     }
     return view ? [view convertPoint:winPt fromView:nil] : winPt;
@@ -493,16 +520,25 @@ void KidoAKDrawCTText(CGContextRef ctx,
 
 - (NSRect)convertRect:(NSRect)rect toView:(NSView *)view
 {
-    NSPoint o = [self convertPoint:rect.origin toView:view];
-    return NSMakeRect(o.x, o.y, rect.size.width, rect.size.height);
+    NSPoint p1 = [self convertPoint:rect.origin toView:view];
+    NSPoint p2 = [self convertPoint:NSMakePoint(rect.origin.x + rect.size.width,
+                                                rect.origin.y + rect.size.height)
+                             toView:view];
+    return NSMakeRect(fmin(p1.x, p2.x), fmin(p1.y, p2.y),
+                      fabs(p2.x - p1.x), fabs(p2.y - p1.y));
 }
 
 - (NSView *)hitTest:(NSPoint)point
 {
     if (_hidden || _alphaValue <= 0.01) return nil;
     if (!NSPointInRect(point, _frame)) return nil;
-    NSPoint local = NSMakePoint(point.x - _frame.origin.x + _bounds.origin.x,
-                                point.y - _frame.origin.y + _bounds.origin.y);
+    BOOL parentFlipped = _superview ? [_superview isFlipped] : NO;
+    BOOL selfFlipped = [self isFlipped];
+    CGFloat dx = point.x - _frame.origin.x;
+    CGFloat dy = point.y - _frame.origin.y;
+    if (parentFlipped != selfFlipped)
+        dy = _bounds.size.height - dy;
+    NSPoint local = NSMakePoint(_bounds.origin.x + dx, _bounds.origin.y + dy);
     for (NSInteger i = (NSInteger)_subviews.count - 1; i >= 0; i--) {
         NSView *sub = _subviews[(NSUInteger)i];
         NSView *hit = [sub hitTest:local];
@@ -647,12 +683,13 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
     if (!ctx || _hidden || _alphaValue <= 0.001) return;
     CGContextSaveGState(ctx);
     if (_superview)
-        CGContextTranslateCTM(ctx, _frame.origin.x - _superview.bounds.origin.x,
-                              _frame.origin.y - _superview.bounds.origin.y);
+        CGContextTranslateCTM(ctx, _frame.origin.x, _frame.origin.y);
     CGContextClipToRect(ctx, NSRectToCGRect(NSMakeRect(0.0, 0.0, _bounds.size.width, _bounds.size.height)));
     if (_alphaValue < 0.999)
         CGContextSetAlpha(ctx, KidoCGContextGetAlpha(ctx) * _alphaValue);
-    if ([self isFlipped]) {
+    BOOL parentFlipped = _superview ? [_superview isFlipped] : NO;
+    BOOL selfFlipped = [self isFlipped];
+    if (parentFlipped != selfFlipped) {
         CGContextTranslateCTM(ctx, 0.0, _bounds.size.height);
         CGContextScaleCTM(ctx, 1.0, -1.0);
     }

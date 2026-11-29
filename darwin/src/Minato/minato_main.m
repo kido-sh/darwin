@@ -15,11 +15,18 @@
 #include <unistd.h>
 
 static volatile sig_atomic_t gMinatoStop = 0;
+static volatile sig_atomic_t gMinatoDumpNow = 0;
 
 static void minato_on_signal(int sig)
 {
     (void)sig;
     gMinatoStop = 1;
+}
+
+static void minato_on_usr1(int sig)
+{
+    (void)sig;
+    gMinatoDumpNow = 1;
 }
 
 static void print_usage(void)
@@ -87,6 +94,7 @@ int main(int argc, char **argv)
 
         signal(SIGINT, minato_on_signal);
         signal(SIGTERM, minato_on_signal);
+        signal(SIGUSR1, minato_on_usr1);
         signal(SIGPIPE, SIG_IGN);
 
         MinatoCompositor *comp = [[MinatoCompositor alloc] initWithSocketPath:sockPath
@@ -146,6 +154,19 @@ int main(int argc, char **argv)
                 rendered++;
                 [comp notifyFramePresentedTimeNs:presentNs];
                 [comp clearNeedsComposite];
+
+                if (gMinatoDumpNow) {
+                    gMinatoDumpNow = 0;
+                    if (dumpPng.length > 0 && renderer.headlessMode) {
+                        BOOL nonBlank = NO;
+                        double avgRGB[3] = {0};
+                        if ([renderer dumpHeadlessPNGToPath:dumpPng verifyNonBlank:&nonBlank outAvgRGB:avgRGB]) {
+                            printf("minato: snapshot png=%s non_blank=%d avg_rgb=(%.1f,%.1f,%.1f)\n",
+                                   dumpPng.UTF8String, (int)nonBlank, avgRGB[0], avgRGB[1], avgRGB[2]);
+                            fflush(stdout);
+                        }
+                    }
+                }
 
                 double tNow = CACurrentMediaTime();
                 double frameMs = (tNow - tPrev) * 1000.0;

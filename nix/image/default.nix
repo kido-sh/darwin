@@ -6,12 +6,18 @@ let
   inherit (toolchain) pkgs;
   inherit (darwin)
     kernelSource
+    appKitArm64Build
     certificatesBundleBuild
     compatStubsArm64eBuild
+    coreGraphicsArm64Build
     coreServicesArm64Build
+    coreTextArm64Build
     curlArm64Build
+    desktopFontsBuild
     expatArm64eBuild
+    harfbuzzArm64Build
     iconvArm64eBuild
+    ioSurfaceArm64Build
     kernelArm64VirtBuild
     kextsArm64Build
     libSystemArm64Build
@@ -22,16 +28,21 @@ let
     liblzmaDylibArm64eBuild
     libutilArm64eBuild
     metalArm64Build
+    minatoArm64Build
+    mioArm64Build
     ncursesDylibArm64Build
     nghttp2Arm64eBuild
     quartzCoreArm64Build
     securityArm64Build
+    skyLightArm64Build
     sqliteDylibArm64eBuild
     splitBaseSystemArm64VirtMinimalRelease
+    suiseiArm64Build
     swVersArm64Build
     systemConfigurationArm64Build
     toyboxArm64Build
     xcselectArm64eBuild
+    yozoraArm64Build
     zshArm64Build
     ;
   agent = pkgs.callPackage ./agent.nix {
@@ -167,6 +178,28 @@ EOF
     extraPackages = swiftExtraPackages;
     inherit notices;
   };
+  # Desktop image layer: stacks Swift 5 runtime/overlays, HarfBuzz 15+ Slug,
+  # SIL OFL 1.1 EN/ZH/JA fonts, IOSurface, Suisei, Yozora, SkyLight,
+  # CoreGraphics, CoreText, AppKit, Minato compositor, and Mio MCP server
+  # without bloating the slim base darwin:26.5 image.
+  desktopExtraPackages = swiftExtraPackages ++ [
+    harfbuzzArm64Build
+    desktopFontsBuild
+    ioSurfaceArm64Build
+    suiseiArm64Build
+    yozoraArm64Build
+    skyLightArm64Build
+    coreGraphicsArm64Build
+    coreTextArm64Build
+    appKitArm64Build
+    minatoArm64Build
+    mioArm64Build
+  ];
+  desktopRootfs = pkgs.callPackage ./rootfs.nix {
+    baseSystem = containerBaseSystemArm64;
+    extraPackages = desktopExtraPackages;
+    inherit notices;
+  };
   mkDisk = rfs: pkgs.callPackage ./disk.nix {
     rootfs = rfs;
     kc = kcArm64ReleaseBuild;
@@ -185,6 +218,7 @@ EOF
   };
   disk = mkDisk rootfs;
   swiftDisk = mkDisk swiftRootfs;
+  desktopDisk = mkDisk desktopRootfs;
   image = pkgs.callPackage ./bake.nix {
     kc = kcArm64ReleaseBuild;
     inherit loader disk rootUUID created;
@@ -194,12 +228,21 @@ EOF
     disk = swiftDisk;
     inherit loader rootUUID created;
   };
+  desktopImage = pkgs.callPackage ./bake.nix {
+    kc = kcArm64ReleaseBuild;
+    disk = desktopDisk;
+    inherit loader rootUUID created;
+  };
   oci = pkgs.callPackage ./oci.nix { inherit image created revision; };
   swiftOci = pkgs.callPackage ./oci.nix { image = swiftImage; inherit created revision; };
+  desktopOci = pkgs.callPackage ./oci.nix { image = desktopImage; inherit created revision; };
 
 in
 {
-  inherit loader rootfs disk image oci swiftRootfs swiftDisk swiftImage swiftOci notices;
+  inherit loader rootfs disk image oci
+    swiftRootfs swiftDisk swiftImage swiftOci
+    desktopRootfs desktopDisk desktopImage desktopOci
+    notices;
   inherit (agent) agent;
   inherit (klBin) kl;
   inherit (sbomSet) sbom versionsJson;

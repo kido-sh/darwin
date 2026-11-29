@@ -7,6 +7,7 @@
  * CAMetalLayer subviews + Automatic Hub-and-Spoke Suisei Semantic IR.
  */
 #import "KidoAppKitInternal.h"
+#include "../Yozora/yozora_shm_surface.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -125,6 +126,9 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     id<MTLTexture> _backingTex[kAkBackBufCnt];
     id<MTLTexture> _cgUploadTex;
     KidoIOSurfaceRef _ioSurf[kAkBackBufCnt];
+    id<MTLBuffer> _shmReadBuf[kAkBackBufCnt];
+    yz_shm_surf_writer_t _shmWriter[kAkBackBufCnt];
+    BOOL _useShmFallback;
     uint8_t _backingTokens[kAkBackBufCnt][YZ_TOKEN_LEN];
     BOOL _backingHasToken[kAkBackBufCnt];
     uint32_t _backingPxFmt[kAkBackBufCnt];
@@ -193,8 +197,21 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         _scale120 = KidoSkyLightGetScale120(_cid);
         if (_scale120 == 0u) _scale120 = YZ_SCALE_1X;
 
-        /* Convert AppKit bottom-left frame -> SkyLight/Yozora top-left bounds. */
+        /* Convert AppKit bottom-left frame -> SkyLight/Yozora top-left bounds.
+         * Constrain initial off-screen window frames (e.g. nibs authored on
+         * larger monitors) onto the visible display area, matching macOS
+         * NSWindow constrainFrameRect:toScreen: behavior. */
         CGRect disp = CGDisplayBounds(CGMainDisplayID());
+        if (_yozoraRole != YZ_WIN_STATUS_ITEM &&
+            disp.size.width > 0.0 && disp.size.height > 26.0) {
+            CGFloat visH = disp.size.height - 26.0;
+            if (_frame.origin.x < 0.0 || _frame.origin.x + _frame.size.width > disp.size.width) {
+                _frame.origin.x = floor(fmax(0.0, (disp.size.width - _frame.size.width) * 0.5));
+            }
+            if (_frame.origin.y < 0.0 || _frame.origin.y + _frame.size.height > visH) {
+                _frame.origin.y = floor(fmax(0.0, (visH - _frame.size.height) * 0.5));
+            }
+        }
         CGFloat slY = disp.size.height - (_frame.origin.y + _frame.size.height);
         if (slY < 26.0) slY = 26.0;
         CGRect shapeRect = CGRectMake(0.0, 0.0, _frame.size.width, _frame.size.height);
@@ -245,6 +262,8 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     }
     if (_cgCtx) CGContextRelease(_cgCtx);
     for (uint32_t i = 0u; i < kAkBackBufCnt; i++) {
+        yz_shm_writer_destroy(&_shmWriter[i]);
+        KAK_RELEASE(_shmReadBuf[i]);
         if (_ioSurf[i]) KidoIOSurfaceRelease(_ioSurf[i]);
         KAK_RELEASE(_slotInFlightCB[i]);
         KAK_RELEASE(_backingTex[i]);
@@ -458,6 +477,9 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     _cgCtx = CGBitmapContextCreate(NULL, _physW, _physH, 8u, _physW * 4u, cs, binfo);
     CGColorSpaceRelease(cs);
 
+    _useShmFallback = NO;
+    uint32_t shmBpr = ((_physW * 4u) + 255u) & ~255u;
+
     if (_mtlDevice) {
         KAK_RELEASE(_cgUploadTex);
         MTLTextureDescriptor *ud = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
@@ -484,6 +506,9 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
                 KAK_RELEASE(_slotInFlightCB[i]);
                 _slotInFlightCB[i] = nil;
             }
+            yz_shm_writer_destroy(&_shmWriter[i]);
+            KAK_RELEASE(_shmReadBuf[i]);
+            _shmReadBuf[i] = nil;
             KAK_RELEASE(_backingTex[i]);
             _backingTex[i] = [_mtlDevice newTextureWithDescriptor:bd];
             if (_ioSurf[i]) {
@@ -509,12 +534,40 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
                     _backingHasToken[i] = YES;
                 }
             }
+            if (!_backingHasToken[i] && _backingTex[i] && !canIOSurf) {
+                _shmReadBuf[i] = [_mtlDevice newBufferWithLength:(NSUInteger)shmBpr * (NSUInteger)_physH
+                                                         options:MTLResourceStorageModeShared];
+                if (_shmReadBuf[i] &&
+                    yz_shm_writer_create(&_shmWriter[i], _physW, _physH, shmBpr, 0x42475241u)) {
+                    memcpy(_backingTokens[i], _shmWriter[i].token, YZ_TOKEN_LEN);
+                    _backingPxFmt[i] = 0x42475241u;
+                    _backingBPR[i] = shmBpr;
+                    _backingHasToken[i] = YES;
+                    _useShmFallback = YES;
+                }
+            }
         }
         _backingSlot = 0u;
         if (_backingHasToken[0]) {
             CGSBindSurface(_cid, _cgsWinID, _cgsSurfID, _physW, _physH,
                            _backingPxFmt[0], _backingBPR[0], _scale120, _backingTokens[0]);
         }
+    } else {
+        for (uint32_t i = 0u; i < kAkBackBufCnt; i++) {
+            yz_shm_writer_destroy(&_shmWriter[i]);
+            _backingHasToken[i] = NO;
+            _slotUIEpoch[i] = 0ULL;
+        }
+        if (yz_shm_writer_create(&_shmWriter[0], _physW, _physH, _physW * 4u, 0x42475241u)) {
+            memcpy(_backingTokens[0], _shmWriter[0].token, YZ_TOKEN_LEN);
+            _backingPxFmt[0] = 0x42475241u;
+            _backingBPR[0] = _physW * 4u;
+            _backingHasToken[0] = YES;
+            _useShmFallback = YES;
+            CGSBindSurface(_cid, _cgsWinID, _cgsSurfID, _physW, _physH,
+                           _backingPxFmt[0], _backingBPR[0], _scale120, _backingTokens[0]);
+        }
+        _backingSlot = 0u;
     }
     _uiEpoch++;
     _needsComposite = YES;
@@ -904,12 +957,29 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         [enc endEncoding];
 
         uint64_t sigVal = 0ULL;
-        if (_presentEvent && [cb respondsToSelector:@selector(encodeSignalEvent:value:)]) {
-            sigVal = ++_presentSeq;
-            [cb encodeSignalEvent:_presentEvent value:sigVal];
+        if (_useShmFallback && _shmReadBuf[slot] && _shmWriter[slot].map) {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            [blit copyFromTexture:dstTex
+                      sourceSlice:0
+                      sourceLevel:0
+                     sourceOrigin:MTLOriginMake(0, 0, 0)
+                       sourceSize:MTLSizeMake(_physW, _physH, 1)
+                         toBuffer:_shmReadBuf[slot]
+                destinationOffset:0
+           destinationBytesPerRow:_backingBPR[slot]
+         destinationBytesPerImage:(NSUInteger)_backingBPR[slot] * (NSUInteger)_physH];
+            [blit endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            yz_shm_writer_publish(&_shmWriter[slot], [_shmReadBuf[slot] contents], _backingBPR[slot]);
+        } else {
+            if (_presentEvent && [cb respondsToSelector:@selector(encodeSignalEvent:value:)]) {
+                sigVal = ++_presentSeq;
+                [cb encodeSignalEvent:_presentEvent value:sigVal];
+            }
+            [cb commit];
+            _slotInFlightCB[slot] = KAK_RETAIN(cb);
         }
-        [cb commit];
-        _slotInFlightCB[slot] = KAK_RETAIN(cb);
 
         if (_backingHasToken[slot]) {
             KidoSkyLightBindSurfaceWithSync(_cid, _cgsWinID, _cgsSurfID, _physW, _physH,
@@ -919,6 +989,18 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         const CGRect *dmgPtr = (!needFullUI && !CGRectIsNull(dmgRect)) ? &dmgRect : NULL;
         CGSFlushSurface(_cid, _cgsWinID, _cgsSurfID, dmgPtr);
         _backingSlot = (_backingTex[1] != nil) ? (1u - slot) : 0u;
+    } else if (_useShmFallback && _shmWriter[0].map && _cgCtx) {
+        const void *px = CGBitmapContextGetData(_cgCtx);
+        uint32_t bpr = (uint32_t)CGBitmapContextGetBytesPerRow(_cgCtx);
+        if (px && bpr > 0u) {
+            yz_shm_writer_publish(&_shmWriter[0], px, bpr);
+            if (_backingHasToken[0]) {
+                KidoSkyLightBindSurfaceWithSync(_cid, _cgsWinID, _cgsSurfID, _physW, _physH,
+                                                _backingPxFmt[0], _backingBPR[0], _scale120,
+                                                _backingTokens[0], 0ULL, 0ULL);
+            }
+            CGSFlushSurface(_cid, _cgsWinID, _cgsSurfID, NULL);
+        }
     }
 }
 

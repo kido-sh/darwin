@@ -19,6 +19,7 @@
 #import "../KidoAppKitInternal.h"
 #import "../KidoAKNib.h"
 #import "../../Yozora/YozoraServer.h"
+#import "../../Yozora/yozora_shm_surface.h"
 #import "../../../Minato/MinatoState.h"
 #import "../../../Minato/MinatoRenderer.h"
 
@@ -1639,6 +1640,88 @@ static void test_nib_security_and_memory_safety(void)
     printf("PASS: NIBArchive, IOSurface, Minato, and control memory-safety regressions\n");
 }
 
+static void test_flipped_coords_popup_and_shm_surface(void)
+{
+    /* 1. Flipped view hierarchy coordinate conversion + NSClipView flippedness + hitTest. */
+    NSView *root = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 300.0, 200.0)];
+    NSScrollView *sv = [[NSScrollView alloc] initWithFrame:NSMakeRect(10.0, 20.0, 200.0, 150.0)];
+    NSTableView *tv = [[NSTableView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 200.0, 150.0)];
+    tv.rowHeight = 24.0;
+    tv.intercellSpacing = NSMakeSize(0.0, 2.0);
+    SynthTableDS *ds = [[SynthTableDS alloc] init];
+    ds.zones = @[ @"UTC", @"Asia/Tokyo", @"Europe/London" ];
+    [tv addTableColumn:T_AUTORELEASE([[NSTableColumn alloc] initWithIdentifier:@"col"])];
+    tv.dataSource = ds;
+    tv.delegate = ds;
+    sv.documentView = tv;
+    [root addSubview:sv];
+    [tv reloadData];
+
+    CHECK(sv.contentView.isFlipped == YES, "NSClipView adopts flippedness of NSTableView documentView");
+    CHECK(tv.subviews.count == 3u, "NSTableView populated 3 row cells");
+    NSView *row0 = tv.subviews[0];
+    NSRect row0InRoot = [row0 convertRect:row0.bounds toView:root];
+    /* ScrollView top in root is y = 20 + 150 = 170; row 0 (height 24) must lie at y = 146..170. */
+    CHECK(fabs(row0InRoot.origin.x - 10.0) < 0.5 && fabs(row0InRoot.origin.y - 146.0) < 0.5 &&
+              fabs(row0InRoot.size.height - 24.0) < 0.5,
+          "Flipped table row 0 converts to top of scroll view in unflipped root");
+
+    /* Round-trip convertPoint across flipped/unflipped boundaries. */
+    NSPoint localPt = NSMakePoint(15.0, 6.0);
+    NSPoint inRoot = [row0 convertPoint:localPt toView:root];
+    NSPoint back = [row0 convertPoint:inRoot fromView:root];
+    CHECK(fabs(back.x - localPt.x) < 0.01 && fabs(back.y - localPt.y) < 0.01,
+          "convertPoint toView/fromView exact inverse across flipped boundaries");
+
+    /* hitTest at top of scroll view (y = 158 in root) must hit row 0 (or its label). */
+    NSView *hit = [root hitTest:NSMakePoint(30.0, 158.0)];
+    CHECK(hit == row0 || hit.superview == row0, "hitTest hits flipped table row 0 at top of scroll view");
+
+    T_RELEASE(ds);
+    T_RELEASE(tv);
+    T_RELEASE(sv);
+    T_RELEASE(root);
+
+    /* 2. NSPopUpButton -setTitle: selects existing item and adds missing item. */
+    NSPopUpButton *pop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0.0, 0.0, 180.0, 26.0)];
+    [pop addItemsWithTitles:@[ @"Alpha", @"Beta", @"Gamma" ]];
+    [pop setTitle:@"Beta"];
+    CHECK(pop.indexOfSelectedItem == 1 && [pop.titleOfSelectedItem isEqualToString:@"Beta"],
+          "NSPopUpButton setTitle selects existing item");
+    [pop setTitle:@"Delta"];
+    CHECK(pop.indexOfSelectedItem == 3 && [pop.titleOfSelectedItem isEqualToString:@"Delta"],
+          "NSPopUpButton setTitle adds and selects unknown item");
+    T_RELEASE(pop);
+
+    /* 3. Yozora SHM surface transport writer/reader round-trip + invalid token rejection. */
+    yz_shm_surf_writer_t writer;
+    memset(&writer, 0, sizeof(writer));
+    writer.fd = -1;
+    CHECK(yz_shm_writer_create(&writer, 4u, 4u, 16u, 0u), "yz_shm_writer_create succeeded");
+    CHECK(yz_token_is_shm(writer.token), "SHM token carries KSHM prefix");
+    uint8_t srcPx[64];
+    for (uint32_t i = 0u; i < 64u; i++) srcPx[i] = (uint8_t)(i * 3u + 7u);
+    yz_shm_writer_publish(&writer, srcPx, 16u);
+
+    yz_shm_surf_reader_t reader;
+    memset(&reader, 0, sizeof(reader));
+    reader.fd = -1;
+    CHECK(yz_shm_reader_open(&reader, writer.token), "yz_shm_reader_open succeeded");
+    uint64_t seq = 0ULL;
+    const uint8_t *dstPx = yz_shm_reader_pixels(&reader, &seq);
+    CHECK(seq == 1ULL && dstPx != NULL && memcmp(dstPx, srcPx, 64u) == 0,
+          "yz_shm_reader_pixels matches published frame and sequence");
+    yz_shm_reader_close(&reader);
+    yz_shm_writer_destroy(&writer);
+
+    uint8_t badTok[YZ_TOKEN_LEN];
+    memset(badTok, 0x55, sizeof(badTok));
+    CHECK(!yz_token_is_shm(badTok) && !yz_shm_reader_open(&reader, badTok),
+          "Non-KSHM token rejected by yz_shm_reader_open");
+
+    printf("PASS: Flipped view coords + NSPopUpButton setTitle + Yozora SHM surface transport\n");
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -1672,6 +1755,7 @@ int main(int argc, char **argv)
         test_minato_statusbar_controls_and_metal_gpu();
         test_iosurface_values_and_purgeable();
         test_nib_security_and_memory_safety();
+        test_flipped_coords_popup_and_shm_surface();
         printf("ALL APPKIT NIB/STATUSBAR/CONTROLS TESTS PASSED (%d checks)\n", gPass);
     }
     return 0;

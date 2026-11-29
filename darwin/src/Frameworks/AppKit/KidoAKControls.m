@@ -429,7 +429,22 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
 - (void)syncDisplayedTitle
 {
     NSMenuItem *sel = [self selectedItem];
-    self.title = sel ? sel.title : @"";
+    [super setTitle:(sel ? sel.title : @"")];
+}
+
+- (void)setTitle:(NSString *)title
+{
+    if (!title) {
+        [super setTitle:@""];
+        return;
+    }
+    NSInteger idx = [_menu indexOfItemWithTitle:title];
+    if (idx >= 0) {
+        [self selectItemAtIndex:idx];
+    } else {
+        [self addItemWithTitle:title];
+        [self selectItemAtIndex:_menu.numberOfItems - 1];
+    }
 }
 
 - (NSMenu *)menu { return _menu; }
@@ -780,6 +795,7 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
     KAK_SUPER_DEALLOC();
 }
 
+- (BOOL)isFlipped { return _documentView ? [_documentView isFlipped] : NO; }
 - (NSView *)documentView { return _documentView; }
 
 - (void)setDocumentView:(NSView *)documentView
@@ -1378,8 +1394,8 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
 {
     if (!self.isEnabled || !event) return;
     NSPoint local = [self convertPoint:event.locationInWindow fromView:nil];
-    /* Note: convertPoint returns bottom-left coords; flip Y since NSTableView isFlipped. */
-    CGFloat y = self.bounds.size.height - local.y;
+    /* convertPoint:fromView: already returns top-down Y for isFlipped == YES. */
+    CGFloat y = local.y;
     CGFloat step = _rowHeight + _intercellSpacing.height;
     NSInteger row = -1;
     if (isfinite((double)y) && isfinite((double)step) && step > 0.0) {
