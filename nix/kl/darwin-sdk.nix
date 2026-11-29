@@ -166,9 +166,9 @@ stdenvNoCC.mkDerivation {
     done
     cp "${./darwin-sdk}/Accelerate/bnns.h" "$acc_fw/Frameworks/vecLib.framework/Headers/BNNS/bnns.h"
 
-    #    - QuartzCore.framework (clean-room Apache-2.0 headers: CABase, CALayer, CAMetalLayer)
+    #    - QuartzCore.framework (clean-room Apache-2.0 headers: CABase, CALayer, CAShapeLayer, CAMetalLayer)
     mkdir -p "$SDK_ROOT/System/Library/Frameworks/QuartzCore.framework/Headers"
-    for h in QuartzCore.h CABase.h CALayer.h CAMetalLayer.h; do
+    for h in QuartzCore.h CABase.h CALayer.h CAShapeLayer.h CAMetalLayer.h; do
       cp "${./darwin-sdk}/QuartzCore/$h" "$SDK_ROOT/System/Library/Frameworks/QuartzCore.framework/Headers/$h"
     done
 

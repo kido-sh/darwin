@@ -45,6 +45,7 @@
 #include "ImageLoaderMachOCompressed.h"
 #include "Closure.h"
 #include "Array.h"
+#include "../../pd_lazy_bind_validate.h"
 
 #ifndef BIND_SUBOPCODE_THREADED_SET_JOP
    #define BIND_SUBOPCODE_THREADED_SET_JOP								0x0F
@@ -958,9 +959,26 @@ void ImageLoaderMachOCompressed::doBind(const LinkContext& context, bool forceLa
 		#endif
 
 			// if this image is in the shared cache, but depends on something no longer in the shared cache,
-			// there is no way to reset the lazy pointers, so force bind them now
-			if ( forceLazysBound || fInSharedCache )
+			// there is no way to reset the lazy pointers, so force bind them now.
+			// For LC_DYLD_INFO_ONLY images, eagerly resolve lazy binds at load time as well to avoid
+			// first-call lazy-stub overhead while keeping optional unresolved symbols on their stub.
+			if ( forceLazysBound || fInSharedCache ) {
 				this->doBindJustLazies(context, patcher);
+			} else if ( fDyldInfo->lazy_bind_size != 0 ) {
+				this->eachLazyBind(context, ^(const LinkContext& ctx, ImageLoaderMachOCompressed* image,
+											  uintptr_t addr, uint8_t type, const char* symbolName,
+											  uint8_t symbolFlags, intptr_t addend, long libraryOrdinal,
+											  ExtraBindData *extraBindData,
+											  const char* msg, LastLookup* last, bool runResolver) {
+					try {
+						return ImageLoaderMachOCompressed::bindAt(ctx, image, addr, type, symbolName, symbolFlags,
+																  addend, libraryOrdinal, extraBindData,
+																  msg, *patcherPtr, last, runResolver);
+					} catch (const char*) {
+						return (uintptr_t)0;
+					}
+				});
+			}
 
 			// this image is in cache, but something below it is not.  If
 			// this image has lazy pointer to a resolver function, then
@@ -1465,6 +1483,8 @@ void ImageLoaderMachOCompressed::eachBind(const LinkContext& context, bind_handl
 
 void ImageLoaderMachOCompressed::eachLazyBind(const LinkContext& context, bind_handler handler)
 {
+	if ( (fDyldInfo == nullptr) || (fDyldInfo->lazy_bind_size == 0) )
+		return;
 	try {
 		uint8_t type = BIND_TYPE_POINTER;
 		int segmentIndex = -1;
@@ -1506,8 +1526,10 @@ void ImageLoaderMachOCompressed::eachLazyBind(const LinkContext& context, bind_h
 				case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
 					symbolName = (char*)p;
 					symboFlags = immediate;
-					while (*p != '\0')
+					while ( (p < end) && (*p != '\0') )
 						++p;
+					if ( p >= end )
+						dyld::throwf("malformed lazy bind info: unterminated symbol name");
 					++p;
 					break;
 				case BIND_OPCODE_SET_TYPE_IMM:
@@ -1518,13 +1540,13 @@ void ImageLoaderMachOCompressed::eachLazyBind(const LinkContext& context, bind_h
 					break;
 				case BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
 					segmentIndex = immediate;
-					if ( (segmentIndex >= fSegmentsCount) || (segmentIndex < 0) )
+					if ( (segmentIndex >= (int)fSegmentsCount) || (segmentIndex < 0) )
 						dyld::throwf("BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB has segment %d which is out of range (0..%d)",
 								segmentIndex, fSegmentsCount-1);
 					if ( !segWriteable(segmentIndex) )
 						dyld::throwf("BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB has segment %d which is not writable", segmentIndex);
 					segOffset = read_uleb128(p, end);
-					if ( segOffset > segSize(segmentIndex) )
+					if ( !pd_lazy_target_valid(true, segSize(segmentIndex), segOffset) )
 						dyld::throwf("BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB has offset 0x%08lX beyond segment size (0x%08lX)", segOffset, segSize(segmentIndex));
 					segmentStartAddress = segActualLoadAddress(segmentIndex);
 					segmentEndAddress = segActualEndAddress(segmentIndex);
@@ -1536,9 +1558,11 @@ void ImageLoaderMachOCompressed::eachLazyBind(const LinkContext& context, bind_h
 				case BIND_OPCODE_DO_BIND:
 					if ( segmentIndex == -1 )
 						dyld::throwf("BIND_OPCODE_DO_BIND missing preceding BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB");
-					if ( (address < segmentStartAddress) || (address >= segmentEndAddress) )
+					if ( type != BIND_TYPE_POINTER )
+						dyld::throwf("bad lazy bind type %d", type);
+					if ( !pd_lazy_addr_valid(segWriteable(segmentIndex), segmentStartAddress, segmentEndAddress, address) )
 						throwBadBindingAddress(address, segmentEndAddress, segmentIndex, start, end, p);
-					if ( symbolName  == NULL )
+					if ( symbolName == NULL )
 						dyld::throwf("BIND_OPCODE_DO_BIND missing preceding BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM");
                     handler(context, this, address, type, symbolName, symboFlags, addend, libraryOrdinal,
                                      NULL, "forced lazy ", NULL, false);
@@ -1548,7 +1572,7 @@ void ImageLoaderMachOCompressed::eachLazyBind(const LinkContext& context, bind_h
 				case BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED:
 				case BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB:
 				default:
-					dyld::throwf("bad lazy bind opcode %d", *p);
+					dyld::throwf("bad lazy bind opcode %d", opcode);
 			}
 		}
 	}  
@@ -1652,25 +1676,31 @@ uintptr_t ImageLoaderMachOCompressed::doBindFastLazySymbol(uint32_t lazyBindingI
 
 	DyldSharedCache::DataConstLazyScopedWriter patcher(context.dyldCache, mach_task_self(), context.verboseMapping ? &dyld::log : nullptr);
 	
+	if ( (fDyldInfo == nullptr) || (fDyldInfo->lazy_bind_size == 0) )
+		dyld::throwf("missing lazy bind info");
+
 	const uint8_t* const start = fLinkEditBase + fDyldInfo->lazy_bind_off;
 	const uint8_t* const end = &start[fDyldInfo->lazy_bind_size];
-	uint8_t segIndex;
-	uintptr_t segOffset;
-	int libraryOrdinal;
-	const char* symbolName;
-	bool doneAfterBind;
-	uintptr_t result;
+	uint8_t segIndex = 0;
+	uintptr_t segOffset = 0;
+	int libraryOrdinal = 0;
+	const char* symbolName = NULL;
+	uint8_t symbolFlags = 0;
+	bool doneAfterBind = true;
+	uintptr_t result = 0;
 	do {
-		if ( ! getLazyBindingInfo(lazyBindingInfoOffset, start, end, &segIndex, &segOffset, &libraryOrdinal, &symbolName, &doneAfterBind) )
+		if ( ! getLazyBindingInfo(lazyBindingInfoOffset, start, end, &segIndex, &segOffset, &libraryOrdinal, &symbolName, &doneAfterBind, &symbolFlags) )
 			dyld::throwf("bad lazy bind info");
 
 		if ( segIndex >= fSegmentsCount )
 			dyld::throwf("BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB has segment %d which is too large (0..%d)", 
 							segIndex, fSegmentsCount-1);
-		if ( segOffset > segSize(segIndex) )
+		if ( !segWriteable(segIndex) )
+			dyld::throwf("BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB targets non-writable segment %d", segIndex);
+		if ( !pd_lazy_target_valid(true, segSize(segIndex), segOffset) )
 			dyld::throwf("BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB has offset 0x%08lX beyond segment size (0x%08lX)", segOffset, segSize(segIndex));
 		uintptr_t address = segActualLoadAddress(segIndex) + segOffset;
-        result = bindAt(context, this, address, BIND_TYPE_POINTER, symbolName, 0, 0, libraryOrdinal,
+        result = bindAt(context, this, address, BIND_TYPE_POINTER, symbolName, symbolFlags, 0, libraryOrdinal,
                               NULL, "lazy ", patcher, NULL, true);
 		// <rdar://problem/24140465> Some old apps had multiple lazy symbols bound at once
 	} while (!doneAfterBind && !context.strictMachORequired);

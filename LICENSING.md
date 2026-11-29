@@ -40,7 +40,7 @@ the release a directory came from and the other licenses its files carry.
 | `LICENSING.md`, `NOTICE`, `README.md`, `docs/**`, `scripts/**`, `test/**`, `flake.nix`, `flake.lock`, `.gitignore`, `.github/**` | `Apache-2.0` | kido |
 | `LICENSES/**` | | The license texts themselves |
 | `nix/**` | `BSD-2-Clause` | PureDarwin's Nix code as reorganized by kido. kido's new files carry an `Apache-2.0` SPDX line |
-| `nix/kl/**` | `Apache-2.0` | kido's kl system library recipes, base-image allowlist, and four-gate verifier |
+| `nix/kl/**` | `Apache-2.0` | kido's kl system library recipes, clean-room Swift 5 Darwin overlays, base-image allowlist, and four-gate verifier |
 | `nix/darwin/third-party/{curl,expat,harfbuzz,libbz2-dylib,libedit,libiconv,liblzma-dylib,libutil,ncurses-dylib,nghttp2,sqlite}/**` | `Apache-2.0` | kido's recipes for macOS's libbz2, libcurl, libedit, libexpat, HarfBuzz 15+, libiconv, liblzma, libapple_nghttp2, libsqlite3, libutil and ncurses, their source pins, their export lists, taken from the macOS SDK's .tbd files, the ncurses ABI glue and the libraries' tests |
 | `nix/darwin/third-party/curl/*.patch` | `curl` | kido's change to curl 8.23.0's lib/vtls/openssl.c, under curl's license |
 | `nix/darwin/third-party/sqlite/*.patch` | `blessing` | kido's changes to SQLite 3.54.1's src/main.c and ext/fts3/fts3_tokenizer.c, under SQLite's blessing |
@@ -95,7 +95,7 @@ the release a directory came from and the other licenses its files carry.
 | `darwin/src/Frameworks/CoreFoundation/**` | `Apache-2.0 WITH Swift-exception` | swift-corelibs-foundation 5.0.3. PureDarwin's files are `BSD-2-Clause`, `MPL-2.0` or `MPL-2.0 OR BSD-2-Clause` |
 | `darwin/src/Frameworks/Foundation/**` | `MPL-2.0` | PureDarwin, under the directory's own LICENSE. Also `MPL-2.0 OR BSD-2-Clause`, `MIT` |
 | `darwin/src/Frameworks/Metal/**` | `Apache-2.0` | kido's open-source Metal.framework backed by virtio-metal |
-| `darwin/src/Frameworks/QuartzCore/**` | `Apache-2.0` | kido's clean-room QuartzCore.framework (CALayer, CAMetalLayer) |
+| `darwin/src/Frameworks/QuartzCore/**` | `Apache-2.0` | kido's clean-room QuartzCore.framework (CALayer, CAShapeLayer, CAMetalLayer) |
 | `darwin/src/Frameworks/IOSurface/**` | `Apache-2.0` | kido's clean-room IOSurface.framework with 128-bit VirtioMetal token sharing |
 | `darwin/src/Frameworks/Suisei/**` | `Apache-2.0` | kido's clean-room Suisei.framework Semantic UI IR and MCP YAML codec |
 | `darwin/src/Frameworks/Yozora/**` | `Apache-2.0` | kido's clean-room Yozora.framework open window and compositor protocol |

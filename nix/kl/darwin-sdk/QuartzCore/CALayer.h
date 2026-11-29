@@ -16,9 +16,14 @@
 + (instancetype)layer;
 @property CGRect frame;
 @property CGRect bounds;
+@property CGPoint position;
+@property CGPoint anchorPoint;
 @property CGFloat contentsScale;
+@property float opacity;
+@property CGFloat cornerRadius;
 @property (getter=isOpaque) BOOL opaque;
 @property (getter=isHidden) BOOL hidden;
+@property BOOL masksToBounds;
 @property (copy) NSString *name;
 @property (readonly) CALayer *superlayer;
 @property (copy) NSArray<CALayer *> *sublayers;
@@ -26,6 +31,7 @@
 - (void)addSublayer:(CALayer *)layer;
 - (void)removeFromSuperlayer;
 - (void)setNeedsDisplay;
+- (BOOL)needsDisplay;
 - (void)displayIfNeeded;
 @end
 

@@ -1938,6 +1938,8 @@ intptr_t ImageLoader::read_sleb128(const uint8_t*& p, const uint8_t* end)
 	do {
 		if (p == end)
 			throw "malformed sleb128";
+		if (bit >= 64)
+			throw "sleb128 too big";
 		byte = *p++;
 		result |= (((int64_t)(byte & 0x7f)) << bit);
 		bit += 7;

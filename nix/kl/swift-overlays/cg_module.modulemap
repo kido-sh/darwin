@@ -1,0 +1,4 @@
+module CoreGraphics [system] {
+  header "cg_overlay_shim.h"
+  export *
+}

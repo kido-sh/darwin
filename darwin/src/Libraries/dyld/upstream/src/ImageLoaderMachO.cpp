@@ -59,6 +59,7 @@
 #endif
 #include "Tracing.h"
 #include "dyld2.h"
+#include "../../pd_lazy_bind_validate.h"
 
 // <rdar://problem/8718137> use stack guard random value to add padding between dylibs
 extern "C" long __stack_chk_guard;
@@ -422,6 +423,14 @@ void ImageLoaderMachO::sniffLoadCommands(const macho_header* mh, const char* pat
 
 	uint32_t  linkeditFileOffsetStart = (uint32_t)linkeditSegCmd->fileoff;
 	uint32_t  linkeditFileOffsetEnd = (uint32_t)linkeditSegCmd->fileoff + (uint32_t)linkeditSegCmd->filesize;
+
+	if ( !inCache && (dyldInfoCmd != NULL) ) {
+		// Unconditionally validate lazy_bind_off/size against __LINKEDIT bounds
+		// even when strictMachORequired is false (pre-10.15 SDK Mach-Os).
+		if ( !pd_linkedit_range_valid(dyldInfoCmd->lazy_bind_off, dyldInfoCmd->lazy_bind_size,
+									  linkeditSegCmd->fileoff, linkeditSegCmd->filesize) )
+			throw "malformed mach-o image: dyld lazy bind info outside __LINKEDIT";
+	}
 
 	if ( !inCache && (dyldInfoCmd != NULL) && context.strictMachORequired ) {
 		// validate all LC_DYLD_INFO chunks fit in LINKEDIT and don't overlap
@@ -2916,63 +2925,22 @@ const char* ImageLoaderMachO::findClosestSymbol(const mach_header* mh, const voi
 }
 
 bool ImageLoaderMachO::getLazyBindingInfo(uint32_t& lazyBindingInfoOffset, const uint8_t* lazyInfoStart, const uint8_t* lazyInfoEnd,
-													uint8_t* segIndex, uintptr_t* segOffset, int* ordinal, const char** symbolName, bool* doneAfterBind)
+													uint8_t* segIndex, uintptr_t* segOffset, int* ordinal, const char** symbolName, bool* doneAfterBind,
+													uint8_t* symbolFlags)
 {
-	if ( lazyBindingInfoOffset > (lazyInfoEnd-lazyInfoStart) )
+	pd_lazy_bind_entry_t entry;
+	uint32_t off = lazyBindingInfoOffset;
+	if ( !pd_decode_lazy_bind_entry(&off, lazyInfoStart, lazyInfoEnd, &entry) )
 		return false;
-	bool done = false;
-	const uint8_t* p = &lazyInfoStart[lazyBindingInfoOffset];
-	while ( !done && (p < lazyInfoEnd) ) {
-		uint8_t immediate = *p & BIND_IMMEDIATE_MASK;
-		uint8_t opcode = *p & BIND_OPCODE_MASK;
-		++p;
-		switch (opcode) {
-			case BIND_OPCODE_DONE:
-				*doneAfterBind = false;
-				return true;
-				break;
-			case BIND_OPCODE_SET_DYLIB_ORDINAL_IMM:
-				*ordinal = immediate;
-				break;
-			case BIND_OPCODE_SET_DYLIB_ORDINAL_ULEB:
-				*ordinal = (int)read_uleb128(p, lazyInfoEnd);
-				break;
-			case BIND_OPCODE_SET_DYLIB_SPECIAL_IMM:
-				// the special ordinals are negative numbers
-				if ( immediate == 0 )
-					*ordinal = 0;
-				else {
-					int8_t signExtended = BIND_OPCODE_MASK | immediate;
-					*ordinal = signExtended;
-				}
-				break;
-			case BIND_OPCODE_SET_SYMBOL_TRAILING_FLAGS_IMM:
-				*symbolName = (char*)p;
-				while (*p != '\0')
-					++p;
-				++p;
-				break;
-			case BIND_OPCODE_SET_TYPE_IMM:
-				break;
-			case BIND_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB:
-				*segIndex  = immediate;
-				*segOffset = read_uleb128(p, lazyInfoEnd);
-				break;
-			case BIND_OPCODE_DO_BIND:
-				*doneAfterBind = ((*p & BIND_OPCODE_MASK) == BIND_OPCODE_DONE);
-				lazyBindingInfoOffset += p - &lazyInfoStart[lazyBindingInfoOffset];
-				return true;
-				break;
-			case BIND_OPCODE_SET_ADDEND_SLEB:
-			case BIND_OPCODE_ADD_ADDR_ULEB:
-			case BIND_OPCODE_DO_BIND_ADD_ADDR_ULEB:
-			case BIND_OPCODE_DO_BIND_ADD_ADDR_IMM_SCALED:
-			case BIND_OPCODE_DO_BIND_ULEB_TIMES_SKIPPING_ULEB:
-			default:
-				return false;
-		}
-	}	
-	return false;
+	lazyBindingInfoOffset = off;
+	*segIndex = entry.segIndex;
+	*segOffset = entry.segOffset;
+	*ordinal = entry.ordinal;
+	*symbolName = entry.symName;
+	*doneAfterBind = entry.doneAfterBind;
+	if ( symbolFlags != NULL )
+		*symbolFlags = entry.symFlags;
+	return true;
 }
 
 const dyld_info_command* ImageLoaderMachO::findDyldInfoLoadCommand(const mach_header* mh)

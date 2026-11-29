@@ -17,6 +17,55 @@
 extern "C" {
 #endif
 
+#if !defined(CGPATH_H_) && !defined(_KIDO_CGPATH_TYPEDEF_)
+#define _KIDO_CGPATH_TYPEDEF_
+typedef const struct CGPath *CGPathRef;
+#endif
+
+#if !defined(CGCOLOR_H_) && !defined(_KIDO_CGCOLOR_TYPEDEF_)
+#define _KIDO_CGCOLOR_TYPEDEF_
+typedef struct CGColor *CGColorRef;
+#endif
+
+typedef NSString *CAShapeLayerFillRule;
+typedef NSString *CAShapeLayerLineCap;
+typedef NSString *CAShapeLayerLineJoin;
+
+KCA_EXPORT extern CAShapeLayerFillRule const kCAFillRuleNonZero;
+KCA_EXPORT extern CAShapeLayerFillRule const kCAFillRuleEvenOdd;
+KCA_EXPORT extern CAShapeLayerLineJoin const kCALineJoinMiter;
+KCA_EXPORT extern CAShapeLayerLineJoin const kCALineJoinRound;
+KCA_EXPORT extern CAShapeLayerLineJoin const kCALineJoinBevel;
+KCA_EXPORT extern CAShapeLayerLineCap const kCALineCapButt;
+KCA_EXPORT extern CAShapeLayerLineCap const kCALineCapRound;
+KCA_EXPORT extern CAShapeLayerLineCap const kCALineCapSquare;
+
+enum {
+    kKidoFillNonZero  = 0,
+    kKidoFillEvenOdd  = 1,
+    kKidoCapButt      = 0,
+    kKidoCapRound     = 1,
+    kKidoCapSquare    = 2,
+    kKidoJoinMiter    = 0,
+    kKidoJoinRound    = 1,
+    kKidoJoinBevel    = 2,
+};
+
+typedef struct {
+    CGPathRef path;
+    CGColorRef fillColor;
+    CGColorRef strokeColor;
+    CGFloat lineWidth;
+    CGFloat miterLimit;
+    CGFloat strokeStart;
+    CGFloat strokeEnd;
+    CGFloat lineDashPhase;
+    uint32_t fillRule;
+    uint32_t lineCap;
+    uint32_t lineJoin;
+    uint64_t geometryGen;
+} KidoCAShapeState;
+
 KCA_EXPORT CFTimeInterval CACurrentMediaTime(void);
 
 #ifdef __cplusplus
@@ -94,9 +143,16 @@ KCA_EXPORT
 @interface CALayer : NSObject {
     CGRect _frame;
     CGRect _bounds;
+    CGPoint _position;
+    CGPoint _anchorPoint;
     CGFloat _contentsScale;
+    float _opacity;
+    CGFloat _cornerRadius;
     BOOL _opaque;
     BOOL _hidden;
+    BOOL _masksToBounds;
+    BOOL _needsDisplay;
+    CGColorRef _backgroundColor;
     NSString *_name;
     CALayer *_superlayer;
     NSMutableArray *_sublayers;
@@ -105,9 +161,15 @@ KCA_EXPORT
 + (instancetype)layer;
 @property (nonatomic) CGRect frame;
 @property (nonatomic) CGRect bounds;
+@property (nonatomic) CGPoint position;
+@property (nonatomic) CGPoint anchorPoint;
 @property (nonatomic) CGFloat contentsScale;
+@property (nonatomic) float opacity;
+@property (nonatomic) CGFloat cornerRadius;
 @property (nonatomic, getter=isOpaque) BOOL opaque;
 @property (nonatomic, getter=isHidden) BOOL hidden;
+@property (nonatomic) BOOL masksToBounds;
+@property (nonatomic) CGColorRef backgroundColor;
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, readonly) CALayer *superlayer;
 @property (nonatomic, copy) NSArray *sublayers;
@@ -115,7 +177,44 @@ KCA_EXPORT
 - (void)addSublayer:(CALayer *)layer;
 - (void)removeFromSuperlayer;
 - (void)setNeedsDisplay;
+- (BOOL)needsDisplay;
 - (void)displayIfNeeded;
+@end
+
+KCA_EXPORT
+@interface CAShapeLayer : CALayer {
+    pthread_mutex_t _shapeLock;
+    CGPathRef _path;
+    CGColorRef _fillColor;
+    CGColorRef _strokeColor;
+    CGFloat _lineWidth;
+    CGFloat _miterLimit;
+    CAShapeLayerLineCap _lineCap;
+    CAShapeLayerLineJoin _lineJoin;
+    CAShapeLayerFillRule _fillRule;
+    CGFloat _strokeStart;
+    CGFloat _strokeEnd;
+    NSArray *_lineDashPattern;
+    CGFloat _lineDashPhase;
+    uint64_t _geometryGen;
+    BOOL _needsRasterize;
+}
+@property (nonatomic) CGPathRef path;
+@property (nonatomic) CGColorRef fillColor;
+@property (nonatomic) CGColorRef strokeColor;
+@property (nonatomic) CGFloat lineWidth;
+@property (nonatomic, copy) CAShapeLayerLineCap lineCap;
+@property (nonatomic, copy) CAShapeLayerLineJoin lineJoin;
+@property (nonatomic) CGFloat miterLimit;
+@property (nonatomic, copy) CAShapeLayerFillRule fillRule;
+@property (nonatomic) CGFloat strokeStart;
+@property (nonatomic) CGFloat strokeEnd;
+@property (nonatomic, copy) NSArray *lineDashPattern;
+@property (nonatomic) CGFloat lineDashPhase;
+- (void)kidoCopyShapeState:(KidoCAShapeState *)outState;
+- (uint64_t)kidoGeometryGeneration;
+- (BOOL)kidoNeedsRasterize;
+- (void)kidoClearNeedsRasterize;
 @end
 
 KCA_EXPORT
@@ -164,7 +263,7 @@ KCA_EXPORT
     int32_t _presented;
     int32_t _handlersFired;
     pthread_mutex_t _lock;
-    MTLDrawablePresentedHandler *_handlers;
+    MTLDrawablePresentedHandler __unsafe_unretained *_handlers;
     size_t _handlerCount;
     size_t _handlerCap;
 }

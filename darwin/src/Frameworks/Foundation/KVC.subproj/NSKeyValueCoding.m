@@ -23,6 +23,8 @@
 #include <ctype.h>
 #import <Foundation/NSNull.h>
 
+extern BOOL _pdKVOClassHasSwizzledSetter(Class cls, SEL setter);
+
 NSString *const NSUndefinedKeyException = @"NSUndefinedKeyException";
 
 /* Getter lookup order matches Apple's: -getKey, -key, -isKey, then the _key
@@ -206,19 +208,22 @@ static BOOL setThroughSetter(id self, SEL setter, id value, NSString *key) {
 
 - (void)setValue:(id)value forKey:(NSString *)key {
     const char *name = [key UTF8String];
-
-    /* No isa-swizzling here, so this is where automatic KVO notification
-     * happens: anything routed through KVC notifies its observers. */
-    BOOL notifies = [[self class] automaticallyNotifiesObserversForKey:key];
-    if (notifies) {
-        [self willChangeValueForKey:key];
-    }
     char buffer[256];
+    SEL setter = NULL;
 
-    snprintf(buffer, sizeof(buffer), "set%c%s:", toupper(name[0]), name + 1);
-    SEL setter = sel_getUid(buffer);
+    if (name != NULL && name[0] != '\0' && strlen(name) + 6 < sizeof(buffer)) {
+        snprintf(buffer, sizeof(buffer), "set%c%s:", toupper((unsigned char)name[0]), name + 1);
+        setter = sel_getUid(buffer);
+    }
 
-    if ([self respondsToSelector:setter]) {
+    if (setter != NULL && [self respondsToSelector:setter]) {
+        /* If KVO has isa-swizzled this setter, let the swizzled IMP emit
+         * willChange/didChange once rather than firing duplicate notifications. */
+        BOOL swizzled = _pdKVOClassHasSwizzledSetter(object_getClass(self), setter);
+        BOOL notifies = !swizzled && [[self class] automaticallyNotifiesObserversForKey:key];
+        if (notifies) {
+            [self willChangeValueForKey:key];
+        }
         if (!setThroughSetter(self, setter, value, key))
             ((void (*)(id, SEL, id))objc_msgSend)(self, setter, value);
         if (notifies) {
@@ -234,6 +239,10 @@ static BOOL setThroughSetter(id self, SEL setter, id value, NSString *key) {
             const char *type = ivar_getTypeEncoding(ivar);
 
             if (type != NULL && (type[0] == '@' || type[0] == '#')) {
+                BOOL notifies = [[self class] automaticallyNotifiesObserversForKey:key];
+                if (notifies) {
+                    [self willChangeValueForKey:key];
+                }
                 id existing = object_getIvar(self, ivar);
 
                 if (existing != value) {
@@ -247,9 +256,6 @@ static BOOL setThroughSetter(id self, SEL setter, id value, NSString *key) {
                 return;
             }
         }
-    }
-    if (notifies) {
-        [self didChangeValueForKey:key];
     }
     [self setValue:value forUndefinedKey:key];
 }

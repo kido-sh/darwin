@@ -26,6 +26,7 @@ typedef NS_ENUM(NSUInteger, NSDateFormatterStyle) {
     NSDateFormatterStyle _dateStyle;
     NSDateFormatterStyle _timeStyle;
     NSLocale *_locale;
+    NSTimeZone *_timeZone;
     void *_cfFormatter;
 }
 
@@ -40,6 +41,8 @@ typedef NS_ENUM(NSUInteger, NSDateFormatterStyle) {
 - (void)setTimeStyle:(NSDateFormatterStyle)style;
 - (NSLocale *)locale;
 - (void)setLocale:(NSLocale *)locale;
+- (NSTimeZone *)timeZone;
+- (void)setTimeZone:(NSTimeZone *)timeZone;
 
 - (NSString *)stringFromDate:(NSDate *)date;
 - (NSDate *)dateFromString:(NSString *)string;

@@ -10,7 +10,9 @@
 #import <Foundation/NSDate.h>
 #import <Foundation/NSString.h>
 #import <Foundation/NSLocale.h>
+#import <Foundation/NSTimeZone.h>
 #import <CoreFoundation/CFDateFormatter.h>
+#import <CoreFoundation/CFTimeZone.h>
 #include <time.h>
 #include <string.h>
 
@@ -23,6 +25,7 @@
     [self _invalidate];
     [_dateFormat release];
     [_locale release];
+    [_timeZone release];
     [super dealloc];
 }
 
@@ -33,7 +36,7 @@
     }
 }
 
-// built on first use and dropped whenever the format, styles or locale change
+// built on first use and dropped whenever the format, styles, locale or timeZone change
 - (CFDateFormatterRef)_formatter {
     CFLocaleRef locale;
 
@@ -47,8 +50,17 @@
     if (locale != NULL) {
         CFRelease(locale);
     }
-    if (_cfFormatter != NULL && _dateFormat != nil) {
-        CFDateFormatterSetFormat((CFDateFormatterRef)_cfFormatter, (CFStringRef)_dateFormat);
+    if (_cfFormatter != NULL) {
+        CFTimeZoneRef cfTz = (_timeZone != nil) ? (CFTimeZoneRef)[_timeZone _cfTimeZone] : CFTimeZoneCopyDefault();
+        if (cfTz != NULL) {
+            CFDateFormatterSetProperty((CFDateFormatterRef)_cfFormatter, kCFDateFormatterTimeZone, cfTz);
+            if (_timeZone == nil) {
+                CFRelease(cfTz);
+            }
+        }
+        if (_dateFormat != nil) {
+            CFDateFormatterSetFormat((CFDateFormatterRef)_cfFormatter, (CFStringRef)_dateFormat);
+        }
     }
     return (CFDateFormatterRef)_cfFormatter;
 }
@@ -111,6 +123,20 @@
     [self _invalidate];
 }
 
+- (NSTimeZone *)timeZone {
+    return _timeZone != nil ? _timeZone : [NSTimeZone defaultTimeZone];
+}
+
+- (void)setTimeZone:(NSTimeZone *)timeZone {
+    if (_timeZone == timeZone) {
+        return;
+    }
+    timeZone = [timeZone copy];
+    [_timeZone release];
+    _timeZone = timeZone;
+    [self _invalidate];
+}
+
 // the fallback's strftime patterns for the common ICU ones
 - (const char *)_strftimeFormat {
     if (_dateFormat != nil) {
@@ -146,8 +172,14 @@
     time_t seconds = (time_t)[date timeIntervalSince1970];
     struct tm broken;
     char buffer[128];
+    NSTimeZone *tz = [self timeZone];
 
-    if (localtime_r(&seconds, &broken) == NULL) {
+    if (tz != nil) {
+        seconds += (time_t)[tz secondsFromGMTForDate:date];
+        if (gmtime_r(&seconds, &broken) == NULL) {
+            return nil;
+        }
+    } else if (localtime_r(&seconds, &broken) == NULL) {
         return nil;
     }
     if (strftime(buffer, sizeof(buffer), [self _strftimeFormat], &broken) == 0) {

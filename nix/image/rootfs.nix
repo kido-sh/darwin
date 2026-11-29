@@ -5,6 +5,7 @@
 , baseSystem
 , extraPackages ? [ ]
 , iana-etc
+, tzdata
 , cacert
 # /usr/share/doc/kido: the source pointer and the license texts
 , notices
@@ -182,6 +183,16 @@ EOF
 
     cp ${iana-etc}/etc/services $staging/etc/services
     cp ${iana-etc}/etc/protocols $staging/etc/protocols
+
+    # IANA timezone database for POSIX tzset and CFTimeZone/NSTimeZone.
+    # CFTimeZone on macOS >= 10.13 resolves /var/db/timezone/zoneinfo/ and
+    # /etc/localtime -> /var/db/timezone/zoneinfo/<Zone>.
+    mkdir -p "$staging/usr/share/zoneinfo" "$staging/var/db/timezone"
+    cp -a "${tzdata}/share/zoneinfo/." "$staging/usr/share/zoneinfo/"
+    chmod -R u+rwX "$staging/usr/share/zoneinfo"
+    rm -rf "$staging/usr/share/zoneinfo/right" "$staging/usr/share/zoneinfo/posix"
+    ln -sfn /usr/share/zoneinfo "$staging/var/db/timezone/zoneinfo"
+    ln -sfn /var/db/timezone/zoneinfo/UTC "$staging/etc/localtime"
     cat > $staging/etc/hosts <<'EOF'
 127.0.0.1	localhost kido
 ::1		localhost kido

@@ -9,6 +9,7 @@
 
 #include <QuartzCore/CABase.h>
 #include <QuartzCore/CALayer.h>
+#include <QuartzCore/CAShapeLayer.h>
 #include <QuartzCore/CAMetalLayer.h>
 
 #endif /* _KIDO_QUARTZCORE_H_ */

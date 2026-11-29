@@ -22,6 +22,7 @@
 , libressl
 , cacert
 , iana-etc
+, tzdata
 , gnuEfiVersion
 , llvmVersion
 , xcselect
@@ -674,6 +675,15 @@ let
       downloadLocation = "https://www.iana.org/protocols";
       supplier = "Organization: IANA";
       where = "/etc/services, /etc/protocols";
+    }
+    {
+      name = "tzdata";
+      version = tzdata.version;
+      spdx = "LicenseRef-Public-Domain";
+      purpose = "FILE";
+      downloadLocation = "https://www.iana.org/time-zones";
+      supplier = "Organization: IANA";
+      where = "/usr/share/zoneinfo, /var/db/timezone/zoneinfo";
     }
     {
       name = "kido-agent";

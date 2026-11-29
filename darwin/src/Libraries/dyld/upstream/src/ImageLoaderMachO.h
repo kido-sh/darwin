@@ -130,7 +130,8 @@ public:
 	static const dyld_info_command*		findDyldInfoLoadCommand(const mach_header* mh);
 	static const char*					findClosestSymbol(const mach_header* mh, const void* addr, const void** closestAddr);
 	static bool							getLazyBindingInfo(uint32_t& lazyBindingInfoOffset, const uint8_t* lazyInfoStart, const uint8_t* lazyInfoEnd,
-														  uint8_t* segIndex, uintptr_t* segOffset, int* ordinal, const char** symbolName, bool* doneAfterBind);
+														  uint8_t* segIndex, uintptr_t* segOffset, int* ordinal, const char** symbolName, bool* doneAfterBind,
+														  uint8_t* symbolFlags = NULL);
 	static uintptr_t					segPreferredAddress(const mach_header* mh, unsigned segIndex);
 
     uintptr_t                           imageBaseAddress() const;

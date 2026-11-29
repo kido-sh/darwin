@@ -138,6 +138,29 @@ static NSTimeZone *_wrap(CFTimeZoneRef zone) {
     return [[self name] isEqualToString:[timeZone name]];
 }
 
+- (id)copyWithZone:(NSZone *)zone {
+    (void)zone;
+    return [self retain];
+}
+
+- (void *)_cfTimeZone {
+    return _cfTimeZone;
+}
+
+- (BOOL)isEqual:(id)other {
+    if (other == self) {
+        return YES;
+    }
+    if (![other isKindOfClass:[NSTimeZone class]]) {
+        return NO;
+    }
+    return [self isEqualToTimeZone:(NSTimeZone *)other];
+}
+
+- (NSUInteger)hash {
+    return [[self name] hash];
+}
+
 - (NSString *)description {
     return [self name];
 }

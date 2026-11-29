@@ -648,6 +648,7 @@ in
     kernelSource
     certificatesBundleBuild
     compatStubsArm64eBuild
+    coreFoundationArm64Build
     coreGraphicsArm64Build
     coreServicesArm64Build
     coreTextArm64Build

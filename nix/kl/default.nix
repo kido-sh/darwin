@@ -113,6 +113,14 @@ let
         libz = darwin.libzDylibArm64Build;
         zlibDev = pkgs.zlib.dev;
       };
+      swiftOverlays = pkgs.callPackage ./swift-overlays.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch swiftRuntime;
+        inherit (pkgs) llvmPackages_21 swiftPackages;
+        libSystem = darwin.libSystemArm64Build;
+        libobjc = darwin.libobjcArm64Build;
+        corefoundation = darwin.coreFoundationArm64Build;
+        foundation = darwin.foundationArm64Build;
+      };
       accelerate = pkgs.callPackage ./accelerate.nix {
         inherit darwinCrossToolchain nativeLd appleSdk arch;
         libSystem = darwin.libSystemArm64Build;
@@ -166,6 +174,7 @@ let
         libpam
         python3
         swiftRuntime
+        swiftOverlays
         accelerate
         darwinSdk
         standard
@@ -189,6 +198,7 @@ let
             libpam
             python3
             swiftRuntime
+            swiftOverlays
             accelerate
             darwinSdk
             standard
@@ -218,6 +228,7 @@ EOF
         libpam
         python3
         swiftRuntime
+        swiftOverlays
         accelerate
         darwinSdk
         standard

@@ -14,7 +14,7 @@
 
 @class NSString, NSArray, NSData, NSDictionary;
 
-@interface NSTimeZone : NSObject {
+@interface NSTimeZone : NSObject <NSCopying> {
     void *_cfTimeZone;
 }
 
@@ -39,6 +39,7 @@
 - (BOOL)isDaylightSavingTimeForDate:(NSDate *)date;
 - (NSTimeInterval)daylightSavingTimeOffsetForDate:(NSDate *)date;
 - (BOOL)isEqualToTimeZone:(NSTimeZone *)timeZone;
+- (void *)_cfTimeZone;
 
 @end
 

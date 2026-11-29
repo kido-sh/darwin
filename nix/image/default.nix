@@ -1,6 +1,6 @@
 # The container image: the arm64 base system without a console login, the frameworks command-line
 # tools link most, kido-agent, the release KC, and xnu-loader's arm64-virt EFI app on the ESP.
-{ toolchain, darwin, kido, revision, nixpkgsRev, lastModifiedDate }:
+{ toolchain, darwin, kl ? null, kido, revision, nixpkgsRev, lastModifiedDate }:
 
 let
   inherit (toolchain) pkgs;
@@ -142,23 +142,33 @@ EOF
   '';
   # the minimal release plus the frameworks command-line tools link most (adb: Security; curl:
   # SystemConfiguration; anything with gettext: CoreServices), for running macOS CLIs in a VM
+  baseExtraPackages = [
+    zshArm64Build iconvArm64eBuild toyboxArm64Build
+    securityArm64Build systemConfigurationNoConfigdArm64 coreServicesArm64Build compatStubsArm64eBuild metalArm64Build quartzCoreArm64Build
+    libzDylibArm64Build libbz2DylibArm64eBuild liblzmaDylibArm64eBuild libutilArm64eBuild
+    xcselectArm64eBuild swVersArm64Build
+    ncursesDylibArm64Build libeditArm64Build curlArm64Build
+    nghttp2Arm64eBuild expatArm64eBuild sqliteDylibArm64eBuild
+    certificatesBundleBuild containerLaunchdSettings klConfig
+    agent.root klBin.root
+    libresslArm64eBuild
+  ];
   rootfs = pkgs.callPackage ./rootfs.nix {
     baseSystem = containerBaseSystemArm64;
-    extraPackages = [
-      zshArm64Build iconvArm64eBuild toyboxArm64Build
-      securityArm64Build systemConfigurationNoConfigdArm64 coreServicesArm64Build compatStubsArm64eBuild metalArm64Build quartzCoreArm64Build
-      libzDylibArm64Build libbz2DylibArm64eBuild liblzmaDylibArm64eBuild libutilArm64eBuild
-      xcselectArm64eBuild swVersArm64Build
-      ncursesDylibArm64Build libeditArm64Build curlArm64Build
-      nghttp2Arm64eBuild expatArm64eBuild sqliteDylibArm64eBuild
-      certificatesBundleBuild containerLaunchdSettings klConfig
-      agent.root klBin.root
-      libresslArm64eBuild
-    ];
+    extraPackages = baseExtraPackages;
     inherit notices;
   };
-  disk = pkgs.callPackage ./disk.nix {
-    inherit rootfs;
+  # Swift 5 runtime/overlay image layer: adds Swift 5.10.1 stdlib and
+  # clean-room Darwin Swift overlays on top of the base rootfs.
+  swiftExtraPackages = baseExtraPackages
+    ++ pkgs.lib.optionals (kl != null) [ kl.arm64.swiftRuntime kl.arm64.swiftOverlays ];
+  swiftRootfs = pkgs.callPackage ./rootfs.nix {
+    baseSystem = containerBaseSystemArm64;
+    extraPackages = swiftExtraPackages;
+    inherit notices;
+  };
+  mkDisk = rfs: pkgs.callPackage ./disk.nix {
+    rootfs = rfs;
     kc = kcArm64ReleaseBuild;
     xnuLoader = xnuLoaderArm64;
     efiBinary = "BOOTAA64.EFI";
@@ -173,15 +183,23 @@ EOF
     espVolumeId = "ac6a907e";
     hashSeed = "27d20f07-54f7-5b53-a57d-35cb5beb21f3";
   };
+  disk = mkDisk rootfs;
+  swiftDisk = mkDisk swiftRootfs;
   image = pkgs.callPackage ./bake.nix {
     kc = kcArm64ReleaseBuild;
     inherit loader disk rootUUID created;
   };
+  swiftImage = pkgs.callPackage ./bake.nix {
+    kc = kcArm64ReleaseBuild;
+    disk = swiftDisk;
+    inherit loader rootUUID created;
+  };
   oci = pkgs.callPackage ./oci.nix { inherit image created revision; };
+  swiftOci = pkgs.callPackage ./oci.nix { image = swiftImage; inherit created revision; };
 
 in
 {
-  inherit loader rootfs disk image oci notices;
+  inherit loader rootfs disk image oci swiftRootfs swiftDisk swiftImage swiftOci notices;
   inherit (agent) agent;
   inherit (klBin) kl;
   inherit (sbomSet) sbom versionsJson;

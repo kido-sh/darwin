@@ -4,10 +4,20 @@
  */
 #import "KidoQuartzCoreInternal.h"
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+
+CAShapeLayerFillRule const kCAFillRuleNonZero = @"non-zero";
+CAShapeLayerFillRule const kCAFillRuleEvenOdd = @"even-odd";
+CAShapeLayerLineJoin const kCALineJoinMiter   = @"miter";
+CAShapeLayerLineJoin const kCALineJoinRound   = @"round";
+CAShapeLayerLineJoin const kCALineJoinBevel   = @"bevel";
+CAShapeLayerLineCap  const kCALineCapButt     = @"butt";
+CAShapeLayerLineCap  const kCALineCapRound    = @"round";
+CAShapeLayerLineCap  const kCALineCapSquare   = @"square";
 
 enum {
     kInitHandlerCap = 4,
@@ -20,6 +30,97 @@ enum {
 static const double kSecPerNs      = 1e-9;
 static const double kNsPerSec      = 1e9;
 static const double kScaleMilliDiv = 1000.0;
+static const CGFloat kDefLineWidth  = 1.0;
+static const CGFloat kDefMiterLimit = 10.0;
+static const CGFloat kDefAnchor     = 0.5;
+
+/* Optional runtime hooks into CoreGraphics (resolved lazily so QuartzCore stays
+ * decoupled from CoreGraphics at link time while supporting CGPath/CGColor). */
+typedef CGPathRef (*kca_path_copy_fn)(CGPathRef);
+typedef void (*kca_path_release_fn)(CGPathRef);
+typedef CGColorRef (*kca_color_retain_fn)(CGColorRef);
+typedef void (*kca_color_release_fn)(CGColorRef);
+typedef CGColorRef (*kca_color_rgb_fn)(CGFloat, CGFloat, CGFloat, CGFloat);
+
+typedef struct {
+    kca_path_copy_fn pathCopy;
+    kca_path_release_fn pathRelease;
+    kca_color_retain_fn colorRetain;
+    kca_color_release_fn colorRelease;
+    kca_color_rgb_fn colorCreateRGB;
+} kca_cg_hooks_t;
+
+static const kca_cg_hooks_t *
+kcaResolveCGHooks(void)
+{
+    static kca_cg_hooks_t sHooks;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        sHooks.pathCopy = (kca_path_copy_fn)dlsym(RTLD_DEFAULT, "CGPathCreateCopy");
+        sHooks.pathRelease = (kca_path_release_fn)dlsym(RTLD_DEFAULT, "CGPathRelease");
+        sHooks.colorRetain = (kca_color_retain_fn)dlsym(RTLD_DEFAULT, "CGColorRetain");
+        sHooks.colorRelease = (kca_color_release_fn)dlsym(RTLD_DEFAULT, "CGColorRelease");
+        sHooks.colorCreateRGB = (kca_color_rgb_fn)dlsym(RTLD_DEFAULT, "CGColorCreateGenericRGB");
+    });
+    return &sHooks;
+}
+
+static CGPathRef
+kcaCopyPath(CGPathRef path)
+{
+    if (!path)
+        return NULL;
+    const kca_cg_hooks_t *h = kcaResolveCGHooks();
+    if (h->pathCopy)
+        return h->pathCopy(path);
+    return (CGPathRef)CFRetain((CFTypeRef)path);
+}
+
+static void
+kcaReleasePath(CGPathRef path)
+{
+    if (!path)
+        return;
+    const kca_cg_hooks_t *h = kcaResolveCGHooks();
+    if (h->pathRelease) {
+        h->pathRelease(path);
+    } else {
+        CFRelease((CFTypeRef)path);
+    }
+}
+
+static CGColorRef
+kcaRetainColor(CGColorRef color)
+{
+    if (!color)
+        return NULL;
+    const kca_cg_hooks_t *h = kcaResolveCGHooks();
+    if (h->colorRetain)
+        return h->colorRetain(color);
+    return (CGColorRef)CFRetain((CFTypeRef)color);
+}
+
+static void
+kcaReleaseColor(CGColorRef color)
+{
+    if (!color)
+        return;
+    const kca_cg_hooks_t *h = kcaResolveCGHooks();
+    if (h->colorRelease) {
+        h->colorRelease(color);
+    } else {
+        CFRelease((CFTypeRef)color);
+    }
+}
+
+static CGColorRef
+kcaCreateDefaultBlackColor(void)
+{
+    const kca_cg_hooks_t *h = kcaResolveCGHooks();
+    if (h->colorCreateRGB)
+        return h->colorCreateRGB(0.0, 0.0, 0.0, 1.0);
+    return NULL;
+}
 
 /* --- CACurrentMediaTime --- */
 
@@ -58,9 +159,18 @@ CACurrentMediaTime(void)
         _frame.size.width = 0.0;
         _frame.size.height = 0.0;
         _bounds = _frame;
+        _position.x = 0.0;
+        _position.y = 0.0;
+        _anchorPoint.x = kDefAnchor;
+        _anchorPoint.y = kDefAnchor;
         _contentsScale = 1.0;
+        _opacity = 1.0f;
+        _cornerRadius = 0.0;
         _opaque = NO;
         _hidden = NO;
+        _masksToBounds = NO;
+        _needsDisplay = NO;
+        _backgroundColor = NULL;
     }
     return self;
 }
@@ -75,6 +185,8 @@ CACurrentMediaTime(void)
     }
     [_sublayers release];
     [_name release];
+    kcaReleaseColor(_backgroundColor);
+    _backgroundColor = NULL;
     [super dealloc];
 }
 
@@ -83,6 +195,8 @@ CACurrentMediaTime(void)
 {
     _frame = frame;
     _bounds.size = frame.size;
+    _position.x = frame.origin.x + frame.size.width * _anchorPoint.x;
+    _position.y = frame.origin.y + frame.size.height * _anchorPoint.y;
 }
 
 - (CGRect)bounds { return _bounds; }
@@ -92,6 +206,17 @@ CACurrentMediaTime(void)
     _frame.size = bounds.size;
 }
 
+- (CGPoint)position { return _position; }
+- (void)setPosition:(CGPoint)position
+{
+    _position = position;
+    _frame.origin.x = position.x - _frame.size.width * _anchorPoint.x;
+    _frame.origin.y = position.y - _frame.size.height * _anchorPoint.y;
+}
+
+- (CGPoint)anchorPoint { return _anchorPoint; }
+- (void)setAnchorPoint:(CGPoint)anchorPoint { _anchorPoint = anchorPoint; }
+
 - (CGFloat)contentsScale { return _contentsScale; }
 - (void)setContentsScale:(CGFloat)contentsScale
 {
@@ -99,11 +224,30 @@ CACurrentMediaTime(void)
         _contentsScale = contentsScale;
 }
 
+- (float)opacity { return _opacity; }
+- (void)setOpacity:(float)opacity { _opacity = opacity; }
+
+- (CGFloat)cornerRadius { return _cornerRadius; }
+- (void)setCornerRadius:(CGFloat)cornerRadius { _cornerRadius = cornerRadius; }
+
 - (BOOL)isOpaque { return _opaque; }
 - (void)setOpaque:(BOOL)opaque { _opaque = opaque; }
 
 - (BOOL)isHidden { return _hidden; }
 - (void)setHidden:(BOOL)hidden { _hidden = hidden; }
+
+- (BOOL)masksToBounds { return _masksToBounds; }
+- (void)setMasksToBounds:(BOOL)masksToBounds { _masksToBounds = masksToBounds; }
+
+- (CGColorRef)backgroundColor { return _backgroundColor; }
+- (void)setBackgroundColor:(CGColorRef)backgroundColor
+{
+    if (_backgroundColor != backgroundColor) {
+        CGColorRef retained = kcaRetainColor(backgroundColor);
+        kcaReleaseColor(_backgroundColor);
+        _backgroundColor = retained;
+    }
+}
 
 - (NSString *)name { return _name; }
 - (void)setName:(NSString *)name
@@ -172,8 +316,368 @@ CACurrentMediaTime(void)
     [self release];
 }
 
-- (void)setNeedsDisplay {}
-- (void)displayIfNeeded {}
+- (void)setNeedsDisplay { _needsDisplay = YES; }
+- (BOOL)needsDisplay { return _needsDisplay; }
+- (void)displayIfNeeded { _needsDisplay = NO; }
+
+@end
+
+/* --- CAShapeLayer --- */
+
+static uint32_t
+kcaEncodeFillRule(CAShapeLayerFillRule rule)
+{
+    if (rule && [rule isEqualToString:kCAFillRuleEvenOdd])
+        return kKidoFillEvenOdd;
+    return kKidoFillNonZero;
+}
+
+static uint32_t
+kcaEncodeLineCap(CAShapeLayerLineCap cap)
+{
+    if (cap && [cap isEqualToString:kCALineCapRound])
+        return kKidoCapRound;
+    if (cap && [cap isEqualToString:kCALineCapSquare])
+        return kKidoCapSquare;
+    return kKidoCapButt;
+}
+
+static uint32_t
+kcaEncodeLineJoin(CAShapeLayerLineJoin join)
+{
+    if (join && [join isEqualToString:kCALineJoinRound])
+        return kKidoJoinRound;
+    if (join && [join isEqualToString:kCALineJoinBevel])
+        return kKidoJoinBevel;
+    return kKidoJoinMiter;
+}
+
+@implementation CAShapeLayer
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        pthread_mutex_init(&_shapeLock, NULL);
+        _path = NULL;
+        _fillColor = kcaCreateDefaultBlackColor();
+        _strokeColor = NULL;
+        _lineWidth = kDefLineWidth;
+        _miterLimit = kDefMiterLimit;
+        _lineCap = [kCALineCapButt copy];
+        _lineJoin = [kCALineJoinMiter copy];
+        _fillRule = [kCAFillRuleNonZero copy];
+        _strokeStart = 0.0;
+        _strokeEnd = 1.0;
+        _lineDashPattern = nil;
+        _lineDashPhase = 0.0;
+        _geometryGen = 1;
+        _needsRasterize = YES;
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    kcaReleasePath(_path);
+    _path = NULL;
+    kcaReleaseColor(_fillColor);
+    _fillColor = NULL;
+    kcaReleaseColor(_strokeColor);
+    _strokeColor = NULL;
+    [_lineCap release];
+    [_lineJoin release];
+    [_fillRule release];
+    [_lineDashPattern release];
+    pthread_mutex_destroy(&_shapeLock);
+    [super dealloc];
+}
+
+- (void)setNeedsDisplay
+{
+    [super setNeedsDisplay];
+    pthread_mutex_lock(&_shapeLock);
+    _needsRasterize = YES;
+    pthread_mutex_unlock(&_shapeLock);
+}
+
+- (CGPathRef)path
+{
+    pthread_mutex_lock(&_shapeLock);
+    CGPathRef p = _path;
+    pthread_mutex_unlock(&_shapeLock);
+    return p;
+}
+
+- (void)setPath:(CGPathRef)path
+{
+    CGPathRef copied = kcaCopyPath(path);
+    pthread_mutex_lock(&_shapeLock);
+    CGPathRef old = _path;
+    _path = copied;
+    _geometryGen++;
+    _needsRasterize = YES;
+    pthread_mutex_unlock(&_shapeLock);
+    kcaReleasePath(old);
+}
+
+- (CGColorRef)fillColor
+{
+    pthread_mutex_lock(&_shapeLock);
+    CGColorRef c = _fillColor;
+    pthread_mutex_unlock(&_shapeLock);
+    return c;
+}
+
+- (void)setFillColor:(CGColorRef)fillColor
+{
+    CGColorRef retained = kcaRetainColor(fillColor);
+    pthread_mutex_lock(&_shapeLock);
+    CGColorRef old = _fillColor;
+    _fillColor = retained;
+    _geometryGen++;
+    _needsRasterize = YES;
+    pthread_mutex_unlock(&_shapeLock);
+    kcaReleaseColor(old);
+}
+
+- (CGColorRef)strokeColor
+{
+    pthread_mutex_lock(&_shapeLock);
+    CGColorRef c = _strokeColor;
+    pthread_mutex_unlock(&_shapeLock);
+    return c;
+}
+
+- (void)setStrokeColor:(CGColorRef)strokeColor
+{
+    CGColorRef retained = kcaRetainColor(strokeColor);
+    pthread_mutex_lock(&_shapeLock);
+    CGColorRef old = _strokeColor;
+    _strokeColor = retained;
+    _geometryGen++;
+    _needsRasterize = YES;
+    pthread_mutex_unlock(&_shapeLock);
+    kcaReleaseColor(old);
+}
+
+- (CGFloat)lineWidth
+{
+    pthread_mutex_lock(&_shapeLock);
+    CGFloat w = _lineWidth;
+    pthread_mutex_unlock(&_shapeLock);
+    return w;
+}
+
+- (void)setLineWidth:(CGFloat)lineWidth
+{
+    pthread_mutex_lock(&_shapeLock);
+    if (_lineWidth != lineWidth) {
+        _lineWidth = lineWidth;
+        _geometryGen++;
+        _needsRasterize = YES;
+    }
+    pthread_mutex_unlock(&_shapeLock);
+}
+
+- (CAShapeLayerLineCap)lineCap
+{
+    pthread_mutex_lock(&_shapeLock);
+    CAShapeLayerLineCap v = [[_lineCap retain] autorelease];
+    pthread_mutex_unlock(&_shapeLock);
+    return v;
+}
+
+- (void)setLineCap:(CAShapeLayerLineCap)lineCap
+{
+    CAShapeLayerLineCap copied = [(lineCap ? lineCap : kCALineCapButt) copy];
+    pthread_mutex_lock(&_shapeLock);
+    CAShapeLayerLineCap old = _lineCap;
+    _lineCap = copied;
+    _geometryGen++;
+    _needsRasterize = YES;
+    pthread_mutex_unlock(&_shapeLock);
+    [old release];
+}
+
+- (CAShapeLayerLineJoin)lineJoin
+{
+    pthread_mutex_lock(&_shapeLock);
+    CAShapeLayerLineJoin v = [[_lineJoin retain] autorelease];
+    pthread_mutex_unlock(&_shapeLock);
+    return v;
+}
+
+- (void)setLineJoin:(CAShapeLayerLineJoin)lineJoin
+{
+    CAShapeLayerLineJoin copied = [(lineJoin ? lineJoin : kCALineJoinMiter) copy];
+    pthread_mutex_lock(&_shapeLock);
+    CAShapeLayerLineJoin old = _lineJoin;
+    _lineJoin = copied;
+    _geometryGen++;
+    _needsRasterize = YES;
+    pthread_mutex_unlock(&_shapeLock);
+    [old release];
+}
+
+- (CGFloat)miterLimit
+{
+    pthread_mutex_lock(&_shapeLock);
+    CGFloat m = _miterLimit;
+    pthread_mutex_unlock(&_shapeLock);
+    return m;
+}
+
+- (void)setMiterLimit:(CGFloat)miterLimit
+{
+    pthread_mutex_lock(&_shapeLock);
+    if (_miterLimit != miterLimit) {
+        _miterLimit = miterLimit;
+        _geometryGen++;
+        _needsRasterize = YES;
+    }
+    pthread_mutex_unlock(&_shapeLock);
+}
+
+- (CAShapeLayerFillRule)fillRule
+{
+    pthread_mutex_lock(&_shapeLock);
+    CAShapeLayerFillRule v = [[_fillRule retain] autorelease];
+    pthread_mutex_unlock(&_shapeLock);
+    return v;
+}
+
+- (void)setFillRule:(CAShapeLayerFillRule)fillRule
+{
+    CAShapeLayerFillRule copied = [(fillRule ? fillRule : kCAFillRuleNonZero) copy];
+    pthread_mutex_lock(&_shapeLock);
+    CAShapeLayerFillRule old = _fillRule;
+    _fillRule = copied;
+    _geometryGen++;
+    _needsRasterize = YES;
+    pthread_mutex_unlock(&_shapeLock);
+    [old release];
+}
+
+- (CGFloat)strokeStart
+{
+    pthread_mutex_lock(&_shapeLock);
+    CGFloat v = _strokeStart;
+    pthread_mutex_unlock(&_shapeLock);
+    return v;
+}
+
+- (void)setStrokeStart:(CGFloat)strokeStart
+{
+    pthread_mutex_lock(&_shapeLock);
+    if (_strokeStart != strokeStart) {
+        _strokeStart = strokeStart;
+        _geometryGen++;
+        _needsRasterize = YES;
+    }
+    pthread_mutex_unlock(&_shapeLock);
+}
+
+- (CGFloat)strokeEnd
+{
+    pthread_mutex_lock(&_shapeLock);
+    CGFloat v = _strokeEnd;
+    pthread_mutex_unlock(&_shapeLock);
+    return v;
+}
+
+- (void)setStrokeEnd:(CGFloat)strokeEnd
+{
+    pthread_mutex_lock(&_shapeLock);
+    if (_strokeEnd != strokeEnd) {
+        _strokeEnd = strokeEnd;
+        _geometryGen++;
+        _needsRasterize = YES;
+    }
+    pthread_mutex_unlock(&_shapeLock);
+}
+
+- (NSArray *)lineDashPattern
+{
+    pthread_mutex_lock(&_shapeLock);
+    NSArray *v = _lineDashPattern ? [[_lineDashPattern copy] autorelease] : nil;
+    pthread_mutex_unlock(&_shapeLock);
+    return v;
+}
+
+- (void)setLineDashPattern:(NSArray *)lineDashPattern
+{
+    NSArray *copied = [lineDashPattern copy];
+    pthread_mutex_lock(&_shapeLock);
+    NSArray *old = _lineDashPattern;
+    _lineDashPattern = copied;
+    _geometryGen++;
+    _needsRasterize = YES;
+    pthread_mutex_unlock(&_shapeLock);
+    [old release];
+}
+
+- (CGFloat)lineDashPhase
+{
+    pthread_mutex_lock(&_shapeLock);
+    CGFloat v = _lineDashPhase;
+    pthread_mutex_unlock(&_shapeLock);
+    return v;
+}
+
+- (void)setLineDashPhase:(CGFloat)lineDashPhase
+{
+    pthread_mutex_lock(&_shapeLock);
+    if (_lineDashPhase != lineDashPhase) {
+        _lineDashPhase = lineDashPhase;
+        _geometryGen++;
+        _needsRasterize = YES;
+    }
+    pthread_mutex_unlock(&_shapeLock);
+}
+
+- (void)kidoCopyShapeState:(KidoCAShapeState *)outState
+{
+    if (!outState)
+        return;
+    pthread_mutex_lock(&_shapeLock);
+    outState->path = _path;
+    outState->fillColor = _fillColor;
+    outState->strokeColor = _strokeColor;
+    outState->lineWidth = _lineWidth;
+    outState->miterLimit = _miterLimit;
+    outState->strokeStart = _strokeStart;
+    outState->strokeEnd = _strokeEnd;
+    outState->lineDashPhase = _lineDashPhase;
+    outState->fillRule = kcaEncodeFillRule(_fillRule);
+    outState->lineCap = kcaEncodeLineCap(_lineCap);
+    outState->lineJoin = kcaEncodeLineJoin(_lineJoin);
+    outState->geometryGen = _geometryGen;
+    pthread_mutex_unlock(&_shapeLock);
+}
+
+- (uint64_t)kidoGeometryGeneration
+{
+    pthread_mutex_lock(&_shapeLock);
+    uint64_t gen = _geometryGen;
+    pthread_mutex_unlock(&_shapeLock);
+    return gen;
+}
+
+- (BOOL)kidoNeedsRasterize
+{
+    pthread_mutex_lock(&_shapeLock);
+    BOOL dirty = _needsRasterize;
+    pthread_mutex_unlock(&_shapeLock);
+    return dirty;
+}
+
+- (void)kidoClearNeedsRasterize
+{
+    pthread_mutex_lock(&_shapeLock);
+    _needsRasterize = NO;
+    pthread_mutex_unlock(&_shapeLock);
+}
 
 @end
 

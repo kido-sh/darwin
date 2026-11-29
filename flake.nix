@@ -15,7 +15,7 @@
       darwin = import ./nix/darwin { inherit toolchain; };
       kl = import ./nix/kl { inherit toolchain darwin; };
       image = import ./nix/image {
-        inherit toolchain darwin kido;
+        inherit toolchain darwin kl kido;
         revision = self.rev or self.dirtyRev or "unknown";
         nixpkgsRev = nixpkgs.rev;
         lastModifiedDate = self.lastModifiedDate or "19800101000000";
@@ -32,6 +32,10 @@
       packages.${system} = {
         default = image.image;
         inherit (image) image oci disk rootfs kc loader agent kl sbom;
+        swift-rootfs = image.swiftRootfs;
+        swift-disk = image.swiftDisk;
+        swift-image = image.swiftImage;
+        swift-oci = image.swiftOci;
         kernel = darwin.kernelArm64VirtBuild;
         kexts = darwin.kextsArm64Build;
         libsystem = darwin.libSystemArm64Build;
@@ -70,6 +74,7 @@
         kl-libpam = kl.arm64.libpam;
         kl-python3 = kl.arm64.python3;
         kl-swift-runtime = kl.arm64.swiftRuntime;
+        kl-swift-overlays = kl.arm64.swiftOverlays;
         kl-accelerate = kl.arm64.accelerate;
         kl-darwin-sdk = kl.arm64.darwinSdk;
         kl-standard = kl.arm64.standard;
@@ -85,6 +90,7 @@
         kl-arm64e-libpam = kl.arm64e.libpam;
         kl-arm64e-python3 = kl.arm64e.python3;
         kl-arm64e-swift-runtime = kl.arm64e.swiftRuntime;
+        kl-arm64e-swift-overlays = kl.arm64e.swiftOverlays;
         kl-arm64e-accelerate = kl.arm64e.accelerate;
         kl-arm64e-darwin-sdk = kl.arm64e.darwinSdk;
         kl-arm64e-standard = kl.arm64e.standard;

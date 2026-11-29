@@ -1,0 +1,4 @@
+module Foundation [system] {
+  header "foundation_overlay_shim.h"
+  export *
+}

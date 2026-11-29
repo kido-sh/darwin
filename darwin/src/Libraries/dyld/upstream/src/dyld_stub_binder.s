@@ -332,10 +332,9 @@ dyld_stub_binder:
 	ldp		fp, lr, [sp], #16
 	add		sp, sp, #16	; remove meta-parameters
 #if __arm64e__
-    // Note arm64e executables will never hit this line as they don't have lazy binding.
-    // However, arm64 binaries running on an arm64e system will hit this line but the
-    // authentication won't have any effect there.
-	braaz   x16
+    // fastBindLazySymbol returns an unsigned target address (PAC stripped), and
+    // non-PAC arm64 callers cannot execute braaz on ARMv8.0-A or PAC-enforced tasks.
+	br      x16
 #else
 	br      x16
 #endif
