@@ -9,13 +9,20 @@
 #include <time.h>
 
 enum {
-    kCmdErrorBufCap       = 512,
-    kFlushBatchCap        = 32,
-    kUserCompletionSpinUs = 250,
-    kKidoSubmitFinal      = 0,
-    kKidoSubmitDeferWait  = 1,
+    kCmdErrorBufCap         = 512,
+    kFlushBatchCap          = 32,
+    kUserCompletionSpinUs   = 250,
+    kKidoSubmitFinal        = 0,
+    kKidoSubmitDeferWait    = 1,
     kKidoSubmitIntermediate = 2,
+    kInitPendingCap         = 16,
+    kInitHandlerCap         = 4,
+    kMinHeapStream          = 4096,
+    kNsPerUs                = 1000,
 };
+
+static const double kSecPerNs = 1e-9;
+static const double kNsPerSec = 1e9;
 
 static inline void
 KidoCpuYield(void)
@@ -39,7 +46,7 @@ KidoUsToMachTicks(uint64_t us)
             sTimebase.denom = 1;
         }
     });
-    uint64_t ns = us * 1000ULL;
+    uint64_t ns = us * (uint64_t)kNsPerUs;
     return (uint64_t)(((__uint128_t)ns * sTimebase.denom) / sTimebase.numer);
 }
 
@@ -54,7 +61,7 @@ KidoNowSeconds(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_UPTIME_RAW, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    return (double)ts.tv_sec + (double)ts.tv_nsec * kSecPerNs;
 }
 
 static NSInteger
@@ -139,7 +146,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 - (BOOL)kidoAppendPendingLocked:(KidoMTLCommandBuffer *)cb ready:(BOOL)ready
 {
     if (_pendingCount == _pendingCap) {
-        size_t nc = _pendingCap ? (_pendingCap * 2) : 16;
+        size_t nc = _pendingCap ? (_pendingCap * 2) : kInitPendingCap;
         if (nc < _pendingCap)
             return NO;
         KidoPendingCommandBuffer *np = (KidoPendingCommandBuffer *)realloc(
@@ -453,8 +460,8 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 
     if (outStatus) *outStatus = MTLCommandBufferStatusCompleted;
     if (outErrorCode) *outErrorCode = KMTL_OK;
-    if (outGpuStart) *outGpuStart = (double)__atomic_load_n(&slot->gpu_start_ns, __ATOMIC_RELAXED) * 1e-9;
-    if (outGpuEnd) *outGpuEnd = (double)__atomic_load_n(&slot->gpu_end_ns, __ATOMIC_RELAXED) * 1e-9;
+    if (outGpuStart) *outGpuStart = (double)__atomic_load_n(&slot->gpu_start_ns, __ATOMIC_RELAXED) * kSecPerNs;
+    if (outGpuEnd) *outGpuEnd = (double)__atomic_load_n(&slot->gpu_end_ns, __ATOMIC_RELAXED) * kSecPerNs;
     return YES;
 }
 
@@ -660,7 +667,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         return fast;
 
     NSMutableArray *releaseRetained = nil;
-    id inlineDrop[4];
+    id inlineDrop[KMTL_INLINE_RETAIN];
     uint8_t inlineDropN = 0;
     pthread_mutex_lock(&_lock);
     MTLCommandBufferStatus s = _status;
@@ -740,7 +747,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         return;
     pthread_mutex_lock(&_lock);
     if (_retainedReferences && !_committed) {
-        if (_inlineRetainedCount < 4) {
+        if (_inlineRetainedCount < KMTL_INLINE_RETAIN) {
             _inlineRetained[_inlineRetainedCount++] = [obj retain];
         } else {
             if (!_retainedObjects)
@@ -805,7 +812,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         return;
     }
     if (_streamLen + len > _streamCap) {
-        size_t newCap = _streamCap >= 4096 ? (_streamCap * 2) : 4096;
+        size_t newCap = _streamCap >= kMinHeapStream ? (_streamCap * 2) : kMinHeapStream;
         while (newCap < _streamLen + len)
             newCap *= 2;
         if (newCap > KMTL_MAX_CMD_PAYLOAD)
@@ -845,7 +852,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 
 - (void)kidoAppendCommand:(const void *)cmd headerLen:(size_t)hdrLen extra:(const void *)extra extraLen:(size_t)extraLen
 {
-    size_t padded = (hdrLen + extraLen + 7u) & ~(size_t)7u;
+    size_t padded = KidoAlign8(hdrLen + extraLen);
     size_t pad = padded - (hdrLen + extraLen);
     if (padded == 0)
         return;
@@ -860,7 +867,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         return;
     }
     if (_streamLen + padded > _streamCap) {
-        size_t newCap = _streamCap >= 4096 ? (_streamCap * 2) : 4096;
+        size_t newCap = _streamCap >= kMinHeapStream ? (_streamCap * 2) : kMinHeapStream;
         while (newCap < _streamLen + padded)
             newCap *= 2;
         if (newCap > KMTL_MAX_CMD_PAYLOAD)
@@ -958,7 +965,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         invokeNow = YES;
     } else {
         if (_scheduledCount == _scheduledCap) {
-            size_t nc = _scheduledCap ? (_scheduledCap * 2) : 4;
+            size_t nc = _scheduledCap ? (_scheduledCap * 2) : kInitHandlerCap;
             MTLCommandBufferHandler *na = (MTLCommandBufferHandler *)realloc(
                 _scheduledHandlers, sizeof(MTLCommandBufferHandler) * nc);
             if (na) {
@@ -1001,7 +1008,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         invokeNow = YES;
     } else {
         if (_completedCount == _completedCap) {
-            size_t nc = _completedCap ? (_completedCap * 2) : 4;
+            size_t nc = _completedCap ? (_completedCap * 2) : kInitHandlerCap;
             MTLCommandBufferHandler *na = (MTLCommandBufferHandler *)realloc(
                 _completedHandlers, sizeof(MTLCommandBufferHandler) * nc);
             if (na) {
@@ -1063,7 +1070,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     NSArray *sigList = nil;
     NSArray *presList = nil;
     NSMutableArray *releaseRetained = nil;
-    id inlineDrop[4];
+    id inlineDrop[KMTL_INLINE_RETAIN];
     uint8_t inlineDropN = 0;
     MTLCommandBufferHandler *schedList = NULL;
     size_t schedN = 0;
@@ -1242,8 +1249,8 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
                                  fallback) retain];
         }
     } else {
-        gpuStart = (double)resp.arg0 * 1e-9;
-        gpuEnd   = (double)resp.arg1 * 1e-9;
+        gpuStart = (double)resp.arg0 * kSecPerNs;
+        gpuEnd   = (double)resp.arg1 * kSecPerNs;
         uint64_t cleanUpTo = (resp.handle > 0 && resp.handle <= seq) ? (resp.handle - 1) : seq;
         if (cleanUpTo > 0)
             [_queue kidoAdvanceCompletedSeq:cleanUpTo];
@@ -1606,7 +1613,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     NSMutableArray *dropWB = nil;
     NSMutableArray *dropSig = nil;
     NSMutableArray *dropRet = nil;
-    id inlineDrop[4];
+    id inlineDrop[KMTL_INLINE_RETAIN];
     uint8_t inlineDropN = 0;
 
     pthread_mutex_lock(&_lock);
@@ -1900,7 +1907,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 
 - (void)presentDrawable:(id)drawable atTime:(CFTimeInterval)presentationTime
 {
-    uint64_t ns = (presentationTime > 0.0) ? (uint64_t)(presentationTime * 1e9) : 0;
+    uint64_t ns = (presentationTime > 0.0) ? (uint64_t)(presentationTime * kNsPerSec) : 0;
     [self kidoRecordPresentDrawable:drawable
                               flags:KMTL_PRESENT_FLAG_AT_TIME
                        targetTimeNs:ns
@@ -1909,7 +1916,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 
 - (void)presentDrawable:(id)drawable afterMinimumDuration:(CFTimeInterval)duration
 {
-    uint64_t ns = (duration > 0.0) ? (uint64_t)(duration * 1e9) : 0;
+    uint64_t ns = (duration > 0.0) ? (uint64_t)(duration * kNsPerSec) : 0;
     [self kidoRecordPresentDrawable:drawable
                               flags:KMTL_PRESENT_FLAG_AFTER_MIN_DUR
                        targetTimeNs:0
@@ -2052,7 +2059,7 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
     if (_ended || !bytes || index >= KMTL_MAX_BUFFER_SLOTS || length == 0 || length > KMTL_MAX_SET_BYTES)
         return;
     struct kmtl_cmd_set_bytes cmd;
-    size_t padded = (sizeof(cmd) + (size_t)length + 7u) & ~(size_t)7u;
+    size_t padded = KidoAlign8(sizeof(cmd) + (size_t)length);
     cmd.hdr.op    = KMTL_CMD_SET_BYTES;
     cmd.hdr.flags = 0;
     cmd.hdr.size  = (uint32_t)padded;
@@ -2557,7 +2564,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     KidoMTLTexture *src = (KidoMTLTexture *)sourceTexture;
     NSUInteger slices = [src arrayLength];
     if ([src textureType] == MTLTextureTypeCube || [src textureType] == MTLTextureTypeCubeArray)
-        slices *= 6;
+        slices *= KMTL_CUBE_FACES;
     [self copyFromTexture:sourceTexture sourceSlice:0 sourceLevel:0
                 toTexture:destinationTexture destinationSlice:0 destinationLevel:0
                sliceCount:slices levelCount:[src mipmapLevelCount]];

@@ -8,6 +8,7 @@
 #include <malloc/malloc.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 extern kern_return_t mach_vm_remap(vm_map_t target_task,
                                    mach_vm_address_t *target_address,
@@ -21,11 +22,43 @@ extern kern_return_t mach_vm_remap(vm_map_t target_task,
                                    vm_prot_t *max_protection,
                                    vm_inherit_t inheritance);
 
+#define KMTL_PRIV_GPU_BASE  0x800000000000ULL
+#define KMTL_SHM_GPU_BASE   0x100000000ULL
+#define KMTL_PRIV_GPU_SHIFT 16u
+#define KMTL_TS_FREQ_HZ     1000000000ULL
+
 enum {
     kErrorBufCap     = 65536,
     kSrcLibOutBufCap = 262144,
     kLibOutBufCap    = KMTL_MAX_OUT_PAYLOAD,
+    kInitSlotCap     = 32u,
+    kListDevRetries  = 3,
+    kInitRegCap      = 8,
+    kInitEventCap    = 8,
+    kInitObsCap      = 4,
+    kWatchRetryNs    = 200000000L,
+    kWatchTimeoutMs  = 500u,
+    kMaxFnNameLen    = 65536u,
+    kMaxFnConsts     = 256u,
+    kDefTgMaxXY      = 1024,
+    kDefTgMaxZ       = 64,
+    kMaxCompTasks    = 4,
+    kMinTexAlign     = 16,
+    kInPlaceMinBytes = 256u * 1024u,
+    kMaxMacros       = 1024u,
+    kDefMaxThreads   = 1024,
+    kDefExecWidth    = 32,
+    kDefDrawables    = 3u,
 };
+
+static inline NSUInteger
+KidoHostPageSize(const struct kmtl_device_info *info)
+{
+    if (info && info->host_page_size)
+        return (NSUInteger)info->host_page_size;
+    int ps = getpagesize();
+    return ps > 0 ? (NSUInteger)ps : (NSUInteger)vm_page_size;
+}
 
 static NSArray *
 KidoDecodeFunctionNames(const char *buf, uint32_t len)
@@ -234,8 +267,8 @@ KidoFetchDeviceSlots(io_connect_t controlConn,
     if (outUnsupported)
         *outUnsupported = NO;
 
-    uint32_t capEntries = 32u;
-    for (int attempt = 0; attempt < 3; attempt++) {
+    uint32_t capEntries = kInitSlotCap;
+    for (int attempt = 0; attempt < kListDevRetries; attempt++) {
         size_t bufBytes = sizeof(struct kmtl_list_devices_hdr) +
                           (size_t)capEntries * sizeof(struct kmtl_device_slot_info);
         if (bufBytes > KMTL_MAX_OUT_PAYLOAD)
@@ -350,7 +383,7 @@ static BOOL
 KidoAppendRegistryEntryLocked(KidoRegistrySlotEntry entry)
 {
     if (sRegistry.entryCount == sRegistry.entryCap) {
-        size_t nc = sRegistry.entryCap ? (sRegistry.entryCap * 2) : 8;
+        size_t nc = sRegistry.entryCap ? (sRegistry.entryCap * 2) : kInitRegCap;
         KidoRegistrySlotEntry *na = (KidoRegistrySlotEntry *)realloc(
             sRegistry.entries, nc * sizeof(KidoRegistrySlotEntry));
         if (!na)
@@ -369,7 +402,7 @@ KidoAppendPendingEvent(KidoPendingDeviceEvent **events, size_t *count, size_t *c
     if (!dev || !name)
         return;
     if (*count == *cap) {
-        size_t nc = *cap ? (*cap * 2) : 8;
+        size_t nc = *cap ? (*cap * 2) : kInitEventCap;
         KidoPendingDeviceEvent *na = (KidoPendingDeviceEvent *)realloc(
             *events, nc * sizeof(KidoPendingDeviceEvent));
         if (!na)
@@ -607,14 +640,14 @@ KidoTopologyWatcherMain(void *arg)
             pthread_mutex_unlock(&sRegistry.lock);
 
             if (conn == MACH_PORT_NULL) {
-                struct timespec ts = { 0, 200000000L }; /* 200 ms */
+                struct timespec ts = { 0, kWatchRetryNs };
                 nanosleep(&ts, NULL);
                 continue;
             }
 
             uint64_t newEpoch = lastEpoch;
             uint32_t activeCount = 0;
-            kern_return_t kr = KidoTransportWaitTopology(conn, lastEpoch, 500u,
+            kern_return_t kr = KidoTransportWaitTopology(conn, lastEpoch, kWatchTimeoutMs,
                                                          &newEpoch, &activeCount);
             if (kr == KERN_SUCCESS || newEpoch > lastEpoch) {
                 NSArray *snap = KidoRegistrySync(YES);
@@ -622,7 +655,7 @@ KidoTopologyWatcherMain(void *arg)
             } else if (kr == kIOReturnAborted) {
                 continue;
             } else if (kr != kIOReturnTimeout) {
-                struct timespec ts = { 0, 200000000L };
+                struct timespec ts = { 0, kWatchRetryNs };
                 nanosleep(&ts, NULL);
             }
         }
@@ -703,7 +736,7 @@ MTLCopyAllDevicesWithObserver(id *observer, MTLDeviceNotificationHandler handler
 
     pthread_mutex_lock(&sRegistry.lock);
     if (sRegistry.observerCount == sRegistry.observerCap) {
-        size_t nc = sRegistry.observerCap ? (sRegistry.observerCap * 2) : 4;
+        size_t nc = sRegistry.observerCap ? (sRegistry.observerCap * 2) : kInitObsCap;
         KidoDeviceObserver **na = (KidoDeviceObserver **)realloc(
             sRegistry.observers, nc * sizeof(KidoDeviceObserver *));
         if (na) {
@@ -774,7 +807,7 @@ MTLRemoveDeviceObserver(id observer)
     self = [super init];
     if (self) {
         _device = [device retain];
-        NSUInteger pageAlign = [_device deviceInfo]->host_page_size ?: 16384;
+        NSUInteger pageAlign = KidoHostPageSize([_device deviceInfo]);
         NSUInteger reqSize = descriptor.size;
         if (reqSize > NSUIntegerMax - (pageAlign - 1))
             _size = reqSize;
@@ -862,7 +895,7 @@ MTLRemoveDeviceObserver(id observer)
     pthread_mutex_lock(&_lock);
     NSUInteger rem = (_size > _usedSize) ? (_size - _usedSize) : 0;
     pthread_mutex_unlock(&_lock);
-    NSUInteger pageAlign = [_device deviceInfo]->host_page_size ?: 16384;
+    NSUInteger pageAlign = KidoHostPageSize([_device deviceInfo]);
     NSUInteger effAlign = alignment > pageAlign ? alignment : pageAlign;
     if (effAlign > 1)
         rem = (rem / effAlign) * effAlign;
@@ -876,7 +909,7 @@ MTLRemoveDeviceObserver(id observer)
     if (checkOffset && (offset > _size || length > _size - offset))
         return nil;
 
-    NSUInteger pageAlign = [_device deviceInfo]->host_page_size ?: 16384;
+    NSUInteger pageAlign = KidoHostPageSize([_device deviceInfo]);
     if (length > NSUIntegerMax - (pageAlign - 1))
         return nil;
     NSUInteger charge = (length + pageAlign - 1) & ~(pageAlign - 1);
@@ -1072,8 +1105,8 @@ MTLRemoveDeviceObserver(id observer)
 - (MTLGPUAddress)gpuAddress
 {
     if (_shmOffset == KMTL_SHM_OFFSET_NONE)
-        return (MTLGPUAddress)(0x800000000000ULL + (_handle << 16));
-    return (MTLGPUAddress)(0x100000000ULL + _shmOffset);
+        return (MTLGPUAddress)(KMTL_PRIV_GPU_BASE + (_handle << KMTL_PRIV_GPU_SHIFT));
+    return (MTLGPUAddress)(KMTL_SHM_GPU_BASE + _shmOffset);
 }
 - (id)device { return _device; }
 - (id)heap { return _heap; }
@@ -1243,25 +1276,24 @@ MTLRemoveDeviceObserver(id observer)
         return nil;
     }
     size_t nameLen = strlen(nameUtf8);
-    if (nameLen == 0 || nameLen > 65536u) {
+    if (nameLen == 0 || nameLen > kMaxFnNameLen) {
         if (error)
             *error = KidoMakeError(MTLLibraryErrorDomain, MTLLibraryErrorInternal, NULL, 0, @"invalid function name length");
         return nil;
     }
     uint32_t numConsts = constantValues ? [constantValues kidoConstantCount] : 0;
     const KidoFuncConstEntry *consts = constantValues ? [constantValues kidoConstantEntries] : NULL;
-    if (numConsts > 256u) {
+    if (numConsts > kMaxFnConsts) {
         if (error)
             *error = KidoMakeError(MTLLibraryErrorDomain, MTLLibraryErrorInternal, NULL, 0, @"too many function constants");
         return nil;
     }
 
     /* Wire layout: kmtl_function_req (16B) + name bytes + pad to 8B + (kmtl_func_const (16B) + val padded to 8B)* */
-    size_t pos = sizeof(struct kmtl_function_req) + nameLen;
-    pos = (pos + 7u) & ~(size_t)7u;
+    size_t pos = KidoAlign8(sizeof(struct kmtl_function_req) + nameLen);
     size_t totalLen = pos;
     for (uint32_t i = 0; i < numConsts; i++) {
-        size_t paddedVal = ((size_t)consts[i].valueLen + 7u) & ~(size_t)7u;
+        size_t paddedVal = KidoAlign8((size_t)consts[i].valueLen);
         size_t entryBytes = sizeof(struct kmtl_func_const) + paddedVal;
         if (entryBytes > KMTL_MAX_IN_PAYLOAD || totalLen > KMTL_MAX_IN_PAYLOAD - entryBytes) {
             if (error)
@@ -1295,7 +1327,7 @@ MTLRemoveDeviceObserver(id observer)
         memcpy(payload + cur, &fc, sizeof(fc));
         cur += sizeof(fc);
         memcpy(payload + cur, consts[i].value, consts[i].valueLen);
-        cur += ((size_t)consts[i].valueLen + 7u) & ~(size_t)7u;
+        cur += KidoAlign8((size_t)consts[i].valueLen);
     }
 
     char *errBuf = (char *)malloc(kErrorBufCap);
@@ -1662,9 +1694,9 @@ MTLRemoveDeviceObserver(id observer)
 - (MTLSize)maxThreadsPerThreadgroup
 {
     MTLSize s;
-    s.width  = _info.max_threads_per_threadgroup[0] ?: 1024;
-    s.height = _info.max_threads_per_threadgroup[1] ?: 1024;
-    s.depth  = _info.max_threads_per_threadgroup[2] ?: 64;
+    s.width  = _info.max_threads_per_threadgroup[0] ?: kDefTgMaxXY;
+    s.height = _info.max_threads_per_threadgroup[1] ?: kDefTgMaxXY;
+    s.depth  = _info.max_threads_per_threadgroup[2] ?: kDefTgMaxZ;
     return s;
 }
 
@@ -1731,23 +1763,23 @@ MTLRemoveDeviceObserver(id observer)
 }
 - (BOOL)shouldMaximizeConcurrentCompilation { return _shouldMaximizeConcurrentCompilation; }
 - (void)setShouldMaximizeConcurrentCompilation:(BOOL)v { _shouldMaximizeConcurrentCompilation = v; }
-- (NSUInteger)maximumConcurrentCompilationTaskCount { return 4; }
+- (NSUInteger)maximumConcurrentCompilationTaskCount { return kMaxCompTasks; }
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount
 {
     return sampleCount == 1 || sampleCount == 2 || sampleCount == 4;
 }
-- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)fmt { (void)fmt; return 16; }
-- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)fmt { (void)fmt; return 16; }
+- (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(NSUInteger)fmt { (void)fmt; return kMinTexAlign; }
+- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(NSUInteger)fmt { (void)fmt; return kMinTexAlign; }
 - (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
     (void)options;
-    NSUInteger align = _info.host_page_size ?: 16384;
+    NSUInteger align = KidoHostPageSize(&_info);
     NSUInteger sz = (length > NSUIntegerMax - (align - 1)) ? NSUIntegerMax : ((length + align - 1) & ~(align - 1));
     MTLSizeAndAlign r = { sz, align };
     return r;
 }
-- (uint64_t)queryTimestampFrequency { return 1000000000ULL; }
-- (NSUInteger)maxArgumentBufferSamplerCount { return 16; }
+- (uint64_t)queryTimestampFrequency { return KMTL_TS_FREQ_HZ; }
+- (NSUInteger)maxArgumentBufferSamplerCount { return KMTL_MAX_SAMPLER_SLOTS; }
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 - (BOOL)supportsCounterSampling:(NSUInteger)point { (void)point; return NO; }
 - (NSArray *)counterSets { return nil; }
@@ -1885,7 +1917,7 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
     }
 
     *outWritable = allWritable;
-    if (allPrivateRW && (malloc_zone_from_ptr(pointer) == NULL || length >= (256u * 1024u)))
+    if (allPrivateRW && (malloc_zone_from_ptr(pointer) == NULL || length >= kInPlaceMinBytes))
         *outCanInPlace = YES;
 }
 
@@ -1897,7 +1929,7 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
     if (!pointer || length == 0)
         return nil;
 
-    NSUInteger hostPage = _info.host_page_size ?: 16384;
+    NSUInteger hostPage = KidoHostPageSize(&_info);
     NSUInteger guestPage = (NSUInteger)vm_page_size;
     NSUInteger reqAlign = hostPage > guestPage ? hostPage : guestPage;
     BOOL writable = NO;
@@ -1962,7 +1994,7 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
     NSDictionary *macros = options ? options.preprocessorMacros : nil;
     NSArray *keys = macros ? [macros allKeys] : nil;
     NSUInteger keyCount = keys ? [keys count] : 0;
-    if (keyCount > 1024u) {
+    if (keyCount > kMaxMacros) {
         if (error)
             *error = KidoMakeError(MTLLibraryErrorDomain, MTLLibraryErrorInternal, NULL, 0, @"too many preprocessor macros");
         return nil;
@@ -2295,14 +2327,14 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
     if (reflection)
         *reflection = [[[MTLComputePipelineReflection alloc] init] autorelease];
 
-    NSUInteger maxThreads = (NSUInteger)(resp.arg0 & 0xFFFFFFFFULL);
-    NSUInteger execWidth  = (NSUInteger)(resp.arg0 >> 32);
+    NSUInteger maxThreads = (NSUInteger)KidoLo32(resp.arg0);
+    NSUInteger execWidth  = (NSUInteger)KidoHi32(resp.arg0);
     NSUInteger staticTg   = (NSUInteger)resp.arg1;
 
     id pso = [[KidoMTLComputePipelineState alloc] initWithDevice:self
                                                           handle:resp.handle
-                                                      maxThreads:maxThreads ?: 1024
-                                                       execWidth:execWidth ?: 32
+                                                      maxThreads:maxThreads ?: kDefMaxThreads
+                                                       execWidth:execWidth ?: kDefExecWidth
                                                      staticTgMem:staticTg
                                                            label:descriptor.label];
     if (!pso) {
@@ -2434,12 +2466,12 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
 
 - (id)newCommandQueue
 {
-    return [self newCommandQueueWithMaxCommandBufferCount:64];
+    return [self newCommandQueueWithMaxCommandBufferCount:KMTL_DEF_MAX_CBS];
 }
 
 - (id)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor
 {
-    NSUInteger maxCount = descriptor ? descriptor.maxCommandBufferCount : 64;
+    NSUInteger maxCount = descriptor ? descriptor.maxCommandBufferCount : KMTL_DEF_MAX_CBS;
     return [self newCommandQueueWithMaxCommandBufferCount:maxCount];
 }
 
@@ -2464,7 +2496,7 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
     return [[KidoMTLResidencySet alloc] initWithDevice:self descriptor:desc];
 }
 
-/* --- Stage G2 Display Surface SPI (for QuartzCore.framework CAMetalLayer) --- */
+/* --- Display Surface SPI (for QuartzCore.framework CAMetalLayer) --- */
 
 - (uint64_t)kidoCreateSurfaceWithWidth:(uint32_t)width
                                 height:(uint32_t)height
@@ -2511,12 +2543,12 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
             *outInfo = info;
         } else {
             memset(outInfo, 0, sizeof(*outInfo));
-            outInfo->width = (uint32_t)(resp.arg0 & 0xFFFFFFFFULL);
-            outInfo->height = (uint32_t)(resp.arg0 >> 32);
-            outInfo->scale_milli = (uint32_t)(resp.arg1 & 0xFFFFFFFFULL);
-            outInfo->state_flags = (uint32_t)(resp.arg1 >> 32);
+            outInfo->width = KidoLo32(resp.arg0);
+            outInfo->height = KidoHi32(resp.arg0);
+            outInfo->scale_milli = KidoLo32(resp.arg1);
+            outInfo->state_flags = KidoHi32(resp.arg1);
             outInfo->pixel_format = desc.pixel_format;
-            outInfo->drawable_count = drawableCount ? drawableCount : 3u;
+            outInfo->drawable_count = drawableCount ? drawableCount : kDefDrawables;
         }
     }
     return resp.handle;
@@ -2586,12 +2618,12 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
             *outInfo = info;
         } else {
             memset(outInfo, 0, sizeof(*outInfo));
-            outInfo->width = (uint32_t)(resp.arg0 & 0xFFFFFFFFULL);
-            outInfo->height = (uint32_t)(resp.arg0 >> 32);
-            outInfo->scale_milli = (uint32_t)(resp.arg1 & 0xFFFFFFFFULL);
-            outInfo->state_flags = (uint32_t)(resp.arg1 >> 32);
+            outInfo->width = KidoLo32(resp.arg0);
+            outInfo->height = KidoHi32(resp.arg0);
+            outInfo->scale_milli = KidoLo32(resp.arg1);
+            outInfo->state_flags = KidoHi32(resp.arg1);
             outInfo->pixel_format = desc.pixel_format;
-            outInfo->drawable_count = drawableCount ? drawableCount : 3u;
+            outInfo->drawable_count = drawableCount ? drawableCount : kDefDrawables;
         }
     }
     return YES;
@@ -2628,8 +2660,8 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
     if (resp.extra_len < sizeof(dinfo)) {
         dinfo.drawable_id = resp.handle;
         dinfo.texture_handle = resp.arg0;
-        dinfo.width = (uint32_t)(resp.arg1 & 0xFFFFFFFFULL);
-        dinfo.height = (uint32_t)(resp.arg1 >> 32);
+        dinfo.width = KidoLo32(resp.arg1);
+        dinfo.height = KidoHi32(resp.arg1);
         dinfo.pixel_format = (uint32_t)MTLPixelFormatBGRA8Unorm;
         dinfo.state_flags = 0;
     }
@@ -2682,7 +2714,7 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
     if (outPresentedTimeNs)
         *outPresentedTimeNs = resp.arg0;
     if (outStateFlags)
-        *outStateFlags = (uint32_t)(resp.arg1 & 0xFFFFFFFFULL);
+        *outStateFlags = KidoLo32(resp.arg1);
     return YES;
 }
 

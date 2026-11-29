@@ -8,6 +8,8 @@
 
 enum {
     kRenderErrorBufCap = 8192,
+    kMaxLabelLen       = 1024u,
+    kStencilSepFaces   = 1,
 };
 
 /* --- Vertex Descriptor Classes --- */
@@ -1053,7 +1055,10 @@ enum {
     _hasStencilRef = YES;
     _frontStencilRef = frontReferenceValue;
     _backStencilRef = backReferenceValue;
-    struct kmtl_cmd_set_u32 cmd = { { KMTL_CMD_SET_STENCIL_REF, 1, (uint32_t)sizeof(cmd) }, frontReferenceValue, backReferenceValue };
+    struct kmtl_cmd_set_u32 cmd = {
+        { KMTL_CMD_SET_STENCIL_REF, kStencilSepFaces, (uint32_t)sizeof(cmd) },
+        frontReferenceValue, backReferenceValue
+    };
     [_cmdBuf kidoAppendCommand:&cmd length:sizeof(cmd)];
 }
 
@@ -1093,7 +1098,7 @@ enum {
         kbuf = (KidoMTLBuffer *)buffer;
         handle = [kbuf kidoHandle];
     }
-    if (_vtxBufState[index] == 1 && _vtxBufHandle[index] == handle) {
+    if (_vtxBufState[index] == KMTL_BIND_BUF && _vtxBufHandle[index] == handle) {
         if (_vtxBufOffset[index] == (uint64_t)offset)
             return;
         if (handle != 0) {
@@ -1106,7 +1111,7 @@ enum {
             return;
         }
     }
-    _vtxBufState[index] = 1;
+    _vtxBufState[index] = KMTL_BIND_BUF;
     _vtxBufHandle[index] = handle;
     _vtxBufOffset[index] = (uint64_t)offset;
     if (kbuf) {
@@ -1145,7 +1150,7 @@ enum {
 {
     if (_ended || index >= KMTL_MAX_BUFFER_SLOTS)
         return;
-    if (_vtxBufState[index] == 1 && _vtxBufOffset[index] == (uint64_t)offset)
+    if (_vtxBufState[index] == KMTL_BIND_BUF && _vtxBufOffset[index] == (uint64_t)offset)
         return;
     _vtxBufOffset[index] = (uint64_t)offset;
     struct kmtl_cmd_set_buffer_offset cmd = {
@@ -1165,11 +1170,11 @@ enum {
 {
     if (_ended || !bytes || index >= KMTL_MAX_BUFFER_SLOTS || length == 0 || length > KMTL_MAX_SET_BYTES)
         return;
-    _vtxBufState[index] = 2;
+    _vtxBufState[index] = KMTL_BIND_BYTES;
     _vtxBufHandle[index] = 0;
     _vtxBufOffset[index] = 0;
     struct kmtl_cmd_set_bytes cmd;
-    size_t padded = (sizeof(cmd) + (size_t)length + 7u) & ~(size_t)7u;
+    size_t padded = KidoAlign8(sizeof(cmd) + (size_t)length);
     cmd.hdr.op = KMTL_CMD_SET_VERTEX_BYTES;
     cmd.hdr.flags = 0;
     cmd.hdr.size = (uint32_t)padded;
@@ -1276,7 +1281,7 @@ enum {
         kbuf = (KidoMTLBuffer *)buffer;
         handle = [kbuf kidoHandle];
     }
-    if (_fragBufState[index] == 1 && _fragBufHandle[index] == handle) {
+    if (_fragBufState[index] == KMTL_BIND_BUF && _fragBufHandle[index] == handle) {
         if (_fragBufOffset[index] == (uint64_t)offset)
             return;
         if (handle != 0) {
@@ -1289,7 +1294,7 @@ enum {
             return;
         }
     }
-    _fragBufState[index] = 1;
+    _fragBufState[index] = KMTL_BIND_BUF;
     _fragBufHandle[index] = handle;
     _fragBufOffset[index] = (uint64_t)offset;
     if (kbuf) {
@@ -1322,7 +1327,7 @@ enum {
 {
     if (_ended || index >= KMTL_MAX_BUFFER_SLOTS)
         return;
-    if (_fragBufState[index] == 1 && _fragBufOffset[index] == (uint64_t)offset)
+    if (_fragBufState[index] == KMTL_BIND_BUF && _fragBufOffset[index] == (uint64_t)offset)
         return;
     _fragBufOffset[index] = (uint64_t)offset;
     struct kmtl_cmd_set_buffer_offset cmd = {
@@ -1336,11 +1341,11 @@ enum {
 {
     if (_ended || !bytes || index >= KMTL_MAX_BUFFER_SLOTS || length == 0 || length > KMTL_MAX_SET_BYTES)
         return;
-    _fragBufState[index] = 2;
+    _fragBufState[index] = KMTL_BIND_BYTES;
     _fragBufHandle[index] = 0;
     _fragBufOffset[index] = 0;
     struct kmtl_cmd_set_bytes cmd;
-    size_t padded = (sizeof(cmd) + (size_t)length + 7u) & ~(size_t)7u;
+    size_t padded = KidoAlign8(sizeof(cmd) + (size_t)length);
     cmd.hdr.op = KMTL_CMD_SET_FRAGMENT_BYTES;
     cmd.hdr.flags = 0;
     cmd.hdr.size = (uint32_t)padded;
@@ -1697,8 +1702,8 @@ enum {
 
     const char *labelUtf8 = descriptor.label ? [descriptor.label UTF8String] : NULL;
     size_t labelLen = labelUtf8 ? strlen(labelUtf8) : 0;
-    if (labelLen > 1024u)
-        labelLen = 1024u;
+    if (labelLen > kMaxLabelLen)
+        labelLen = kMaxLabelLen;
 
     size_t totalLen = sizeof(struct kmtl_render_pipeline_desc) +
                       (size_t)numAttrs * sizeof(struct kmtl_vertex_attr_desc) +

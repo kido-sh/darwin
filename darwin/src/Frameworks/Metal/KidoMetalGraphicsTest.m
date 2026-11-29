@@ -2,7 +2,7 @@
  * Copyright (c) 2026 The kido authors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Host-runnable MRC unit tests for KidoMetal Stage G1 graphics:
+ * Host-runnable MRC unit tests for KidoMetal 3D graphics:
  * descriptors, per-device KMTL_FEAT_GRAPHICS gating, dirty-state deduplication,
  * render/blit/compute command stream packing, chunked getBytes, and same-CB
  * MTLSharedEvent signal-then-wait without deadlock.
@@ -423,7 +423,7 @@ main(void)
         memset(&gMock, 0, sizeof(gMock));
         pthread_mutex_init(&gMock.lock, NULL);
 
-        gMock.slots[0] = makeSlot(0, "Apple M5 Max (Graphics)",
+        gMock.slots[0] = makeSlot(0, "Kido Virtual GPU (Graphics)",
                                   KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_MULTI_DEVICE |
                                   KMTL_FEAT_GRAPHICS | KMTL_FEAT_COMPLETION_PAGE);
         gMock.slots[1] = makeSlot(1, "H200 Compute-Only", KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_MULTI_DEVICE);

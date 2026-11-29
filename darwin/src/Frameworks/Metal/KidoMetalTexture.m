@@ -9,6 +9,7 @@
 
 enum {
     kGfxErrorBufCap = 4096,
+    kStencilMaskAll = 0xFFFFFFFFu,
 };
 
 static NSUInteger
@@ -370,8 +371,8 @@ KidoPixelFormatBlockInfo(MTLPixelFormat fmt, uint32_t *outBW, uint32_t *outBH, u
         _stencilFailureOperation = MTLStencilOperationKeep;
         _depthFailureOperation = MTLStencilOperationKeep;
         _depthStencilPassOperation = MTLStencilOperationKeep;
-        _readMask = 0xFFFFFFFFu;
-        _writeMask = 0xFFFFFFFFu;
+        _readMask = kStencilMaskAll;
+        _writeMask = kStencilMaskAll;
     }
     return self;
 }
@@ -811,7 +812,7 @@ KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteg
     vdesc.mipmapLevelCount = levelRange.length;
     vdesc.sampleCount = _sampleCount;
     vdesc.arrayLength = (textureType == MTLTextureTypeCube || textureType == MTLTextureTypeCubeArray)
-                            ? (sliceRange.length / 6 ? sliceRange.length / 6 : 1)
+                            ? (sliceRange.length / KMTL_CUBE_FACES ? sliceRange.length / KMTL_CUBE_FACES : 1)
                             : sliceRange.length;
     vdesc.resourceOptions = _options;
     vdesc.usage = _usage;
@@ -855,7 +856,7 @@ KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteg
 {
     NSUInteger totalSlices = _arrayLength;
     if (_textureType == MTLTextureTypeCube || _textureType == MTLTextureTypeCubeArray)
-        totalSlices *= 6;
+        totalSlices *= KMTL_CUBE_FACES;
     return [self newTextureViewWithPixelFormat:pixelFormat
                                    textureType:_textureType
                                         levels:NSMakeRange(0, _mipmapLevelCount)
@@ -982,8 +983,8 @@ KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteg
         return nil;
 
     MTLTextureDescriptor *descCopy = [descriptor copy];
-    uint32_t hostMips = (uint32_t)(resp.arg1 & 0xFFFFFFFFULL);
-    uint32_t hostSamples = (uint32_t)(resp.arg1 >> 32);
+    uint32_t hostMips = KidoLo32(resp.arg1);
+    uint32_t hostSamples = KidoHi32(resp.arg1);
     if (hostMips > 0) descCopy.mipmapLevelCount = hostMips;
     if (hostSamples > 0) descCopy.sampleCount = hostSamples;
 

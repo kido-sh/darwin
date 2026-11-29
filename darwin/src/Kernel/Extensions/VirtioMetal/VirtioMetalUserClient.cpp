@@ -11,10 +11,11 @@
 OSDefineMetaClassAndStructors(VirtioMetalUserClient, IOUserClient)
 
 enum {
-    kInitialBufferCap = 64,
-    kMaxFunctionReqBytes = 1u << 20,
+    kInitialBufferCap      = 64,
+    kMaxDevInfoBytes       = 4096u,
+    kMaxFunctionReqBytes   = 1u << 20,
     kMaxDescriptorReqBytes = 65536u,
-    kMaxErrorOutBytes = 65536u,
+    kMaxErrorOutBytes      = 65536u,
 };
 
 static bool
@@ -22,7 +23,7 @@ validateOpcodePayloadBounds(uint32_t opcode, uint32_t inLen, uint32_t outCap)
 {
     switch (opcode) {
     case KMTL_OP_GET_DEVICE_INFO:
-        return inLen == 0 && outCap <= 4096u;
+        return inLen == 0 && outCap <= kMaxDevInfoBytes;
     case KMTL_OP_LIST_DEVICES:
         return inLen == 0 && outCap <= KMTL_MAX_OUT_PAYLOAD;
     case KMTL_OP_CREATE_BUFFER:
@@ -390,7 +391,7 @@ VirtioMetalUserClient::handleOpenSlot(IOExternalMethodArguments *args)
 
     uint64_t slotId64 = args->scalarInput[0];
     uint64_t expectedGen64 = (args->scalarInputCount >= 2) ? args->scalarInput[1] : 0ULL;
-    if (slotId64 > 0xFFFFFFFFULL || expectedGen64 > 0xFFFFFFFFULL)
+    if (slotId64 > UINT32_MAX || expectedGen64 > UINT32_MAX)
         return kIOReturnBadArgument;
 
     IOLockLock(fBufLifecycleLock);
@@ -468,7 +469,9 @@ VirtioMetalUserClient::handleWaitTopology(IOExternalMethodArguments *args)
         return kIOReturnBadArgument;
 
     uint64_t lastEpoch = args->scalarInput[0];
-    uint32_t timeoutMs = (args->scalarInput[1] > 60000ULL) ? 60000u : (uint32_t)args->scalarInput[1];
+    uint32_t timeoutMs = (args->scalarInput[1] > VirtioMetalDevice::kMaxTopoTimeoutMs)
+        ? (uint32_t)VirtioMetalDevice::kMaxTopoTimeoutMs
+        : (uint32_t)args->scalarInput[1];
 
     IOLockLock(fLock);
     VirtioMetalDevice *dev = (!fClosed && fDevice) ? fDevice : NULL;

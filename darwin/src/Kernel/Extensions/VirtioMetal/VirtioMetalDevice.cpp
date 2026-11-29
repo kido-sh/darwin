@@ -13,8 +13,12 @@ OSDefineMetaClassAndStructors(IOAccelerator, IOService)
 OSDefineMetaClassAndStructors(VirtioMetalDevice, IOAccelerator)
 
 enum {
+    PCI_VID_APPLE     = 0x106bu,
+    kPciVidMin        = 0x00ffu,
+    kPciVidMax        = 0xffffu,
     kCmdQueueIndex    = 0,
     kCmdQueueMaxSize  = 128,
+    kMinQueueSize     = 4,
     kMaxSlots         = 64,
     kSlotBytes        = 4096,
     kReqOff           = 0,
@@ -27,10 +31,15 @@ enum {
     kTableBytes       = kSlotBytes - kTableOff,
     kInlineTableDescs = kTableBytes / sizeof(VRingDesc),
     kRpcTimeoutMs     = 60000,
+    kTopoPollSliceMs  = 250u,
     kWaitSliceMs      = 50,
     kSpinUs           = 60,
     kSlowSpinUs       = 10,
+    kNsPerUs          = 1000u,
     kAvailNoInterrupt = 1,
+    kIsrQueueBit      = 1u,
+    kIsrConfigBit     = 2u,
+    kMaxIndirectDescs = 0xFFFFu,
     kMaxSegBytes      = 0x40000000u,
     kMaxWiredBytes    = 512u * 1024u * 1024u,
 };
@@ -152,8 +161,8 @@ VirtioMetalDevice::waitForTopologyChange(uint64_t lastSeenEpoch, uint32_t timeou
 {
     if (!fLock)
         return kIOReturnNotReady;
-    if (timeoutMs > 60000u)
-        timeoutMs = 60000u;
+    if (timeoutMs > kMaxTopoTimeoutMs)
+        timeoutMs = kMaxTopoTimeoutMs;
 
     AbsoluteTime deadline = 0;
     if (timeoutMs > 0)
@@ -177,7 +186,7 @@ VirtioMetalDevice::waitForTopologyChange(uint64_t lastSeenEpoch, uint32_t timeou
             break;
         }
         AbsoluteTime slice;
-        clock_interval_to_deadline(250u, kMillisecondScale, &slice);
+        clock_interval_to_deadline(kTopoPollSliceMs, kMillisecondScale, &slice);
         if (slice > deadline)
             slice = deadline;
 
@@ -305,10 +314,10 @@ VirtioMetalDevice::publishAcceleratorProperties()
                     if (devInfo.recommended_max_working_set_size > 0)
                         workingSet = devInfo.recommended_max_working_set_size;
                     if (strncmp(modelBuf, "Apple ", 6) == 0) {
-                        vendorId = 0x106bu;
+                        vendorId = PCI_VID_APPLE;
                     } else {
                         uint64_t hi = devInfo.registry_id >> 32;
-                        if (hi > 0x00ffu && hi <= 0xffffu)
+                        if (hi > kPciVidMin && hi <= kPciVidMax)
                             vendorId = (uint32_t)hi;
                     }
                 } else if (kr == kIOReturnSuccess && resp.status == KMTL_ERR_NOENT) {
@@ -410,7 +419,7 @@ VirtioMetalDevice::setupQueue()
 {
     if (!fTransport.initQueue(&fCmdQueue, kCmdQueueIndex, kCmdQueueMaxSize))
         return false;
-    if (fCmdQueue.queueSize < 4)
+    if (fCmdQueue.queueSize < kMinQueueSize)
         return false;
     fTransport.enableFreeList(&fCmdQueue);
     fInFlight = (VirtioMetalSlot **)IOMallocZero(sizeof(VirtioMetalSlot *) * fCmdQueue.queueSize);
@@ -495,9 +504,9 @@ VirtioMetalDevice::interruptOccurred(IOInterruptEventSource *source, int)
     if (!isr)
         return;
     IOLockLock(fLock);
-    if (isr & 1u)
+    if (isr & kIsrQueueBit)
         drainLocked();
-    if (isr & 2u)
+    if (isr & kIsrConfigBit)
         handleConfigChangeLocked();
     IOLockUnlock(fLock);
 }
@@ -781,7 +790,7 @@ VirtioMetalDevice::submitRPCInline(const struct kmtl_req_hdr *req,
     bool useIndirect = fIndirect && totalDescs > 1;
     if (!useIndirect && totalDescs > fCmdQueue.queueSize)
         return kIOReturnMessageTooLarge;
-    if (useIndirect && totalDescs > 0xFFFFu)
+    if (useIndirect && totalDescs > kMaxIndirectDescs)
         return kIOReturnMessageTooLarge;
 
     IOBufferMemoryDescriptor *dynTableMem = NULL;
@@ -968,7 +977,7 @@ VirtioMetalDevice::submitRPCInline(const struct kmtl_req_hdr *req,
                           ? kSlowSpinUs
                           : kSpinUs;
     uint64_t spinDelta = 0;
-    nanoseconds_to_absolutetime((uint64_t)spinUs * 1000ULL, &spinDelta);
+    nanoseconds_to_absolutetime((uint64_t)spinUs * (uint64_t)kNsPerUs, &spinDelta);
     AbsoluteTime spinStart = 0;
     clock_get_uptime(&spinStart);
     AbsoluteTime spinLimit = spinStart + spinDelta;

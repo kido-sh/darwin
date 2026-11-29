@@ -46,6 +46,7 @@ public:
     enum {
         kMaxInlineInBytes  = 2048u,
         kMaxInlineOutBytes = 512u,
+        kMaxTopoTimeoutMs  = 60000u,
     };
 
     IOReturn submitRPC(const struct kmtl_req_hdr *req,

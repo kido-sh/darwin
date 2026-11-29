@@ -27,6 +27,30 @@
  * that is going to accept a key does so within the first couple of tries. */
 #define EBS_MAX_ATTEMPTS 16
 
+/* XNU kernel VA/layout and ACPI/EFI table constants. */
+#define XNU_KVA_BASE      0xFFFFFF8000000000ULL
+#define XNU_NKPT_LIMIT    0x3E800000ULL
+#define XNU_L2_MASK       0x1FFFFFULL
+#define XNU_X86_LOAD_BASE 0x100000ULL
+#define XNU_DEF_FSB_HZ    100000000ULL
+#define XNU_FB_PHYS_TAG   1ULL
+
+#define EFI_RT_COPY_OFF   0x200
+#define EFI_CFG_COPY_OFF  0x400
+#define EFI_CFG64_OFF     0x800
+#define EFI_CFG64_STRIDE  24
+#define EFI_ST64_RT_OFF   0x58
+#define EFI_ST64_CNT_OFF  0x68
+#define EFI_ST64_CFG_OFF  0x70
+#define EFI_ST64_HDR_SZ   0x78
+
+#define RSDP_XSDT_OFF     24
+#define ACPI_LEN_OFF      4
+#define ACPI_HDR_SZ       36
+#define MCFG_BASE_OFF     44
+#define MCFG_START_BUS    54
+#define MCFG_END_BUS      55
+
 static UINT64 align_up_u64(UINT64 v, UINT64 a) {
   return (v + (a - 1)) & ~(a - 1);
 }
@@ -48,13 +72,13 @@ static UINT64 acpi_find_table(AppContext *ctx, const CHAR8 *sig) {
   if (!rsdp_addr) return 0;
 
   /* RSDP: +24 = XSDT physical address (8 bytes) */
-  UINT64 xsdt_addr = *(UINT64 *)(UINTN)(rsdp_addr + 24);
+  UINT64 xsdt_addr = *(UINT64 *)(UINTN)(rsdp_addr + RSDP_XSDT_OFF);
   if (!xsdt_addr) return 0;
 
   /* XSDT header: +4 = length (4 bytes); entries start at +36, each 8 bytes */
-  UINT32 xsdt_len = *(UINT32 *)(UINTN)(xsdt_addr + 4);
-  UINTN  n_entries = (xsdt_len - 36) / 8;
-  UINT64 *entries  = (UINT64 *)(UINTN)(xsdt_addr + 36);
+  UINT32 xsdt_len = *(UINT32 *)(UINTN)(xsdt_addr + ACPI_LEN_OFF);
+  UINTN  n_entries = (xsdt_len - ACPI_HDR_SZ) / sizeof(UINT64);
+  UINT64 *entries  = (UINT64 *)(UINTN)(xsdt_addr + ACPI_HDR_SZ);
 
   for (UINTN i = 0; i < n_entries; i++) {
     UINT64 tbl = entries[i];
@@ -366,7 +390,7 @@ EFI_STATUS boot_build_args(
             AllocateAddress, EfiLoaderData, 1, &tbl_phys))) {
       UINT8 *page = (UINT8 *)(UINTN)tbl_phys;
       EFI_SYSTEM_TABLE *st_copy = (EFI_SYSTEM_TABLE *)page;
-      EFI_RUNTIME_SERVICES *rt_copy = (EFI_RUNTIME_SERVICES *)(page + 0x200);
+      EFI_RUNTIME_SERVICES *rt_copy = (EFI_RUNTIME_SERVICES *)(page + EFI_RT_COPY_OFF);
       state->rt_table_phys = (UINT64)(UINTN)rt_copy;
 
       XnuCopyMem(st_copy, ctx->st, sizeof(EFI_SYSTEM_TABLE));
@@ -380,7 +404,7 @@ EFI_STATUS boot_build_args(
        * (current_task() is still NULL this early).
        */
       st_copy->RuntimeServices =
-          (EFI_RUNTIME_SERVICES *)(UINTN)(0xFFFFFF8000000000ULL |
+          (EFI_RUNTIME_SERVICES *)(UINTN)(XNU_KVA_BASE |
                                           (UINT64)(UINTN)rt_copy);
 
       /* Also copy the EFI configuration table array to conventional memory
@@ -392,7 +416,7 @@ EFI_STATUS boot_build_args(
        *         page+0x400=EFI_CONFIGURATION_TABLE[n] */
       if (ctx->st->NumberOfTableEntries > 0 && ctx->st->ConfigurationTable) {
         EFI_CONFIGURATION_TABLE *cfg_copy =
-            (EFI_CONFIGURATION_TABLE *)(page + 0x400);
+            (EFI_CONFIGURATION_TABLE *)(page + EFI_CFG_COPY_OFF);
         UINTN cfg_size =
             ctx->st->NumberOfTableEntries * sizeof(EFI_CONFIGURATION_TABLE);
         XnuCopyMem(cfg_copy, ctx->st->ConfigurationTable, cfg_size);
@@ -411,17 +435,17 @@ EFI_STATUS boot_build_args(
          */
         if (sizeof(VOID *) == 4) {
           UINT8  *st_bytes = (UINT8 *)st_copy;
-          UINT8  *wide     = (UINT8 *)(page + 0x800);
+          UINT8  *wide     = (UINT8 *)(page + EFI_CFG64_OFF);
           UINTN   entries  = ctx->st->NumberOfTableEntries;
           UINTN   i;
 
           /* One page is allocated for all of this, so the widened array has
-           * 0x1000 - 0x800 bytes to live in. Firmware reports ~10 entries;
-           * refuse rather than run off the page if that ever grows. */
-          if (entries > (0x1000 - 0x800) / 24) {
+           * EFI_PAGE_SIZE - EFI_CFG64_OFF bytes to live in. Firmware reports
+           * ~10 entries; refuse rather than run off the page if that ever grows. */
+          if (entries > (EFI_PAGE_SIZE - EFI_CFG64_OFF) / EFI_CFG64_STRIDE) {
             serial_trace((CONST CHAR8 *)"WARNING cfg entries exceed page, clamping ",
                          (UINT64)entries);
-            entries = (0x1000 - 0x800) / 24;
+            entries = (EFI_PAGE_SIZE - EFI_CFG64_OFF) / EFI_CFG64_STRIDE;
           }
 
           /* Widen each entry to the 64-bit layout: GUID (16) + 8-byte
@@ -429,16 +453,16 @@ EFI_STATUS boot_build_args(
           for (i = 0; i < entries; i++) {
             UINT8 *src = (UINT8 *)ctx->st->ConfigurationTable +
                          i * sizeof(EFI_CONFIGURATION_TABLE);
-            UINT8 *dst = wide + i * 24;
+            UINT8 *dst = wide + i * EFI_CFG64_STRIDE;
             UINTN  b;
             UINT64 vendor_table;
 
-            for (b = 0; b < 16; b++)      /* VendorGuid */
+            for (b = 0; b < sizeof(EFI_GUID); b++)      /* VendorGuid */
               dst[b] = src[b];
 
             vendor_table = (UINT64)(UINTN)((EFI_CONFIGURATION_TABLE *)src)->VendorTable;
-            for (b = 0; b < 8; b++)
-              dst[16 + b] = (UINT8)(vendor_table >> (8 * b));
+            for (b = 0; b < sizeof(UINT64); b++)
+              dst[sizeof(EFI_GUID) + b] = (UINT8)(vendor_table >> (8 * b));
           }
 
           /* The 64-bit aliases, written past the 32-bit struct's end. */
@@ -447,9 +471,9 @@ EFI_STATUS boot_build_args(
             UINT64 wide_table   = (UINT64)(UINTN)wide;
             UINTN  b;
 
-            for (b = 0; b < 8; b++) {
-              st_bytes[0x68 + b] = (UINT8)(wide_entries >> (8 * b));
-              st_bytes[0x70 + b] = (UINT8)(wide_table   >> (8 * b));
+            for (b = 0; b < sizeof(UINT64); b++) {
+              st_bytes[EFI_ST64_CNT_OFF + b] = (UINT8)(wide_entries >> (8 * b));
+              st_bytes[EFI_ST64_CFG_OFF + b] = (UINT8)(wide_table   >> (8 * b));
             }
           }
 
@@ -461,15 +485,15 @@ EFI_STATUS boot_build_args(
            * and do not collide.
            */
           {
-            UINT64 rt_va = 0xFFFFFF8000000000ULL | (UINT64)(UINTN)rt_copy;
+            UINT64 rt_va = XNU_KVA_BASE | (UINT64)(UINTN)rt_copy;
             UINTN  b;
 
-            for (b = 0; b < 8; b++)
-              st_bytes[0x58 + b] = (UINT8)(rt_va >> (8 * b));
+            for (b = 0; b < sizeof(UINT64); b++)
+              st_bytes[EFI_ST64_RT_OFF + b] = (UINT8)(rt_va >> (8 * b));
 
             /* Every consumer CRCs HeaderSize bytes, so it has to cover the
              * aliases now that they carry meaning. */
-            st_copy->Hdr.HeaderSize = 0x78;
+            st_copy->Hdr.HeaderSize = EFI_ST64_HDR_SZ;
           }
 
           serial_trace((CONST CHAR8 *)"cfg64 table", (UINT64)(UINTN)wide);
@@ -493,7 +517,7 @@ EFI_STATUS boot_build_args(
 
       args->efiSystemTable = (UINT32)(UINTN)tbl_phys;
       log_info(L"EFI tables copied to 0x%lx (st) / 0x%lx (rt)\r\n",
-               (UINT64)tbl_phys, (UINT64)(tbl_phys + 0x200));
+               (UINT64)tbl_phys, (UINT64)(tbl_phys + EFI_RT_COPY_OFF));
     } else {
       args->efiSystemTable = (UINT32)(UINTN)ctx->st;
       log_info(L"EFI table copy failed, using original 0x%lx\r\n",
@@ -507,7 +531,7 @@ EFI_STATUS boot_build_args(
       UINT8 *map = (UINT8 *)state->memory_map;
       UINT32 desc_sz = (UINT32)state->descriptor_size;
       UINT32 map_sz = (UINT32)state->memory_map_size;
-      UINT32 min_pg = 0xFFFFFFFFU;
+      UINT32 min_pg = UINT32_MAX;
       UINT32 max_pg = 0;
 
       for (UINT32 off = 0; off + desc_sz <= map_sz; off += desc_sz) {
@@ -582,7 +606,7 @@ EFI_STATUS boot_build_args(
 
   /* FSBFrequency: Ivy Bridge-E (Mac Pro 6,1) uses 100 MHz BCLK.
    * XNU's tsc_init reads this from boot_args if the DT is unavailable. */
-  args->FSBFrequency = 100000000ULL;
+  args->FSBFrequency = XNU_DEF_FSB_HZ;
 
   /* pciConfigSpaceBaseAddress / StartBus / EndBus: from ACPI MCFG.
    * boot.efi reads MCFG[0] allocation structure at offset +44. */
@@ -592,9 +616,9 @@ EFI_STATUS boot_build_args(
       /* MCFG allocation structure starts at offset 44 (36 header + 8 reserved).
        * BaseAddress[8] at +44, SegmentGroup[2] at +52, StartBus[1] at +54,
        * EndBus[1] at +55. */
-      args->pciConfigSpaceBaseAddress   = *(UINT64 *)(UINTN)(mcfg + 44);
-      args->pciConfigSpaceStartBusNumber = *(UINT8  *)(UINTN)(mcfg + 54);
-      args->pciConfigSpaceEndBusNumber   = *(UINT8  *)(UINTN)(mcfg + 55);
+      args->pciConfigSpaceBaseAddress   = *(UINT64 *)(UINTN)(mcfg + MCFG_BASE_OFF);
+      args->pciConfigSpaceStartBusNumber = *(UINT8  *)(UINTN)(mcfg + MCFG_START_BUS);
+      args->pciConfigSpaceEndBusNumber   = *(UINT8  *)(UINTN)(mcfg + MCFG_END_BUS);
       log_info(L"MCFG: PCI base=0x%lx bus=%u-%u\r\n",
                args->pciConfigSpaceBaseAddress,
                args->pciConfigSpaceStartBusNumber,
@@ -759,13 +783,13 @@ EFI_STATUS boot_fill_video(
    * interprets an untagged v_baseAddr as an already-mapped kernel VA; bit 0
    * is its explicit "physical address, map this" tag (initialize_screen()
    * masks the low two bits before ml_io_map_unmappable()). */
-  args->Video.v_baseAddr = vi.base_addr | 1ULL;
+  args->Video.v_baseAddr = vi.base_addr | XNU_FB_PHYS_TAG;
 
   // the kernel reads the 64-bit Video above, VideoV1 is only for old kernels and can't hold a high framebuffer
-  if (vi.base_addr > 0xFFFFFFFFULL)
+  if (vi.base_addr > UINT32_MAX)
     log_info(L"boot_fill_video: framebuffer 0x%lx is above 4GB, VideoV1 left empty\r\n",
              vi.base_addr);
-  args->VideoV1.v_baseAddr = vi.base_addr > 0xFFFFFFFFULL ? 0 : (UINT32)vi.base_addr;
+  args->VideoV1.v_baseAddr = vi.base_addr > UINT32_MAX ? 0 : (UINT32)vi.base_addr;
   args->VideoV1.v_display  = (UINT32)vi.display;
   args->VideoV1.v_rowBytes = (UINT32)vi.row_bytes;
   args->VideoV1.v_width    = (UINT32)vi.width;
@@ -1007,7 +1031,7 @@ EFI_STATUS exit_boot_services_retry(
        * tables from that slid base, so the runtime VA window MUST be computed
        * relative to it, otherwise pmap_map_bd sees VAs with no page table.
        */
-      UINT64 kaddr    = 0x100000ULL + ctx->kslide;
+      UINT64 kaddr    = XNU_X86_LOAD_BASE + ctx->kslide;
       UINT64 va_base  = XNU_RT_VA_BASE;
 
       UINT64 va_cursor   = va_base;
@@ -1020,7 +1044,7 @@ EFI_STATUS exit_boot_services_retry(
 #if defined(PD_ARCH_X86)
         // the firmware's own pointers must be kernel addresses: efi_init maps the window
         // there, and the low alias is user space whenever a task's pmap is loaded
-        d->VirtualStart = 0xFFFFFF8000000000ULL | va_cursor;
+        d->VirtualStart = XNU_KVA_BASE | va_cursor;
 #else
         d->VirtualStart = va_cursor;
 #endif
@@ -1031,11 +1055,11 @@ EFI_STATUS exit_boot_services_retry(
       }
 
       /* Grow ksize so physfree covers the packed runtime region (2MB-rounded). */
-      UINT64 new_kend = (va_cursor + 0x1FFFFFULL) & ~0x1FFFFFULL;
+      UINT64 new_kend = (va_cursor + XNU_L2_MASK) & ~XNU_L2_MASK;
 #if defined(PD_ARCH_X86)
       // physfree also covers the boot-info block above the window, as it did when the block sat below it
-      if (new_kend < ((XNU_BOOTINFO_END + 0x1FFFFFULL) & ~0x1FFFFFULL))
-        new_kend = (XNU_BOOTINFO_END + 0x1FFFFFULL) & ~0x1FFFFFULL;
+      if (new_kend < ((XNU_BOOTINFO_END + XNU_L2_MASK) & ~XNU_L2_MASK))
+        new_kend = (XNU_BOOTINFO_END + XNU_L2_MASK) & ~XNU_L2_MASK;
 #endif
       state->args->ksize = (UINT32)(new_kend - kaddr);
 
@@ -1045,7 +1069,7 @@ EFI_STATUS exit_boot_services_retry(
       serial_trace((CONST CHAR8 *)"SVAM ksize     ", (UINT64)state->args->ksize);
       // some firmware never returns from SetVirtualAddressMap with the window at 0x4200000, so it stays
       // at 0x3200000 and a window that would reach the boot-info block goes without runtime services
-      if (va_cursor > 0x3E800000ULL || va_cursor > XNU_BOOTINFO_BASE) {
+      if (va_cursor > XNU_NKPT_LIMIT || va_cursor > XNU_BOOTINFO_BASE) {
         // the runtime regions do not fit below the kernel's early page tables, as on boards whose firmware
         // marks large device windows runtime. the kernel runs without runtime services then, as Linux's
         // efi=noruntime: nothing is marked runtime for it to map, and the copied runtime table fails its signature
@@ -1058,7 +1082,7 @@ EFI_STATUS exit_boot_services_retry(
           ((EFI_MEMORY_DESCRIPTOR *)(rmap + roff))->Attribute &= ~EFI_MEMORY_RUNTIME;
         if (state->rt_table_phys)
           ((EFI_RUNTIME_SERVICES *)(UINTN)state->rt_table_phys)->Hdr.Signature = 0;
-        state->args->ksize = (UINT32)(((XNU_BOOTINFO_END + 0x1FFFFFULL) & ~0x1FFFFFULL) - kaddr);
+        state->args->ksize = (UINT32)(((XNU_BOOTINFO_END + XNU_L2_MASK) & ~XNU_L2_MASK) - kaddr);
         if (state->args) {
           state->args->efiRuntimeServicesPageStart = 0;
           state->args->efiRuntimeServicesPageCount = 0;

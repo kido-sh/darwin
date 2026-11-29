@@ -2,7 +2,7 @@
  * Copyright (c) 2026 The kido authors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Stage G2 Metal Display + QuartzCore.framework (CAMetalLayer) live 3D demo and verifier.
+ * Metal Display + QuartzCore.framework (CAMetalLayer) live 3D demo and verifier.
  *
  * Renders a real-time depth-buffered 3D scene (Phong-shaded rotating torus + orbiting
  * cube over a studio radial gradient) through CAMetalLayer.nextDrawable and

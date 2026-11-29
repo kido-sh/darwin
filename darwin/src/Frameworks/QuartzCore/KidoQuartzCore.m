@@ -9,6 +9,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum {
+    kInitHandlerCap = 4,
+    kMinDrawables   = 2,
+    kMaxDrawables   = 3,
+    kDefDrawables   = 3,
+    kMinScaleMilli  = 500,
+};
+
+static const double kSecPerNs      = 1e-9;
+static const double kNsPerSec      = 1e9;
+static const double kScaleMilliDiv = 1000.0;
+
 /* --- CACurrentMediaTime --- */
 
 CFTimeInterval
@@ -25,7 +37,7 @@ CACurrentMediaTime(void)
     });
     uint64_t ticks = mach_absolute_time();
     double ns = (double)ticks * ((double)sTimebase.numer / (double)sTimebase.denom);
-    return ns * 1e-9;
+    return ns * kSecPerNs;
 }
 
 /* --- CALayer --- */
@@ -256,7 +268,7 @@ CACurrentMediaTime(void)
         invokeNow = YES;
     } else {
         if (_handlerCount == _handlerCap) {
-            size_t nc = _handlerCap ? (_handlerCap * 2) : 4;
+            size_t nc = _handlerCap ? (_handlerCap * 2) : kInitHandlerCap;
             MTLDrawablePresentedHandler *na = (MTLDrawablePresentedHandler *)realloc(
                 _handlers, nc * sizeof(MTLDrawablePresentedHandler));
             if (na) {
@@ -321,7 +333,7 @@ CACurrentMediaTime(void)
                              minDurationNs:minDurationNs
                         outPresentedTimeNs:&presentedNs
                              outStateFlags:&stateFlags];
-    double pt = presentedNs > 0 ? ((double)presentedNs * 1e-9) : CACurrentMediaTime();
+    double pt = presentedNs > 0 ? ((double)presentedNs * kSecPerNs) : CACurrentMediaTime();
     [self kidoInvokePresentedHandlersWithTime:pt];
 }
 
@@ -333,7 +345,7 @@ CACurrentMediaTime(void)
 - (void)presentAtTime:(CFTimeInterval)presentationTime
 {
     uint64_t ns = (presentationTime > 0.0 && isfinite(presentationTime))
-                      ? (uint64_t)(presentationTime * 1e9)
+                      ? (uint64_t)(presentationTime * kNsPerSec)
                       : 0;
     [self kidoPresentStandaloneWithFlags:KMTL_PRESENT_FLAG_AT_TIME
                             targetTimeNs:ns
@@ -343,7 +355,7 @@ CACurrentMediaTime(void)
 - (void)presentAfterMinimumDuration:(CFTimeInterval)duration
 {
     uint64_t ns = (duration > 0.0 && isfinite(duration))
-                      ? (uint64_t)(duration * 1e9)
+                      ? (uint64_t)(duration * kNsPerSec)
                       : 0;
     [self kidoPresentStandaloneWithFlags:KMTL_PRESENT_FLAG_AFTER_MIN_DUR
                             targetTimeNs:0
@@ -366,7 +378,7 @@ CACurrentMediaTime(void)
         _drawableSize.width = 0.0;
         _drawableSize.height = 0.0;
         _userSetDrawableSize = NO;
-        _maximumDrawableCount = 3;
+        _maximumDrawableCount = kDefDrawables;
         _presentsWithTransaction = NO;
         _displaySyncEnabled = YES;
         _allowsNextDrawableTimeout = YES;
@@ -491,10 +503,10 @@ CACurrentMediaTime(void)
 
 - (void)setMaximumDrawableCount:(NSUInteger)maximumDrawableCount
 {
-    if (maximumDrawableCount < 2)
-        maximumDrawableCount = 2;
-    if (maximumDrawableCount > 3)
-        maximumDrawableCount = 3;
+    if (maximumDrawableCount < kMinDrawables)
+        maximumDrawableCount = kMinDrawables;
+    if (maximumDrawableCount > kMaxDrawables)
+        maximumDrawableCount = kMaxDrawables;
     pthread_mutex_lock(&_layerLock);
     if (_maximumDrawableCount != maximumDrawableCount) {
         _maximumDrawableCount = maximumDrawableCount;
@@ -572,8 +584,8 @@ CACurrentMediaTime(void)
         return;
     _lastInfo = *info;
     _lastStateFlags = info->state_flags;
-    if (info->scale_milli >= 500)
-        _contentsScale = (CGFloat)info->scale_milli / 1000.0;
+    if (info->scale_milli >= kMinScaleMilli)
+        _contentsScale = (CGFloat)info->scale_milli / kScaleMilliDiv;
     if (!_userSetDrawableSize && info->width > 0 && info->height > 0) {
         _drawableSize.width = (CGFloat)info->width;
         _drawableSize.height = (CGFloat)info->height;

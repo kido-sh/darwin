@@ -21,6 +21,7 @@ MAPPING = "## Which license covers which files"
 TICKS = re.compile(r"`([^`]+)`")
 SPDX_LINE = re.compile(r"SPDX-License-Identifier:\s*([A-Za-z0-9 ().+-]+?)\s*(?:\*/|-->|$)", re.M)
 OPERATORS = {"AND", "OR", "WITH"}
+SPDX_SCAN_BYTES = 8192
 
 
 def glob_to_regex(glob):
@@ -87,7 +88,7 @@ def main():
         if os.path.islink(full) or not os.path.isfile(full):
             continue
         with open(full, "rb") as fh:
-            head = fh.read(8192).decode("utf-8", "replace")
+            head = fh.read(SPDX_SCAN_BYTES).decode("utf-8", "replace")
         for expr in SPDX_LINE.findall(head):
             used |= spdx_ids(expr)
     missing = sorted((named | used) - texts)

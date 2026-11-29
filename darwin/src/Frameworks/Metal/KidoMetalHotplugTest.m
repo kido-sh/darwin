@@ -2,7 +2,7 @@
  * Copyright (c) 2026 The kido authors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Host-runnable MRC unit tests for KidoMetal Phase 2B multi-GPU hotplug,
+ * Host-runnable MRC unit tests for KidoMetal multi-GPU hotplug,
  * MTLCopyAllDevicesWithObserver notifications, zero-BAR4 MTLStorageModePrivate,
  * 64-bit PB-scale metadata, and KMTL_ERR_DEV_REMOVED -> MTLCommandBufferErrorDeviceRemoved.
  */
@@ -333,7 +333,7 @@ main(void)
 
         /* Attach slot 0 + slot 1000 (proves no 16-slot cap + 2 PiB private VRAM) */
         pthread_mutex_lock(&gMock.lock);
-        gMock.slots[0] = makeMockSlot(0, 1, "Apple M4 Max", 64ULL << 30, 0);
+        gMock.slots[0] = makeMockSlot(0, 1, "Kido Virtual GPU", 64ULL << 30, 0);
         gMock.slots[1] = makeMockSlot(1000, 2, "Remote-PB-Cluster", 2ULL << 50, KMTL_SLOT_FLAG_REMOTE);
         gMock.slotCount = 2;
         gMock.epoch = 1;

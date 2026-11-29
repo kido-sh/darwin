@@ -8,6 +8,19 @@
 #include <string.h>
 #include <sys/time.h>
 
+enum {
+    kInitConstCap     = 16u,
+    kMaxConstCount    = 65536u,
+    kInitWaiterCap    = 8,
+    kCaptureUnsuppErr = 1,
+};
+
+static const uint64_t kMsPerSec = 1000ULL;
+static const uint64_t kNsPerUs  = 1000ULL;
+static const uint64_t kNsPerMs  = 1000000ULL;
+static const uint64_t kNsPerSec = 1000000000ULL;
+static const uint64_t kInfMsDiv = 2000ULL;
+
 NSString *const MTLLibraryErrorDomain = @"MTLLibraryErrorDomain";
 NSString *const MTLCommandBufferErrorDomain = @"MTLCommandBufferErrorDomain";
 NSString *const MTLCommandBufferEncoderInfoErrorKey = @"MTLCommandBufferEncoderInfoErrorKey";
@@ -189,12 +202,12 @@ KidoMTLDataTypeSize(MTLDataType type)
         }
     }
 
-    if (_count >= 65536u)
+    if (_count >= kMaxConstCount)
         return;
     if (_count == _cap) {
-        uint32_t newCap = _cap ? (_cap * 2u) : 16u;
-        if (newCap < _cap || newCap > 65536u)
-            newCap = 65536u;
+        uint32_t newCap = _cap ? (_cap * 2u) : kInitConstCap;
+        if (newCap < _cap || newCap > kMaxConstCount)
+            newCap = kMaxConstCount;
         KidoFuncConstEntry *ne = (KidoFuncConstEntry *)realloc(_entries, sizeof(KidoFuncConstEntry) * (size_t)newCap);
         if (!ne)
             return;
@@ -439,7 +452,7 @@ KidoMTLDataTypeSize(MTLDataType type)
 {
     self = [super init];
     if (self) {
-        _maxCommandBufferCount = 64;
+        _maxCommandBufferCount = KMTL_DEF_MAX_CBS;
     }
     return self;
 }
@@ -871,20 +884,20 @@ KidoMTLDataTypeSize(MTLDataType type)
 
 - (BOOL)waitUntilSignaledValue:(uint64_t)value timeoutMS:(uint64_t)milliseconds
 {
-    BOOL infinite = (milliseconds >= ((uint64_t)INT64_MAX / 2000ULL));
+    BOOL infinite = (milliseconds >= ((uint64_t)INT64_MAX / kInfMsDiv));
     struct timespec ts;
     memset(&ts, 0, sizeof(ts));
     if (!infinite) {
         struct timeval tv;
         gettimeofday(&tv, NULL);
-        uint64_t addSec = milliseconds / 1000ULL;
-        uint64_t ns = (uint64_t)tv.tv_usec * 1000ULL + (milliseconds % 1000ULL) * 1000000ULL;
-        addSec += ns / 1000000000ULL;
+        uint64_t addSec = milliseconds / kMsPerSec;
+        uint64_t ns = (uint64_t)tv.tv_usec * kNsPerUs + (milliseconds % kMsPerSec) * kNsPerMs;
+        addSec += ns / kNsPerSec;
         if ((uint64_t)tv.tv_sec > (uint64_t)INT64_MAX - addSec) {
             infinite = YES;
         } else {
             ts.tv_sec = tv.tv_sec + (time_t)addSec;
-            ts.tv_nsec = (long)(ns % 1000000000ULL);
+            ts.tv_nsec = (long)(ns % kNsPerSec);
         }
     }
 
@@ -919,7 +932,7 @@ KidoMTLDataTypeSize(MTLDataType type)
         curVal = _signaledValue;
     } else {
         if (_waiterCount == _waiterCap) {
-            size_t nc = _waiterCap ? (_waiterCap * 2) : 8;
+            size_t nc = _waiterCap ? (_waiterCap * 2) : kInitWaiterCap;
             KidoSharedEventWaiter *nw = (KidoSharedEventWaiter *)realloc(
                 _waiters, sizeof(KidoSharedEventWaiter) * nc);
             if (nw) {
@@ -1047,7 +1060,7 @@ KidoMTLDataTypeSize(MTLDataType type)
 {
     (void)descriptor;
     if (error)
-        *error = KidoMakeError(MTLDeviceErrorDomain, 1, NULL, 0, @"GPU capture is not supported");
+        *error = KidoMakeError(MTLDeviceErrorDomain, kCaptureUnsuppErr, NULL, 0, @"GPU capture is not supported");
     return NO;
 }
 - (void)startCaptureWithDevice:(id)device { (void)device; }

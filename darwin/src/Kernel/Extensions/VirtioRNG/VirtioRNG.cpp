@@ -13,8 +13,10 @@ OSDefineMetaClassAndStructors(VirtioRNG, IOService)
 enum {
     kRngQueueIndex     = 0,
     kRngQueueMaxSize   = 16,
+    kMinQueueSize      = 2,
     kRngChunkBytes     = 64,
     kBootPollTimeoutMs = 500,
+    kIsrQueueBit       = 1u,
 };
 
 static void
@@ -192,7 +194,7 @@ VirtioRNG::setupQueue()
 {
     if (!fTransport.initQueue(&fQueue, kRngQueueIndex, kRngQueueMaxSize))
         return false;
-    if (fQueue.queueSize < 2)
+    if (fQueue.queueSize < kMinQueueSize)
         return false;
     fTransport.enableFreeList(&fQueue);
     return true;
@@ -333,7 +335,7 @@ VirtioRNG::interruptOccurred(IOInterruptEventSource *source, int)
     }
 
     uint8_t isr = fTransport.readIsr();
-    if (!(isr & 1u))
+    if (!(isr & kIsrQueueBit))
         return;
 
     IOLockLock(fLock);

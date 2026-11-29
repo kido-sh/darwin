@@ -18,6 +18,9 @@ RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 LIC_TOKEN_RE = re.compile(r"^[A-Za-z0-9.+-]+$")
 PURL_RE = re.compile(r"^pkg:[a-z][a-z0-9.+-]*/[^\s+#?]+@[^\s+#?]+$")
 
+MIN_COMPONENTS = 20
+MAX_VERSIONS_BYTES = 16384
+
 # SPDX 2.3 Clause 7.24 allowed primaryPackagePurpose values.
 SPDX23_PURPOSES = {
     "APPLICATION",
@@ -198,9 +201,9 @@ def validate_versions(versions_path: Path) -> tuple[dict, list[str]]:
             errors.append(f"versions.json: image.created {img['created']!r} is not RFC3339 UTC")
 
     comps = data.get("components")
-    if not isinstance(comps, list) or len(comps) < 20:
+    if not isinstance(comps, list) or len(comps) < MIN_COMPONENTS:
         errors.append(
-            f"versions.json: expected >= 20 components, got {type(comps).__name__} "
+            f"versions.json: expected >= {MIN_COMPONENTS} components, got {type(comps).__name__} "
             f"len={len(comps) if isinstance(comps, list) else 0}"
         )
     else:
@@ -220,8 +223,8 @@ def validate_versions(versions_path: Path) -> tuple[dict, list[str]]:
             seen.add(name)
 
     size_bytes = versions_path.stat().st_size
-    if size_bytes > 16384:
-        errors.append(f"versions.json: unexpectedly large ({size_bytes} bytes > 16384)")
+    if size_bytes > MAX_VERSIONS_BYTES:
+        errors.append(f"versions.json: unexpectedly large ({size_bytes} bytes > {MAX_VERSIONS_BYTES})")
 
     return data, errors
 
@@ -280,8 +283,8 @@ def validate_sbom(sbom_path: Path, versions_data: dict | None) -> tuple[dict, li
 
     # 3. Packages
     packages = doc.get("packages")
-    if not isinstance(packages, list) or len(packages) < 20:
-        errors.append("sbom: packages must be a list with >= 20 entries")
+    if not isinstance(packages, list) or len(packages) < MIN_COMPONENTS:
+        errors.append(f"sbom: packages must be a list with >= {MIN_COMPONENTS} entries")
         return doc, errors
 
     pkg_ids: set[str] = {"SPDXRef-DOCUMENT"}

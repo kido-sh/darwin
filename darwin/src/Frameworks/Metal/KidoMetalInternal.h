@@ -15,6 +15,38 @@
 
 #define KMTL_EXPORT __attribute__((visibility("default")))
 
+/* --- Internal KidoMetal layout & default constants --- */
+
+enum {
+    KMTL_DEF_MAX_CBS    = 64u,
+    KMTL_MAX_CONST_SIZE = 64u,
+    KMTL_INLINE_STREAM  = 512u,
+    KMTL_INLINE_RETAIN  = 4u,
+    KMTL_CUBE_FACES     = 6u,
+    KMTL_WIRE_ALIGN     = 8u,
+    KMTL_BIND_NONE      = 0u,
+    KMTL_BIND_BUF       = 1u,
+    KMTL_BIND_BYTES     = 2u,
+};
+
+static inline size_t
+KidoAlign8(size_t n)
+{
+    return (n + (KMTL_WIRE_ALIGN - 1u)) & ~(size_t)(KMTL_WIRE_ALIGN - 1u);
+}
+
+static inline uint32_t
+KidoLo32(uint64_t v)
+{
+    return (uint32_t)(v & UINT32_MAX);
+}
+
+static inline uint32_t
+KidoHi32(uint64_t v)
+{
+    return (uint32_t)(v >> 32);
+}
+
 /* --- Apple Metal ABI structs & enums (verified against macOS 26.5 SDK) --- */
 
 typedef uint64_t MTLGPUAddress;
@@ -390,7 +422,7 @@ typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable> drawable);
 - (void)kidoInvokePresentedHandlersWithTime:(double)presentedTime;
 @end
 
-/* --- Stage G1 Graphics ABI Enums & Structs (verified against macOS SDK) --- */
+/* --- Graphics ABI Enums & Structs (verified against macOS SDK) --- */
 
 typedef NS_ENUM(NSUInteger, MTLPixelFormat) {
     MTLPixelFormatInvalid             = 0,
@@ -840,7 +872,7 @@ typedef struct {
     uint32_t index;
     uint32_t dataType;
     uint32_t valueLen;
-    uint8_t value[64];
+    uint8_t value[KMTL_MAX_CONST_SIZE];
 } KidoFuncConstEntry;
 
 KMTL_EXPORT
@@ -1085,7 +1117,7 @@ KMTL_EXPORT
 @protocol MTLRenderCommandEncoder <MTLCommandEncoder>
 @end
 
-/* --- Stage G1 Public Exported Graphics Descriptor Classes --- */
+/* --- Public Exported Graphics Descriptor Classes --- */
 
 KMTL_EXPORT
 @interface MTLTextureDescriptor : NSObject <NSCopying> {
@@ -1501,6 +1533,7 @@ void KidoMetalResetRegistryForTesting(void);
 - (BOOL)mapBufferHandle:(uint64_t)handle outAddr:(mach_vm_address_t *)outAddr outSize:(mach_vm_size_t *)outSize;
 - (void)unmapBufferHandle:(uint64_t)handle;
 - (void)adjustAllocatedSize:(int64_t)delta;
+- (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options;
 - (BOOL)supportsBFloat16;
 - (BOOL)kidoSupportsGraphics;
 - (BOOL)kidoSupportsDisplay;
@@ -1816,9 +1849,9 @@ typedef struct {
     size_t _streamLen;
     size_t _streamCap;
     BOOL _streamOverflow;
-    uint8_t _inlineStream[512];
+    uint8_t _inlineStream[KMTL_INLINE_STREAM];
 
-    id _inlineRetained[4];
+    id _inlineRetained[KMTL_INLINE_RETAIN];
     uint8_t _inlineRetainedCount;
     NSMutableArray *_retainedObjects;
     NSMutableArray *_syncInBuffers;
