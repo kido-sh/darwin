@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Block.h>
+#include <dispatch/dispatch.h>
 #include <pthread.h>
 #include <stdint.h>
 #include "kmtl_proto.h"
@@ -27,9 +28,38 @@ typedef const struct CGPath *CGPathRef;
 typedef struct CGColor *CGColorRef;
 #endif
 
+typedef struct CATransform3D {
+    CGFloat m11, m12, m13, m14;
+    CGFloat m21, m22, m23, m24;
+    CGFloat m31, m32, m33, m34;
+    CGFloat m41, m42, m43, m44;
+} CATransform3D;
+
+typedef struct CAFrameRateRange {
+    float minimum;
+    float maximum;
+    float preferred;
+} CAFrameRateRange;
+
+KCA_EXPORT extern const CATransform3D CATransform3DIdentity;
+KCA_EXPORT extern const CAFrameRateRange CAFrameRateRangeDefault;
+
+KCA_EXPORT BOOL CATransform3DIsIdentity(CATransform3D t);
+KCA_EXPORT BOOL CATransform3DEqualToTransform(CATransform3D a, CATransform3D b);
+KCA_EXPORT CATransform3D CATransform3DMakeTranslation(CGFloat tx, CGFloat ty, CGFloat tz);
+KCA_EXPORT CATransform3D CATransform3DMakeScale(CGFloat sx, CGFloat sy, CGFloat sz);
+KCA_EXPORT CATransform3D CATransform3DMakeRotation(CGFloat angle, CGFloat x, CGFloat y, CGFloat z);
+KCA_EXPORT CATransform3D CATransform3DConcat(CATransform3D a, CATransform3D b);
+
+KCA_EXPORT CAFrameRateRange CAFrameRateRangeMake(float minimum, float maximum, float preferred);
+KCA_EXPORT BOOL CAFrameRateRangeIsEqualToRange(CAFrameRateRange range, CAFrameRateRange other);
+
 typedef NSString *CAShapeLayerFillRule;
 typedef NSString *CAShapeLayerLineCap;
 typedef NSString *CAShapeLayerLineJoin;
+typedef NSString *CALayerContentsGravity;
+typedef NSString *CAMediaTimingFunctionName;
+typedef NSString *CAMediaTimingFillMode;
 
 KCA_EXPORT extern CAShapeLayerFillRule const kCAFillRuleNonZero;
 KCA_EXPORT extern CAShapeLayerFillRule const kCAFillRuleEvenOdd;
@@ -39,6 +69,30 @@ KCA_EXPORT extern CAShapeLayerLineJoin const kCALineJoinBevel;
 KCA_EXPORT extern CAShapeLayerLineCap const kCALineCapButt;
 KCA_EXPORT extern CAShapeLayerLineCap const kCALineCapRound;
 KCA_EXPORT extern CAShapeLayerLineCap const kCALineCapSquare;
+
+KCA_EXPORT extern CALayerContentsGravity const kCAGravityCenter;
+KCA_EXPORT extern CALayerContentsGravity const kCAGravityTop;
+KCA_EXPORT extern CALayerContentsGravity const kCAGravityBottom;
+KCA_EXPORT extern CALayerContentsGravity const kCAGravityLeft;
+KCA_EXPORT extern CALayerContentsGravity const kCAGravityRight;
+KCA_EXPORT extern CALayerContentsGravity const kCAGravityTopLeft;
+KCA_EXPORT extern CALayerContentsGravity const kCAGravityTopRight;
+KCA_EXPORT extern CALayerContentsGravity const kCAGravityBottomLeft;
+KCA_EXPORT extern CALayerContentsGravity const kCAGravityBottomRight;
+KCA_EXPORT extern CALayerContentsGravity const kCAGravityResize;
+KCA_EXPORT extern CALayerContentsGravity const kCAGravityResizeAspect;
+KCA_EXPORT extern CALayerContentsGravity const kCAGravityResizeAspectFill;
+
+KCA_EXPORT extern CAMediaTimingFunctionName const kCAMediaTimingFunctionLinear;
+KCA_EXPORT extern CAMediaTimingFunctionName const kCAMediaTimingFunctionEaseIn;
+KCA_EXPORT extern CAMediaTimingFunctionName const kCAMediaTimingFunctionEaseOut;
+KCA_EXPORT extern CAMediaTimingFunctionName const kCAMediaTimingFunctionEaseInEaseOut;
+KCA_EXPORT extern CAMediaTimingFunctionName const kCAMediaTimingFunctionDefault;
+
+KCA_EXPORT extern CAMediaTimingFillMode const kCAFillModeForwards;
+KCA_EXPORT extern CAMediaTimingFillMode const kCAFillModeBackwards;
+KCA_EXPORT extern CAMediaTimingFillMode const kCAFillModeBoth;
+KCA_EXPORT extern CAMediaTimingFillMode const kCAFillModeRemoved;
 
 enum {
     kKidoFillNonZero  = 0,
@@ -66,8 +120,20 @@ typedef struct {
     uint64_t geometryGen;
 } KidoCAShapeState;
 
+typedef struct {
+    void *surface;        /* retained IOSurfaceRef; release via KidoCAIOSurfaceStateRelease */
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixelFormat;
+    uint32_t bytesPerRow;
+    uint32_t hasToken;
+    uint8_t token[16];
+    uint64_t surfaceGen;
+} KidoCAIOSurfaceState;
+
 KCA_EXPORT CFTimeInterval CACurrentMediaTime(void);
 KCA_EXPORT void KidoCAShapeStateRelease(KidoCAShapeState *state);
+KCA_EXPORT void KidoCAIOSurfaceStateRelease(KidoCAIOSurfaceState *state);
 
 #ifdef __cplusplus
 }
@@ -94,6 +160,8 @@ typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable> drawable);
 @end
 
 @class CAMetalLayer;
+@class CAAnimation;
+@class CAMediaTimingFunction;
 
 @protocol CAMetalDrawable <MTLDrawable>
 @property (readonly) id texture;
@@ -141,19 +209,117 @@ typedef void (^MTLDrawablePresentedHandler)(id<MTLDrawable> drawable);
 @end
 
 KCA_EXPORT
+@interface CAMediaTimingFunction : NSObject {
+    float _c1x;
+    float _c1y;
+    float _c2x;
+    float _c2y;
+}
++ (instancetype)functionWithName:(CAMediaTimingFunctionName)name;
++ (instancetype)functionWithControlPoints:(float)c1x :(float)c1y :(float)c2x :(float)c2y;
+- (instancetype)initWithControlPoints:(float)c1x :(float)c1y :(float)c2x :(float)c2y;
+- (void)getControlPointAtIndex:(size_t)idx values:(float[2])ptr;
+@end
+
+KCA_EXPORT
+@interface CAAnimation : NSObject <NSCopying> {
+    CFTimeInterval _beginTime;
+    CFTimeInterval _duration;
+    float _speed;
+    CFTimeInterval _timeOffset;
+    float _repeatCount;
+    CFTimeInterval _repeatDuration;
+    BOOL _autoreverses;
+    CAMediaTimingFillMode _fillMode;
+    CAMediaTimingFunction *_timingFunction;
+    id _delegate;
+    BOOL _removedOnCompletion;
+}
++ (instancetype)animation;
+@property (nonatomic) CFTimeInterval beginTime;
+@property (nonatomic) CFTimeInterval duration;
+@property (nonatomic) float speed;
+@property (nonatomic) CFTimeInterval timeOffset;
+@property (nonatomic) float repeatCount;
+@property (nonatomic) CFTimeInterval repeatDuration;
+@property (nonatomic) BOOL autoreverses;
+@property (nonatomic, copy) CAMediaTimingFillMode fillMode;
+@property (nonatomic, retain) CAMediaTimingFunction *timingFunction;
+@property (nonatomic, retain) id delegate;
+@property (nonatomic, getter=isRemovedOnCompletion) BOOL removedOnCompletion;
+@end
+
+KCA_EXPORT
+@interface CAPropertyAnimation : CAAnimation {
+    NSString *_keyPath;
+    BOOL _additive;
+    BOOL _cumulative;
+}
++ (instancetype)animationWithKeyPath:(NSString *)path;
+@property (nonatomic, copy) NSString *keyPath;
+@property (nonatomic, getter=isAdditive) BOOL additive;
+@property (nonatomic, getter=isCumulative) BOOL cumulative;
+@end
+
+KCA_EXPORT
+@interface CABasicAnimation : CAPropertyAnimation {
+    id _fromValue;
+    id _toValue;
+    id _byValue;
+}
+@property (nonatomic, retain) id fromValue;
+@property (nonatomic, retain) id toValue;
+@property (nonatomic, retain) id byValue;
+@end
+
+KCA_EXPORT
+@interface CATransaction : NSObject
++ (void)begin;
++ (void)commit;
++ (void)flush;
++ (CFTimeInterval)animationDuration;
++ (void)setAnimationDuration:(CFTimeInterval)dur;
++ (CAMediaTimingFunction *)animationTimingFunction;
++ (void)setAnimationTimingFunction:(CAMediaTimingFunction *)function;
++ (BOOL)disableActions;
++ (void)setDisableActions:(BOOL)flag;
++ (void (^)(void))completionBlock;
++ (void)setCompletionBlock:(void (^)(void))block;
++ (id)valueForKey:(NSString *)key;
++ (void)setValue:(id)anObject forKey:(NSString *)key;
+@end
+
+KCA_EXPORT
 @interface CALayer : NSObject {
+    pthread_mutex_t _contentsLock;
     CGRect _frame;
     CGRect _bounds;
     CGPoint _position;
     CGPoint _anchorPoint;
     CGFloat _contentsScale;
+    CGFloat _zPosition;
+    CATransform3D _transform;
     float _opacity;
     CGFloat _cornerRadius;
+    CGFloat _borderWidth;
+    CGColorRef _borderColor;
+    float _shadowOpacity;
+    CGFloat _shadowRadius;
+    CGSize _shadowOffset;
+    CGColorRef _shadowColor;
     BOOL _opaque;
     BOOL _hidden;
     BOOL _masksToBounds;
+    BOOL _geometryFlipped;
     BOOL _needsDisplay;
+    BOOL _needsLayout;
     CGColorRef _backgroundColor;
+    void *_contentsRaw;
+    BOOL _contentsIsIOSurface;
+    uint64_t _contentsGen;
+    CALayerContentsGravity _contentsGravity;
+    NSDictionary *_actions;
+    NSMutableDictionary *_animations;
     NSString *_name;
     CALayer *_superlayer;
     NSMutableArray *_sublayers;
@@ -165,21 +331,96 @@ KCA_EXPORT
 @property (nonatomic) CGPoint position;
 @property (nonatomic) CGPoint anchorPoint;
 @property (nonatomic) CGFloat contentsScale;
+@property (nonatomic) CGFloat zPosition;
+@property (nonatomic) CATransform3D transform;
 @property (nonatomic) float opacity;
 @property (nonatomic) CGFloat cornerRadius;
+@property (nonatomic) CGFloat borderWidth;
+@property (nonatomic) CGColorRef borderColor;
+@property (nonatomic) float shadowOpacity;
+@property (nonatomic) CGFloat shadowRadius;
+@property (nonatomic) CGSize shadowOffset;
+@property (nonatomic) CGColorRef shadowColor;
 @property (nonatomic, getter=isOpaque) BOOL opaque;
 @property (nonatomic, getter=isHidden) BOOL hidden;
 @property (nonatomic) BOOL masksToBounds;
+@property (nonatomic, getter=isGeometryFlipped) BOOL geometryFlipped;
 @property (nonatomic) CGColorRef backgroundColor;
+@property (nonatomic, retain) id contents;
+@property (nonatomic, copy) CALayerContentsGravity contentsGravity;
+@property (nonatomic, copy) NSDictionary *actions;
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, readonly) CALayer *superlayer;
 @property (nonatomic, copy) NSArray *sublayers;
 @property (nonatomic, assign) id delegate;
 - (void)addSublayer:(CALayer *)layer;
+- (void)insertSublayer:(CALayer *)layer atIndex:(unsigned)idx;
+- (void)insertSublayer:(CALayer *)layer below:(CALayer *)sibling;
+- (void)insertSublayer:(CALayer *)layer above:(CALayer *)sibling;
 - (void)removeFromSuperlayer;
 - (void)setNeedsDisplay;
 - (BOOL)needsDisplay;
 - (void)displayIfNeeded;
+- (void)display;
+- (void)setNeedsLayout;
+- (BOOL)needsLayout;
+- (void)layoutIfNeeded;
+- (void)layoutSublayers;
+- (void)addAnimation:(CAAnimation *)anim forKey:(NSString *)key;
+- (void)removeAnimationForKey:(NSString *)key;
+- (void)removeAllAnimations;
+- (CAAnimation *)animationForKey:(NSString *)key;
+- (NSArray *)animationKeys;
+- (BOOL)kidoCopyContentsIOSurfaceState:(KidoCAIOSurfaceState *)outState;
+@end
+
+KCA_EXPORT
+@interface CAIOSurfaceLayer : CALayer {
+    pthread_mutex_t _surfaceLock;
+    void *_surface;
+    uint64_t _surfaceGen;
+    CGSize _drawableSize;
+    BOOL _wantsExtendedDynamicRangeContent;
+}
+@property (nonatomic) void *surface;
+@property (nonatomic) CGSize drawableSize;
+@property (nonatomic) BOOL wantsExtendedDynamicRangeContent;
+- (void)kidoCopyIOSurfaceState:(KidoCAIOSurfaceState *)outState;
++ (void)kidoReleaseIOSurfaceState:(KidoCAIOSurfaceState *)state;
+- (uint64_t)kidoSurfaceGeneration;
+@end
+
+KCA_EXPORT
+@interface IOSurfaceLayer : CAIOSurfaceLayer
+@end
+
+KCA_EXPORT
+@interface CADisplayLink : NSObject {
+    pthread_mutex_t _lock;
+    id _target;
+    SEL _selector;
+    CFRunLoopRef _runLoop;
+    CFRunLoopSourceRef _rlSource;
+    void *_timerSource; /* dispatch_source_t retained while active */
+    CFTimeInterval _timestamp;
+    CFTimeInterval _duration;
+    CFTimeInterval _targetTimestamp;
+    NSInteger _preferredFramesPerSecond;
+    CAFrameRateRange _preferredFrameRateRange;
+    BOOL _paused;
+    BOOL _invalidated;
+    BOOL _scheduled;
+}
++ (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel;
+- (void)addToRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode;
+- (void)removeFromRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode;
+- (void)invalidate;
+@property (readonly, nonatomic) CFTimeInterval timestamp;
+@property (readonly, nonatomic) CFTimeInterval duration;
+@property (readonly, nonatomic) CFTimeInterval targetTimestamp;
+@property (getter=isPaused, nonatomic) BOOL paused;
+@property (nonatomic) NSInteger preferredFramesPerSecond;
+@property (nonatomic) CAFrameRateRange preferredFrameRateRange;
 @end
 
 KCA_EXPORT

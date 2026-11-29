@@ -41,6 +41,7 @@ let
     swVersArm64Build
     systemConfigurationArm64Build
     toyboxArm64Build
+    uniformTypeIdentifiersArm64Build
     xcselectArm64eBuild
     yozoraArm64Build
     zshArm64Build
@@ -155,7 +156,7 @@ EOF
   # SystemConfiguration; anything with gettext: CoreServices), for running macOS CLIs in a VM
   baseExtraPackages = [
     zshArm64Build iconvArm64eBuild toyboxArm64Build
-    securityArm64Build systemConfigurationNoConfigdArm64 coreServicesArm64Build compatStubsArm64eBuild metalArm64Build quartzCoreArm64Build
+    securityArm64Build systemConfigurationNoConfigdArm64 coreServicesArm64Build compatStubsArm64eBuild metalArm64Build quartzCoreArm64Build uniformTypeIdentifiersArm64Build
     libzDylibArm64Build libbz2DylibArm64eBuild liblzmaDylibArm64eBuild libutilArm64eBuild
     xcselectArm64eBuild swVersArm64Build
     ncursesDylibArm64Build libeditArm64Build curlArm64Build

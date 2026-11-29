@@ -1,0 +1,4 @@
+module ObjectiveC [system] {
+  header "objc_overlay_shim.h"
+  export *
+}

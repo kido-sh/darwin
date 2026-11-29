@@ -40,7 +40,7 @@ the release a directory came from and the other licenses its files carry.
 | `LICENSING.md`, `NOTICE`, `README.md`, `docs/**`, `scripts/**`, `test/**`, `flake.nix`, `flake.lock`, `.gitignore`, `.github/**` | `Apache-2.0` | kido |
 | `LICENSES/**` | | The license texts themselves |
 | `nix/**` | `BSD-2-Clause` | PureDarwin's Nix code as reorganized by kido. kido's new files carry an `Apache-2.0` SPDX line |
-| `nix/kl/**` | `Apache-2.0` | kido's kl system library recipes, clean-room Swift 5 Darwin overlays, base-image allowlist, and four-gate verifier |
+| `nix/kl/**` | `Apache-2.0` | kido's kl system library recipes, clean-room Swift 5/6 Darwin overlays, base-image allowlist, and four-gate verifier |
 | `nix/darwin/third-party/{curl,expat,harfbuzz,libbz2-dylib,libedit,libiconv,liblzma-dylib,libutil,ncurses-dylib,nghttp2,sqlite}/**` | `Apache-2.0` | kido's recipes for macOS's libbz2, libcurl, libedit, libexpat, HarfBuzz 15+, libiconv, liblzma, libapple_nghttp2, libsqlite3, libutil and ncurses, their source pins, their export lists, taken from the macOS SDK's .tbd files, the ncurses ABI glue and the libraries' tests |
 | `nix/darwin/third-party/curl/*.patch` | `curl` | kido's change to curl 8.23.0's lib/vtls/openssl.c, under curl's license |
 | `nix/darwin/third-party/sqlite/*.patch` | `blessing` | kido's changes to SQLite 3.54.1's src/main.c and ext/fts3/fts3_tokenizer.c, under SQLite's blessing |
@@ -80,7 +80,7 @@ the release a directory came from and the other licenses its files carry.
 | `darwin/src/Libraries/objc4/**` | `APSL-2.0` | objc4-818.2. Also `NCSA` (the llvm-*.h headers), `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `BSD-2-Clause`, `HPND`, `LicenseRef-Public-Domain` |
 | `darwin/src/Libraries/Security/apple/**` | `APSL-2.0` | Security-59754.120.12. NSS code in OSX/libsecurity_asn1 is `MPL-1.1` (see Decisions). Also `APSL-1.2`, `BSD-3-Clause`, `HPND` |
 | `darwin/src/Libraries/Security/corecrypto/**` | `Apache-2.0` | kido's corecrypto glue for Security |
-| `darwin/src/Libraries/Security/{certificates,compat,include,tools}/**`, `darwin/src/Libraries/Security/Security.exports` | `BSD-2-Clause` | PureDarwin. Also `MPL-2.0`, `MPL-2.0 OR BSD-2-Clause`, and `APSL-2.0` (copies of three xnu headers). kido's compat/kido_certificate_legacy.c is `Apache-2.0` |
+| `darwin/src/Libraries/Security/{certificates,compat,include,tools}/**`, `darwin/src/Libraries/Security/Security.exports` | `BSD-2-Clause` | PureDarwin. Also `MPL-2.0`, `MPL-2.0 OR BSD-2-Clause`, and `APSL-2.0` (copies of three xnu headers). kido's compat/kido_certificate_legacy.c and compat/kido_codesign_core.{h,c} are `Apache-2.0` |
 | `darwin/src/Libraries/CommonCrypto/**` | `APSL-2.0` | CommonCrypto-60178.120.3. PureDarwin's rewrites are `MPL-2.0 OR BSD-2-Clause` |
 | `darwin/src/Libraries/libresolv/**` | `APSL-2.0` | libresolv-96. Also `ISC`, `BSD-2-Clause`, `BSD-2-Clause-FreeBSD`, `BSD-3-Clause`, `BSD-4-Clause-UC` |
 | `darwin/src/Libraries/syslog/**` | `APSL-2.0` | syslog-385. Also `BSD-3-Clause`, `BSD-4-Clause-UC` |
@@ -95,7 +95,8 @@ the release a directory came from and the other licenses its files carry.
 | `darwin/src/Frameworks/CoreFoundation/**` | `Apache-2.0 WITH Swift-exception` | swift-corelibs-foundation 5.0.3. PureDarwin's files are `BSD-2-Clause`, `MPL-2.0` or `MPL-2.0 OR BSD-2-Clause` |
 | `darwin/src/Frameworks/Foundation/**` | `MPL-2.0` | PureDarwin, under the directory's own LICENSE. Also `MPL-2.0 OR BSD-2-Clause`, `MIT` |
 | `darwin/src/Frameworks/Metal/**` | `Apache-2.0` | kido's open-source Metal.framework backed by virtio-metal |
-| `darwin/src/Frameworks/QuartzCore/**` | `Apache-2.0` | kido's clean-room QuartzCore.framework (CALayer, CAShapeLayer, CAMetalLayer) |
+| `darwin/src/Frameworks/QuartzCore/**` | `Apache-2.0` | kido's clean-room QuartzCore.framework (CALayer, CAShapeLayer, CAMetalLayer, CAIOSurfaceLayer, CADisplayLink, CAAnimation, CATransaction) |
+| `darwin/src/Frameworks/UniformTypeIdentifiers/**` | `Apache-2.0` | kido's clean-room UniformTypeIdentifiers.framework (UTType ObjC ABI) |
 | `darwin/src/Frameworks/IOSurface/**` | `Apache-2.0` | kido's clean-room IOSurface.framework with 128-bit VirtioMetal token sharing |
 | `darwin/src/Frameworks/Suisei/**` | `Apache-2.0` | kido's clean-room Suisei.framework Semantic UI IR and MCP YAML codec |
 | `darwin/src/Frameworks/Yozora/**` | `Apache-2.0` | kido's clean-room Yozora.framework open window and compositor protocol |
@@ -203,6 +204,7 @@ and is enforced against a strictly permissive SPDX allowlist at build time.
 | libpam | 20230627 | `BSD-3-Clause` | /usr/lib/libpam.2.dylib, /usr/lib/libpam.dylib |
 | python3 | 3.13.14 | `PSF-2.0` (bundled modules: `MIT` expat, `BSD-2-Clause` mpdecimal, `Apache-2.0` HACL*) | /usr/bin/python3, /usr/bin/python3.13, /usr/lib/python3.13 |
 | swift-runtime | 5.10.1 | `Apache-2.0 WITH Swift-exception`, `Apache-2.0 WITH LLVM-exception` | /usr/lib/swift/libswiftCore.dylib, libswiftSwiftOnoneSupport.dylib, libswift_Concurrency.dylib, libswiftDarwin.dylib, libswift_RegexParser.dylib, libswift_StringProcessing.dylib, libswiftRegexBuilder.dylib, libswiftObservation.dylib, libswiftDistributed.dylib |
+| swift-overlays | 5.10.1 | `Apache-2.0` | /usr/lib/swift/libswift{CoreFoundation,CoreGraphics,Dispatch,Foundation,ObjectiveC,QuartzCore,UniformTypeIdentifiers,os}.dylib, /System/Library/Frameworks/Foundation.framework/Versions/A/Foundation |
 | accelerate | 0.3.33 | `BSD-3-Clause` (OpenBLAS, Netlib CLAPACK 3.2.1), `Apache-2.0` (BNNS, vDSP, vForce, f2c runtime) | /System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate |
 | darwin-sdk | 26.5 | `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `Apache-2.0 WITH Swift-exception`, `APSL-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MIT`, `MPL-2.0`, `Zlib` | /usr/share/darwin-sdk/MacOSX.sdk, /usr/bin/xcrun, /usr/bin/xcode-select |
 | standard | 1.0.0 | `Apache-2.0` | /usr/share/kl/packages/standard.json (meta-package depending on libffi, libxml2, python3) |

@@ -3,7 +3,7 @@
 #
 # Canonical dynamic library and framework install names present in the
 # KidoDarwin base image rootfs whose parent paths contain no directory symlinks
-# (matching kl's confined_path_exists check). Gate 3 uses this list as the
+# (matching kl's confined_path_exists check). Dependency closure checks use this list as the
 # closed base dependency allowlist for kl packages.
 /usr/lib/libSystem.B.dylib
 /usr/lib/libSystem.dylib
@@ -53,3 +53,4 @@
 /System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore
 /System/Library/Frameworks/Security.framework/Versions/A/Security
 /System/Library/Frameworks/SystemConfiguration.framework/Versions/A/SystemConfiguration
+/System/Library/Frameworks/UniformTypeIdentifiers.framework/Versions/A/UniformTypeIdentifiers

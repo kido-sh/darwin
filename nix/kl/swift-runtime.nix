@@ -158,6 +158,63 @@ assert old in txt, "Availability.mm getOSVersion pattern not found"
 open(p, "w", encoding="utf-8").write(txt.replace(old, new, 1))
 PY
 
+    # 3b. Export _stdlib_isVariantOSVersionAtLeast in Availability.swift capped
+    #     at iOS 17.5 (matching the macOS 14.5 Swift 5.10 ABI ceiling) so Mac
+    #     Catalyst binaries checking iOS 18+ availability cleanly execute
+    #     @backDeployed thunks instead of calling absent Swift 6 runtime symbols.
+    ${python3}/bin/python3 - stdlib/public/core/Availability.swift <<'PY'
+import sys
+p = sys.argv[1]
+txt = open(p, "r", encoding="utf-8").read()
+anchor = """public func _stdlib_isOSVersionAtLeastOrVariantVersionAtLeast(
+  _ major: Builtin.Word,
+  _ minor: Builtin.Word,
+  _ patch: Builtin.Word,
+  _ variantMajor: Builtin.Word,
+  _ variantMinor: Builtin.Word,
+  _ variantPatch: Builtin.Word
+  ) -> Builtin.Int1 {
+  return _stdlib_isOSVersionAtLeast(major, minor, patch)
+}"""
+addition = anchor + """
+
+@_semantics("availability.osversion")
+@_effects(readnone)
+public func _stdlib_isVariantOSVersionAtLeast(
+  _ major: Builtin.Word,
+  _ minor: Builtin.Word,
+  _ patch: Builtin.Word
+) -> Builtin.Int1 {
+  if Int(major) == 9999 {
+    return true._value
+  }
+  let runningVersion = _swift_stdlib_operatingSystemVersion()
+  let variantMajor: Int
+  let variantMinor: Int
+  let variantPatch: Int
+  if runningVersion.majorVersion > 14 ||
+     (runningVersion.majorVersion == 14 && runningVersion.minorVersion >= 5) {
+    variantMajor = 17
+    variantMinor = 5
+    variantPatch = 0
+  } else if runningVersion.majorVersion >= 11 {
+    variantMajor = runningVersion.majorVersion + 3
+    variantMinor = runningVersion.minorVersion
+    variantPatch = runningVersion.patchVersion
+  } else {
+    variantMajor = 13
+    variantMinor = 0
+    variantPatch = 0
+  }
+  let result =
+    (variantMajor, variantMinor, variantPatch)
+    >= (Int(major), Int(minor), Int(patch))
+  return result._value
+}"""
+assert anchor in txt, "Availability.swift variant anchor not found"
+open(p, "w", encoding="utf-8").write(txt.replace(anchor, addition, 1))
+PY
+
     # 4. On portable ARMv8.0-A (arm64 without PAC), Clang emits hint #7
     #    (xpaclri) for __builtin_return_address(0) on Darwin. Read the saved
     #    link register from the frame record instead so arm64 stays strictly
@@ -530,6 +587,7 @@ EOF
       _swift_beginAccess \
       _swift_endAccess \
       _swift_once \
+      _\$ss33_stdlib_isVariantOSVersionAtLeastyBi1_Bw_BwBwtF \
       _\$sSSMn; do
       grep -Fxq "$sym" core.syms || { echo "missing expected libswiftCore symbol $sym" >&2; exit 1; }
     done
@@ -576,6 +634,9 @@ KidoDarwin packaging changes applied to Swift ${swiftVersion} standard library:
 - Capped _swift_stdlib_operatingSystemVersion() in Availability.mm to macOS
   14.5 (Swift 5.10 ABI ceiling) so @backDeployed(before: macOS 15.0) thunks in
   Swift 6+ binaries fall back cleanly on KidoDarwin.
+- Exported _stdlib_isVariantOSVersionAtLeast() in Availability.swift capped at
+  iOS 17.5 so Mac Catalyst binaries cleanly hit @backDeployed(before: iOS 18.0)
+  thunks instead of calling weak Swift 6 runtime symbols.
 - Read the saved return address from the frame record in Exclusivity.cpp on
   non-arm64e AArch64 so portable arm64 binaries remain strictly ARMv8.0-A.
 EOF

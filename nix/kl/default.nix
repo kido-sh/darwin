@@ -120,6 +120,7 @@ let
         libobjc = darwin.libobjcArm64Build;
         corefoundation = darwin.coreFoundationArm64Build;
         foundation = darwin.foundationArm64Build;
+        quartzcore = darwin.quartzCoreArm64Build;
       };
       accelerate = pkgs.callPackage ./accelerate.nix {
         inherit darwinCrossToolchain nativeLd appleSdk arch;

@@ -1,0 +1,4 @@
+module QuartzCore [system] {
+  header "qc_overlay_shim.h"
+  export *
+}

@@ -394,3 +394,56 @@ CFStringRef SecCopyErrorMessageString(OSStatus status, void *reserved)
  */
 const CFStringRef kSOSErrorDomain = CFSTR("com.apple.security.sos.error");
 const CFStringRef kSOSCountKey = CFSTR("numberOfErrorsDeep");
+
+/*
+ * Network.framework TLS protocol option/metadata helpers exported by Security.framework.
+ * Clean-room compatibility shims: configuration setters are no-ops when Network TLS is not
+ * engaged; secret export fails closed by returning NULL.
+ */
+void *sec_protocol_metadata_create_secret(void *metadata, size_t label_len,
+                                          const char *label, size_t exporter_length);
+void *sec_protocol_metadata_create_secret(void *metadata, size_t label_len,
+                                          const char *label, size_t exporter_length)
+{
+    (void)metadata;
+    (void)label_len;
+    (void)label;
+    (void)exporter_length;
+    return NULL;
+}
+
+void sec_protocol_options_add_pre_shared_key(void *options, void *psk, void *psk_identity);
+void sec_protocol_options_add_pre_shared_key(void *options, void *psk, void *psk_identity)
+{
+    (void)options;
+    (void)psk;
+    (void)psk_identity;
+}
+
+void sec_protocol_options_append_tls_ciphersuite(void *options, uint16_t ciphersuite);
+void sec_protocol_options_append_tls_ciphersuite(void *options, uint16_t ciphersuite)
+{
+    (void)options;
+    (void)ciphersuite;
+}
+
+void sec_protocol_options_set_max_tls_protocol_version(void *options, uint16_t version);
+void sec_protocol_options_set_max_tls_protocol_version(void *options, uint16_t version)
+{
+    (void)options;
+    (void)version;
+}
+
+void sec_protocol_options_set_min_tls_protocol_version(void *options, uint16_t version);
+void sec_protocol_options_set_min_tls_protocol_version(void *options, uint16_t version)
+{
+    (void)options;
+    (void)version;
+}
+
+void sec_protocol_options_set_tls_server_name(void *options, const char *server_name);
+void sec_protocol_options_set_tls_server_name(void *options, const char *server_name)
+{
+    (void)options;
+    (void)server_name;
+}

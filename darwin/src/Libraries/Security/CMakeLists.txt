@@ -113,6 +113,7 @@ target_sources(Security PRIVATE
     compat/pd_coreauthd.c
     compat/pd_libaks_acl.c
     compat/pd_security_unvendored.c
+    compat/kido_codesign_core.c
     compat/pd_security_codesign.c
     compat/pd_securetransport.c
     compat/pd_pkcs12.c

@@ -212,6 +212,9 @@ let
     "src/Frameworks/QuartzCore"
     "src/Frameworks/Metal/kmtl_proto.h"
   ];
+  uniformTypeIdentifiersSource = sourceWith "kido-uniformtypeidentifiers-source" [
+    "src/Frameworks/UniformTypeIdentifiers"
+  ];
   ioSurfaceSource = sourceWith "kido-iosurface-source" [
     "src/Frameworks/IOSurface"
   ];
@@ -295,6 +298,7 @@ in {
     swVersSource
     symptomReporterSource
     systemConfigurationSource
+    uniformTypeIdentifiersSource
     userlandSource
     xcselectSource
     xnuHeadersSource

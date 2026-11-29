@@ -175,6 +175,8 @@ stdenv.mkDerivation {
       -L${libSystem}/usr/lib -L${libobjc}/usr/lib -L${corefoundation}/usr/lib \
       -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib \
       -Wl,-platform_version,macos,26.5,26.5 \
+      -Wl,-compatibility_version,300.0.0 \
+      -Wl,-current_version,5026.5.4 \
       -Wl,-install_name,/usr/lib/libFoundation.dylib \
       -Wl,-fixup_chains \
       ${libffi}/lib/libffi.a \

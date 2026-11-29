@@ -43,6 +43,7 @@ let
     swVersSource
     symptomReporterSource
     systemConfigurationSource
+    uniformTypeIdentifiersSource
     userlandSource
     xcselectSource
     xnuHeadersSource
@@ -72,14 +73,17 @@ let
     sourceWithExtraFilter name prefixes (rel: type: true);
   # The top-level CMakeLists.txt globs *.h out of the CoreFoundation and
   # Foundation trees for a header search path, and nothing built from
-  # libSystemSource compiles their sources. Dropping the implementation
-  # files keeps a .m edit in either framework from invalidating
-  # libSystem - and so from rebuilding LLVM, which depends on it.
+  # libSystemSource compiles CoreFoundation, Foundation, or Security sources.
+  # Dropping those implementation files keeps edits in those frameworks from
+  # invalidating libSystem - and so from rebuilding LLVM and downstream
+  # derivations that depend on it.
   frameworkHeadersOnly = rel: type:
-    !(type == "regular"
-      && (lib.hasPrefix "src/Frameworks/CoreFoundation/" rel
-          || lib.hasPrefix "src/Frameworks/Foundation/" rel)
-      && !(lib.hasSuffix ".h" rel));
+    !(lib.hasPrefix "src/Libraries/Security/" rel
+      || rel == "src/Libraries/Security"
+      || (type == "regular"
+          && (lib.hasPrefix "src/Frameworks/CoreFoundation/" rel
+              || lib.hasPrefix "src/Frameworks/Foundation/" rel)
+          && !(lib.hasSuffix ".h" rel)));
   libSystemSourcePaths = [
     "src/Kernel/xnu/EXTERNAL_HEADERS"
     "src/Kernel/xnu/osfmk"
@@ -265,6 +269,12 @@ let
     corefoundation = coreFoundationArm64Build;
     foundation = foundationArm64Build;
     metal = metalArm64Build;
+  };
+  uniformTypeIdentifiersArm64Build = mkArm64Build ./apple/uniformtypeidentifiers.nix {
+    src = uniformTypeIdentifiersSource;
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
   };
   ioSurfaceArm64Build = mkArm64Build ./apple/iosurface.nix {
     src = ioSurfaceSource;
@@ -689,6 +699,7 @@ in
     swVersArm64Build
     systemConfigurationArm64Build
     toyboxArm64Build
+    uniformTypeIdentifiersArm64Build
     xcselectArm64eBuild
     zshArm64Build
     ;

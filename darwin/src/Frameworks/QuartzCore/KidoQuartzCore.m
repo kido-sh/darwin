@@ -7,8 +7,11 @@
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <objc/message.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* --- Exported constants --- */
 
 CAShapeLayerFillRule const kCAFillRuleNonZero = @"non-zero";
 CAShapeLayerFillRule const kCAFillRuleEvenOdd = @"even-odd";
@@ -19,28 +22,186 @@ CAShapeLayerLineCap  const kCALineCapButt     = @"butt";
 CAShapeLayerLineCap  const kCALineCapRound    = @"round";
 CAShapeLayerLineCap  const kCALineCapSquare   = @"square";
 
-enum {
-    kInitHandlerCap = 4,
-    kMinDrawables   = 2,
-    kMaxDrawables   = 3,
-    kDefDrawables   = 3,
-    kMinScaleMilli  = 500,
+CALayerContentsGravity const kCAGravityCenter           = @"center";
+CALayerContentsGravity const kCAGravityTop              = @"top";
+CALayerContentsGravity const kCAGravityBottom           = @"bottom";
+CALayerContentsGravity const kCAGravityLeft             = @"left";
+CALayerContentsGravity const kCAGravityRight            = @"right";
+CALayerContentsGravity const kCAGravityTopLeft          = @"topLeft";
+CALayerContentsGravity const kCAGravityTopRight         = @"topRight";
+CALayerContentsGravity const kCAGravityBottomLeft       = @"bottomLeft";
+CALayerContentsGravity const kCAGravityBottomRight      = @"bottomRight";
+CALayerContentsGravity const kCAGravityResize           = @"resize";
+CALayerContentsGravity const kCAGravityResizeAspect     = @"resizeAspect";
+CALayerContentsGravity const kCAGravityResizeAspectFill = @"resizeAspectFill";
+
+CAMediaTimingFunctionName const kCAMediaTimingFunctionLinear        = @"linear";
+CAMediaTimingFunctionName const kCAMediaTimingFunctionEaseIn        = @"easeIn";
+CAMediaTimingFunctionName const kCAMediaTimingFunctionEaseOut       = @"easeOut";
+CAMediaTimingFunctionName const kCAMediaTimingFunctionEaseInEaseOut = @"easeInEaseOut";
+CAMediaTimingFunctionName const kCAMediaTimingFunctionDefault       = @"default";
+
+CAMediaTimingFillMode const kCAFillModeForwards  = @"forwards";
+CAMediaTimingFillMode const kCAFillModeBackwards = @"backwards";
+CAMediaTimingFillMode const kCAFillModeBoth      = @"both";
+CAMediaTimingFillMode const kCAFillModeRemoved   = @"removed";
+
+const CATransform3D CATransform3DIdentity = {
+    1.0, 0.0, 0.0, 0.0,
+    0.0, 1.0, 0.0, 0.0,
+    0.0, 0.0, 1.0, 0.0,
+    0.0, 0.0, 0.0, 1.0
 };
 
-static const double kSecPerNs      = 1e-9;
-static const double kNsPerSec      = 1e9;
-static const double kScaleMilliDiv = 1000.0;
+const CAFrameRateRange CAFrameRateRangeDefault = { 0.0f, 0.0f, 0.0f };
+
+enum {
+    kInitHandlerCap  = 4,
+    kMinDrawables    = 2,
+    kMaxDrawables    = 3,
+    kDefDrawables    = 3,
+    kMinScaleMilli   = 500,
+    kIOSurfAbiMagic  = 0x4B494F53u, /* "KIOS" */
+    kIOSurfAbiVer    = 1u,
+    kDefDisplayHz    = 60,
+    kMaxDisplayHz    = 1000,
+    kMinDisplayHz    = 1,
+};
+
+static const double kSecPerNs       = 1e-9;
+static const double kNsPerSec       = 1e9;
+static const double kScaleMilliDiv  = 1000.0;
 static const CGFloat kDefLineWidth  = 1.0;
 static const CGFloat kDefMiterLimit = 10.0;
 static const CGFloat kDefAnchor     = 0.5;
+static const CFTimeInterval kDefTxDuration = 0.25;
 
-/* Optional runtime hooks into CoreGraphics (resolved lazily so QuartzCore stays
- * decoupled from CoreGraphics at link time while supporting CGPath/CGColor). */
+/* Mirror of kido_iosurface_abi_t at offset 0 of clean-room IOSurface objects. */
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixel_format;
+    uint32_t bytes_per_row;
+    uint32_t bytes_per_elem;
+    uint32_t has_token;
+    uint8_t token[16];
+} kca_iosurf_abi_t;
+
+/* --- CATransform3D & CAFrameRateRange C helpers --- */
+
+BOOL
+CATransform3DIsIdentity(CATransform3D t)
+{
+    return CATransform3DEqualToTransform(t, CATransform3DIdentity);
+}
+
+BOOL
+CATransform3DEqualToTransform(CATransform3D a, CATransform3D b)
+{
+    return (a.m11 == b.m11 && a.m12 == b.m12 && a.m13 == b.m13 && a.m14 == b.m14 &&
+            a.m21 == b.m21 && a.m22 == b.m22 && a.m23 == b.m23 && a.m24 == b.m24 &&
+            a.m31 == b.m31 && a.m32 == b.m32 && a.m33 == b.m33 && a.m34 == b.m34 &&
+            a.m41 == b.m41 && a.m42 == b.m42 && a.m43 == b.m43 && a.m44 == b.m44)
+               ? YES
+               : NO;
+}
+
+CATransform3D
+CATransform3DMakeTranslation(CGFloat tx, CGFloat ty, CGFloat tz)
+{
+    CATransform3D t = CATransform3DIdentity;
+    t.m41 = tx;
+    t.m42 = ty;
+    t.m43 = tz;
+    return t;
+}
+
+CATransform3D
+CATransform3DMakeScale(CGFloat sx, CGFloat sy, CGFloat sz)
+{
+    CATransform3D t = CATransform3DIdentity;
+    t.m11 = sx;
+    t.m22 = sy;
+    t.m33 = sz;
+    return t;
+}
+
+CATransform3D
+CATransform3DMakeRotation(CGFloat angle, CGFloat x, CGFloat y, CGFloat z)
+{
+    CGFloat len = sqrt(x * x + y * y + z * z);
+    if (len == 0.0 || !isfinite(len))
+        return CATransform3DIdentity;
+    x /= len;
+    y /= len;
+    z /= len;
+    CGFloat c = cos(angle);
+    CGFloat s = sin(angle);
+    CGFloat ic = 1.0 - c;
+    CATransform3D t = CATransform3DIdentity;
+    t.m11 = x * x * ic + c;
+    t.m12 = x * y * ic + z * s;
+    t.m13 = x * z * ic - y * s;
+    t.m21 = y * x * ic - z * s;
+    t.m22 = y * y * ic + c;
+    t.m23 = y * z * ic + x * s;
+    t.m31 = z * x * ic + y * s;
+    t.m32 = z * y * ic - x * s;
+    t.m33 = z * z * ic + c;
+    return t;
+}
+
+CATransform3D
+CATransform3DConcat(CATransform3D a, CATransform3D b)
+{
+    const CGFloat *am = &a.m11;
+    const CGFloat *bm = &b.m11;
+    CATransform3D out;
+    CGFloat *om = &out.m11;
+    for (int r = 0; r < 4; r++) {
+        for (int c = 0; c < 4; c++) {
+            om[r * 4 + c] =
+                am[r * 4 + 0] * bm[0 * 4 + c] +
+                am[r * 4 + 1] * bm[1 * 4 + c] +
+                am[r * 4 + 2] * bm[2 * 4 + c] +
+                am[r * 4 + 3] * bm[3 * 4 + c];
+        }
+    }
+    return out;
+}
+
+CAFrameRateRange
+CAFrameRateRangeMake(float minimum, float maximum, float preferred)
+{
+    CAFrameRateRange r = { minimum, maximum, preferred };
+    return r;
+}
+
+BOOL
+CAFrameRateRangeIsEqualToRange(CAFrameRateRange range, CAFrameRateRange other)
+{
+    return (range.minimum == other.minimum &&
+            range.maximum == other.maximum &&
+            range.preferred == other.preferred)
+               ? YES
+               : NO;
+}
+
+/* --- Optional runtime hooks into CoreGraphics and IOSurface --- */
+
 typedef CGPathRef (*kca_path_copy_fn)(CGPathRef);
 typedef void (*kca_path_release_fn)(CGPathRef);
 typedef CGColorRef (*kca_color_retain_fn)(CGColorRef);
 typedef void (*kca_color_release_fn)(CGColorRef);
 typedef CGColorRef (*kca_color_rgb_fn)(CGFloat, CGFloat, CGFloat, CGFloat);
+
+typedef void *(*kca_iosurf_retain_fn)(void *);
+typedef void (*kca_iosurf_release_fn)(void *);
+typedef size_t (*kca_iosurf_dim_fn)(void *);
+typedef uint32_t (*kca_iosurf_u32_fn)(void *);
+typedef bool (*kca_iosurf_tok_fn)(void *, uint8_t[16]);
 
 typedef struct {
     kca_path_copy_fn pathCopy;
@@ -49,12 +210,19 @@ typedef struct {
     kca_color_retain_fn colorRetain;
     kca_color_release_fn colorRelease;
     kca_color_rgb_fn colorCreateRGB;
-} kca_cg_hooks_t;
+    kca_iosurf_retain_fn iosurfRetain;
+    kca_iosurf_release_fn iosurfRelease;
+    kca_iosurf_dim_fn iosurfGetWidth;
+    kca_iosurf_dim_fn iosurfGetHeight;
+    kca_iosurf_u32_fn iosurfGetPixelFormat;
+    kca_iosurf_dim_fn iosurfGetBytesPerRow;
+    kca_iosurf_tok_fn iosurfGetToken;
+} kca_hooks_t;
 
-static const kca_cg_hooks_t *
-kcaResolveCGHooks(void)
+static const kca_hooks_t *
+kcaResolveHooks(void)
 {
-    static kca_cg_hooks_t sHooks;
+    static kca_hooks_t sHooks;
     static dispatch_once_t sOnce;
     dispatch_once(&sOnce, ^{
         sHooks.pathCopy = (kca_path_copy_fn)dlsym(RTLD_DEFAULT, "CGPathCreateCopy");
@@ -63,8 +231,99 @@ kcaResolveCGHooks(void)
         sHooks.colorRetain = (kca_color_retain_fn)dlsym(RTLD_DEFAULT, "CGColorRetain");
         sHooks.colorRelease = (kca_color_release_fn)dlsym(RTLD_DEFAULT, "CGColorRelease");
         sHooks.colorCreateRGB = (kca_color_rgb_fn)dlsym(RTLD_DEFAULT, "CGColorCreateGenericRGB");
+        sHooks.iosurfRetain = (kca_iosurf_retain_fn)dlsym(RTLD_DEFAULT, "KidoIOSurfaceRetain");
+        sHooks.iosurfRelease = (kca_iosurf_release_fn)dlsym(RTLD_DEFAULT, "KidoIOSurfaceRelease");
+        sHooks.iosurfGetWidth = (kca_iosurf_dim_fn)dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
+        sHooks.iosurfGetHeight = (kca_iosurf_dim_fn)dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
+        sHooks.iosurfGetPixelFormat = (kca_iosurf_u32_fn)dlsym(RTLD_DEFAULT, "IOSurfaceGetPixelFormat");
+        sHooks.iosurfGetBytesPerRow = (kca_iosurf_dim_fn)dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+        sHooks.iosurfGetToken = (kca_iosurf_tok_fn)dlsym(RTLD_DEFAULT, "KidoIOSurfaceGetToken");
     });
     return &sHooks;
+}
+
+static BOOL
+kcaIsKidoIOSurface(const void *ptr)
+{
+    if (!ptr)
+        return NO;
+    /* Clean-room KidoIOSurface starts with magic "KIOS" (odd low 32-bit word) + version 1. */
+    const kca_iosurf_abi_t *abi = (const kca_iosurf_abi_t *)ptr;
+    return (abi->magic == kIOSurfAbiMagic && abi->version == kIOSurfAbiVer) ? YES : NO;
+}
+
+static void *
+kcaRetainIOSurface(void *surface)
+{
+    if (!surface)
+        return NULL;
+    if (kcaIsKidoIOSurface(surface)) {
+        const kca_hooks_t *h = kcaResolveHooks();
+        if (h->iosurfRetain)
+            return h->iosurfRetain(surface);
+        return surface;
+    }
+    return (void *)CFRetain((CFTypeRef)surface);
+}
+
+static void
+kcaReleaseIOSurface(void *surface)
+{
+    if (!surface)
+        return;
+    if (kcaIsKidoIOSurface(surface)) {
+        const kca_hooks_t *h = kcaResolveHooks();
+        if (h->iosurfRelease)
+            h->iosurfRelease(surface);
+        return;
+    }
+    CFRelease((CFTypeRef)surface);
+}
+
+static void
+kcaFillIOSurfaceState(void *surface, uint64_t gen, KidoCAIOSurfaceState *outState)
+{
+    memset(outState, 0, sizeof(*outState));
+    outState->surfaceGen = gen;
+    if (!surface)
+        return;
+
+    outState->surface = kcaRetainIOSurface(surface);
+    if (kcaIsKidoIOSurface(surface)) {
+        const kca_iosurf_abi_t *abi = (const kca_iosurf_abi_t *)surface;
+        outState->width = abi->width;
+        outState->height = abi->height;
+        outState->pixelFormat = abi->pixel_format;
+        outState->bytesPerRow = abi->bytes_per_row;
+        const kca_hooks_t *h = kcaResolveHooks();
+        if (h->iosurfGetToken) {
+            if (h->iosurfGetToken(surface, outState->token))
+                outState->hasToken = 1u;
+        } else if (abi->has_token) {
+            outState->hasToken = 1u;
+            memcpy(outState->token, abi->token, sizeof(outState->token));
+        }
+        return;
+    }
+
+    const kca_hooks_t *h = kcaResolveHooks();
+    if (h->iosurfGetWidth)
+        outState->width = (uint32_t)h->iosurfGetWidth(surface);
+    if (h->iosurfGetHeight)
+        outState->height = (uint32_t)h->iosurfGetHeight(surface);
+    if (h->iosurfGetPixelFormat)
+        outState->pixelFormat = h->iosurfGetPixelFormat(surface);
+    if (h->iosurfGetBytesPerRow)
+        outState->bytesPerRow = (uint32_t)h->iosurfGetBytesPerRow(surface);
+}
+
+void
+KidoCAIOSurfaceStateRelease(KidoCAIOSurfaceState *state)
+{
+    if (!state)
+        return;
+    kcaReleaseIOSurface(state->surface);
+    state->surface = NULL;
 }
 
 static CGPathRef
@@ -72,7 +331,7 @@ kcaCopyPath(CGPathRef path)
 {
     if (!path)
         return NULL;
-    const kca_cg_hooks_t *h = kcaResolveCGHooks();
+    const kca_hooks_t *h = kcaResolveHooks();
     if (h->pathCopy)
         return h->pathCopy(path);
     return (CGPathRef)CFRetain((CFTypeRef)path);
@@ -83,7 +342,7 @@ kcaRetainPath(CGPathRef path)
 {
     if (!path)
         return NULL;
-    const kca_cg_hooks_t *h = kcaResolveCGHooks();
+    const kca_hooks_t *h = kcaResolveHooks();
     if (h->pathRetain)
         return h->pathRetain(path);
     if (h->pathCopy)
@@ -96,12 +355,11 @@ kcaReleasePath(CGPathRef path)
 {
     if (!path)
         return;
-    const kca_cg_hooks_t *h = kcaResolveCGHooks();
-    if (h->pathRelease) {
+    const kca_hooks_t *h = kcaResolveHooks();
+    if (h->pathRelease)
         h->pathRelease(path);
-    } else {
+    else
         CFRelease((CFTypeRef)path);
-    }
 }
 
 static CGColorRef
@@ -109,7 +367,7 @@ kcaRetainColor(CGColorRef color)
 {
     if (!color)
         return NULL;
-    const kca_cg_hooks_t *h = kcaResolveCGHooks();
+    const kca_hooks_t *h = kcaResolveHooks();
     if (h->colorRetain)
         return h->colorRetain(color);
     return (CGColorRef)CFRetain((CFTypeRef)color);
@@ -120,18 +378,17 @@ kcaReleaseColor(CGColorRef color)
 {
     if (!color)
         return;
-    const kca_cg_hooks_t *h = kcaResolveCGHooks();
-    if (h->colorRelease) {
+    const kca_hooks_t *h = kcaResolveHooks();
+    if (h->colorRelease)
         h->colorRelease(color);
-    } else {
+    else
         CFRelease((CFTypeRef)color);
-    }
 }
 
 static CGColorRef
 kcaCreateDefaultBlackColor(void)
 {
-    const kca_cg_hooks_t *h = kcaResolveCGHooks();
+    const kca_hooks_t *h = kcaResolveHooks();
     if (h->colorCreateRGB)
         return h->colorCreateRGB(0.0, 0.0, 0.0, 1.0);
     return NULL;
@@ -156,6 +413,486 @@ CACurrentMediaTime(void)
     return ns * kSecPerNs;
 }
 
+/* --- CAMediaTimingFunction --- */
+
+@implementation CAMediaTimingFunction
+
++ (instancetype)functionWithName:(CAMediaTimingFunctionName)name
+{
+    float c1x = 0.25f, c1y = 0.1f, c2x = 0.25f, c2y = 1.0f;
+    if (name) {
+        if ([name isEqualToString:kCAMediaTimingFunctionLinear]) {
+            c1x = 0.0f; c1y = 0.0f; c2x = 1.0f; c2y = 1.0f;
+        } else if ([name isEqualToString:kCAMediaTimingFunctionEaseIn]) {
+            c1x = 0.42f; c1y = 0.0f; c2x = 1.0f; c2y = 1.0f;
+        } else if ([name isEqualToString:kCAMediaTimingFunctionEaseOut]) {
+            c1x = 0.0f; c1y = 0.0f; c2x = 0.58f; c2y = 1.0f;
+        } else if ([name isEqualToString:kCAMediaTimingFunctionEaseInEaseOut]) {
+            c1x = 0.42f; c1y = 0.0f; c2x = 0.58f; c2y = 1.0f;
+        }
+    }
+    return [[[self alloc] initWithControlPoints:c1x :c1y :c2x :c2y] autorelease];
+}
+
++ (instancetype)functionWithControlPoints:(float)c1x :(float)c1y :(float)c2x :(float)c2y
+{
+    return [[[self alloc] initWithControlPoints:c1x :c1y :c2x :c2y] autorelease];
+}
+
+- (instancetype)initWithControlPoints:(float)c1x :(float)c1y :(float)c2x :(float)c2y
+{
+    self = [super init];
+    if (self) {
+        _c1x = c1x;
+        _c1y = c1y;
+        _c2x = c2x;
+        _c2y = c2y;
+    }
+    return self;
+}
+
+- (void)getControlPointAtIndex:(size_t)idx values:(float[2])ptr
+{
+    if (!ptr)
+        return;
+    switch (idx) {
+        case 0: ptr[0] = 0.0f; ptr[1] = 0.0f; break;
+        case 1: ptr[0] = _c1x; ptr[1] = _c1y; break;
+        case 2: ptr[0] = _c2x; ptr[1] = _c2y; break;
+        case 3: ptr[0] = 1.0f; ptr[1] = 1.0f; break;
+        default: ptr[0] = 0.0f; ptr[1] = 0.0f; break;
+    }
+}
+
+@end
+
+/* --- CAAnimation / CAPropertyAnimation / CABasicAnimation --- */
+
+@implementation CAAnimation
+
++ (instancetype)animation
+{
+    return [[[self alloc] init] autorelease];
+}
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        _beginTime = 0.0;
+        _duration = 0.0;
+        _speed = 1.0f;
+        _timeOffset = 0.0;
+        _repeatCount = 0.0f;
+        _repeatDuration = 0.0;
+        _autoreverses = NO;
+        _fillMode = [kCAFillModeRemoved copy];
+        _timingFunction = nil;
+        _delegate = nil;
+        _removedOnCompletion = YES;
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    [_fillMode release];
+    [_timingFunction release];
+    [_delegate release];
+    [super dealloc];
+}
+
+- (id)copyWithZone:(NSZone *)zone
+{
+    CAAnimation *copy = [[[self class] allocWithZone:zone] init];
+    if (copy) {
+        copy->_beginTime = _beginTime;
+        copy->_duration = _duration;
+        copy->_speed = _speed;
+        copy->_timeOffset = _timeOffset;
+        copy->_repeatCount = _repeatCount;
+        copy->_repeatDuration = _repeatDuration;
+        copy->_autoreverses = _autoreverses;
+        [copy->_fillMode release];
+        copy->_fillMode = [_fillMode copy];
+        copy->_timingFunction = [_timingFunction retain];
+        copy->_delegate = [_delegate retain];
+        copy->_removedOnCompletion = _removedOnCompletion;
+    }
+    return copy;
+}
+
+- (CFTimeInterval)beginTime { return _beginTime; }
+- (void)setBeginTime:(CFTimeInterval)beginTime { _beginTime = beginTime; }
+- (CFTimeInterval)duration { return _duration; }
+- (void)setDuration:(CFTimeInterval)duration { _duration = duration; }
+- (float)speed { return _speed; }
+- (void)setSpeed:(float)speed { _speed = speed; }
+- (CFTimeInterval)timeOffset { return _timeOffset; }
+- (void)setTimeOffset:(CFTimeInterval)timeOffset { _timeOffset = timeOffset; }
+- (float)repeatCount { return _repeatCount; }
+- (void)setRepeatCount:(float)repeatCount { _repeatCount = repeatCount; }
+- (CFTimeInterval)repeatDuration { return _repeatDuration; }
+- (void)setRepeatDuration:(CFTimeInterval)repeatDuration { _repeatDuration = repeatDuration; }
+- (BOOL)autoreverses { return _autoreverses; }
+- (void)setAutoreverses:(BOOL)autoreverses { _autoreverses = autoreverses; }
+- (CAMediaTimingFillMode)fillMode { return _fillMode; }
+- (void)setFillMode:(CAMediaTimingFillMode)fillMode
+{
+    if (_fillMode != fillMode) {
+        [_fillMode release];
+        _fillMode = [(fillMode ? fillMode : kCAFillModeRemoved) copy];
+    }
+}
+- (CAMediaTimingFunction *)timingFunction { return _timingFunction; }
+- (void)setTimingFunction:(CAMediaTimingFunction *)timingFunction
+{
+    if (_timingFunction != timingFunction) {
+        [_timingFunction release];
+        _timingFunction = [timingFunction retain];
+    }
+}
+- (id)delegate { return _delegate; }
+- (void)setDelegate:(id)delegate
+{
+    if (_delegate != delegate) {
+        [_delegate release];
+        _delegate = [delegate retain];
+    }
+}
+- (BOOL)isRemovedOnCompletion { return _removedOnCompletion; }
+- (void)setRemovedOnCompletion:(BOOL)removedOnCompletion { _removedOnCompletion = removedOnCompletion; }
+
+@end
+
+@implementation CAPropertyAnimation
+
++ (instancetype)animationWithKeyPath:(NSString *)path
+{
+    CAPropertyAnimation *anim = [[[self alloc] init] autorelease];
+    anim.keyPath = path;
+    return anim;
+}
+
+- (void)dealloc
+{
+    [_keyPath release];
+    [super dealloc];
+}
+
+- (id)copyWithZone:(NSZone *)zone
+{
+    CAPropertyAnimation *copy = [super copyWithZone:zone];
+    if (copy) {
+        copy->_keyPath = [_keyPath copy];
+        copy->_additive = _additive;
+        copy->_cumulative = _cumulative;
+    }
+    return copy;
+}
+
+- (NSString *)keyPath { return _keyPath; }
+- (void)setKeyPath:(NSString *)keyPath
+{
+    if (_keyPath != keyPath) {
+        [_keyPath release];
+        _keyPath = [keyPath copy];
+    }
+}
+- (BOOL)isAdditive { return _additive; }
+- (void)setAdditive:(BOOL)additive { _additive = additive; }
+- (BOOL)isCumulative { return _cumulative; }
+- (void)setCumulative:(BOOL)cumulative { _cumulative = cumulative; }
+
+@end
+
+@implementation CABasicAnimation
+
+- (void)dealloc
+{
+    [_fromValue release];
+    [_toValue release];
+    [_byValue release];
+    [super dealloc];
+}
+
+- (id)copyWithZone:(NSZone *)zone
+{
+    CABasicAnimation *copy = [super copyWithZone:zone];
+    if (copy) {
+        copy->_fromValue = [_fromValue retain];
+        copy->_toValue = [_toValue retain];
+        copy->_byValue = [_byValue retain];
+    }
+    return copy;
+}
+
+- (id)fromValue { return _fromValue; }
+- (void)setFromValue:(id)fromValue
+{
+    if (_fromValue != fromValue) {
+        [_fromValue release];
+        _fromValue = [fromValue retain];
+    }
+}
+
+- (id)toValue { return _toValue; }
+- (void)setToValue:(id)toValue
+{
+    if (_toValue != toValue) {
+        [_toValue release];
+        _toValue = [toValue retain];
+    }
+}
+
+- (id)byValue { return _byValue; }
+- (void)setByValue:(id)byValue
+{
+    if (_byValue != byValue) {
+        [_byValue release];
+        _byValue = [byValue retain];
+    }
+}
+
+@end
+
+/* --- CATransaction (thread-local stack, leak-free pthread destructor) --- */
+
+typedef struct kca_tx_frame {
+    CFTimeInterval duration;
+    BOOL disableActions;
+    CAMediaTimingFunction *timingFunction;
+    void (^completionBlock)(void);
+    NSMutableDictionary *values;
+    struct kca_tx_frame *prev;
+} kca_tx_frame_t;
+
+typedef struct {
+    kca_tx_frame_t *top;
+    kca_tx_frame_t *implicitRoot;
+} kca_tx_stack_t;
+
+static pthread_key_t gTxKey;
+static dispatch_once_t gTxOnce;
+
+static void
+kcaTxFrameFree(kca_tx_frame_t *f)
+{
+    if (!f)
+        return;
+    [f->timingFunction release];
+    if (f->completionBlock)
+        Block_release(f->completionBlock);
+    [f->values release];
+    free(f);
+}
+
+static void
+kcaTxStackDestroy(void *ptr)
+{
+    kca_tx_stack_t *st = (kca_tx_stack_t *)ptr;
+    if (!st)
+        return;
+    kca_tx_frame_t *cur = st->top;
+    while (cur) {
+        kca_tx_frame_t *prev = cur->prev;
+        kcaTxFrameFree(cur);
+        cur = prev;
+    }
+    kcaTxFrameFree(st->implicitRoot);
+    free(st);
+}
+
+static kca_tx_stack_t *
+kcaTxGetStack(BOOL create)
+{
+    dispatch_once(&gTxOnce, ^{
+        pthread_key_create(&gTxKey, kcaTxStackDestroy);
+    });
+    kca_tx_stack_t *st = (kca_tx_stack_t *)pthread_getspecific(gTxKey);
+    if (!st && create) {
+        st = (kca_tx_stack_t *)calloc(1, sizeof(*st));
+        if (st)
+            pthread_setspecific(gTxKey, st);
+    }
+    return st;
+}
+
+static kca_tx_frame_t *
+kcaTxAllocFrame(const kca_tx_frame_t *parent)
+{
+    kca_tx_frame_t *f = (kca_tx_frame_t *)calloc(1, sizeof(*f));
+    if (!f)
+        return NULL;
+    if (parent) {
+        f->duration = parent->duration;
+        f->disableActions = parent->disableActions;
+        f->timingFunction = [parent->timingFunction retain];
+    } else {
+        f->duration = kDefTxDuration;
+        f->disableActions = NO;
+        f->timingFunction = nil;
+    }
+    return f;
+}
+
+static kca_tx_frame_t *
+kcaTxCurrentFrame(BOOL createIfMissing)
+{
+    kca_tx_stack_t *st = kcaTxGetStack(createIfMissing);
+    if (!st)
+        return NULL;
+    if (st->top)
+        return st->top;
+    if (!st->implicitRoot && createIfMissing)
+        st->implicitRoot = kcaTxAllocFrame(NULL);
+    return st->implicitRoot;
+}
+
+@implementation CATransaction
+
++ (void)begin
+{
+    kca_tx_stack_t *st = kcaTxGetStack(YES);
+    if (!st)
+        return;
+    kca_tx_frame_t *parent = st->top ? st->top : st->implicitRoot;
+    kca_tx_frame_t *f = kcaTxAllocFrame(parent);
+    if (!f)
+        return;
+    f->prev = st->top;
+    st->top = f;
+}
+
++ (void)commit
+{
+    kca_tx_stack_t *st = kcaTxGetStack(NO);
+    if (!st)
+        return;
+    kca_tx_frame_t *f = st->top;
+    if (f) {
+        st->top = f->prev;
+    } else if (st->implicitRoot) {
+        f = st->implicitRoot;
+        st->implicitRoot = NULL;
+    } else {
+        return;
+    }
+    void (^completion)(void) = f->completionBlock;
+    f->completionBlock = NULL;
+    kcaTxFrameFree(f);
+    if (completion) {
+        completion();
+        Block_release(completion);
+    }
+}
+
++ (void)flush
+{
+    /* Flush completes any pending implicit root transaction completion block. */
+    kca_tx_stack_t *st = kcaTxGetStack(NO);
+    if (!st || st->top || !st->implicitRoot)
+        return;
+    kca_tx_frame_t *f = st->implicitRoot;
+    st->implicitRoot = NULL;
+    void (^completion)(void) = f->completionBlock;
+    f->completionBlock = NULL;
+    kcaTxFrameFree(f);
+    if (completion) {
+        completion();
+        Block_release(completion);
+    }
+}
+
++ (CFTimeInterval)animationDuration
+{
+    kca_tx_frame_t *f = kcaTxCurrentFrame(NO);
+    return f ? f->duration : kDefTxDuration;
+}
+
++ (void)setAnimationDuration:(CFTimeInterval)dur
+{
+    kca_tx_frame_t *f = kcaTxCurrentFrame(YES);
+    if (f)
+        f->duration = (dur >= 0.0 && isfinite(dur)) ? dur : kDefTxDuration;
+}
+
++ (CAMediaTimingFunction *)animationTimingFunction
+{
+    kca_tx_frame_t *f = kcaTxCurrentFrame(NO);
+    return f ? [[f->timingFunction retain] autorelease] : nil;
+}
+
++ (void)setAnimationTimingFunction:(CAMediaTimingFunction *)function
+{
+    kca_tx_frame_t *f = kcaTxCurrentFrame(YES);
+    if (!f)
+        return;
+    if (f->timingFunction != function) {
+        [f->timingFunction release];
+        f->timingFunction = [function retain];
+    }
+}
+
++ (BOOL)disableActions
+{
+    kca_tx_frame_t *f = kcaTxCurrentFrame(NO);
+    return f ? f->disableActions : NO;
+}
+
++ (void)setDisableActions:(BOOL)flag
+{
+    kca_tx_frame_t *f = kcaTxCurrentFrame(YES);
+    if (f)
+        f->disableActions = flag;
+}
+
++ (void (^)(void))completionBlock
+{
+    kca_tx_frame_t *f = kcaTxCurrentFrame(NO);
+    if (!f || !f->completionBlock)
+        return nil;
+    return [[(id)f->completionBlock copy] autorelease];
+}
+
++ (void)setCompletionBlock:(void (^)(void))block
+{
+    kca_tx_frame_t *f = kcaTxCurrentFrame(YES);
+    if (!f)
+        return;
+    void (^copied)(void) = block ? Block_copy(block) : NULL;
+    if (f->completionBlock)
+        Block_release(f->completionBlock);
+    f->completionBlock = copied;
+}
+
++ (id)valueForKey:(NSString *)key
+{
+    if (!key)
+        return nil;
+    kca_tx_frame_t *f = kcaTxCurrentFrame(NO);
+    if (!f || !f->values)
+        return nil;
+    return [f->values objectForKey:key];
+}
+
++ (void)setValue:(id)anObject forKey:(NSString *)key
+{
+    if (!key)
+        return;
+    kca_tx_frame_t *f = kcaTxCurrentFrame(YES);
+    if (!f)
+        return;
+    if (!f->values)
+        f->values = [[NSMutableDictionary alloc] init];
+    if (anObject)
+        [f->values setObject:anObject forKey:key];
+    else
+        [f->values removeObjectForKey:key];
+}
+
+@end
+
 /* --- CALayer --- */
 
 @implementation CALayer
@@ -169,6 +906,7 @@ CACurrentMediaTime(void)
 {
     self = [super init];
     if (self) {
+        pthread_mutex_init(&_contentsLock, NULL);
         _frame.origin.x = 0.0;
         _frame.origin.y = 0.0;
         _frame.size.width = 0.0;
@@ -179,13 +917,30 @@ CACurrentMediaTime(void)
         _anchorPoint.x = kDefAnchor;
         _anchorPoint.y = kDefAnchor;
         _contentsScale = 1.0;
+        _zPosition = 0.0;
+        _transform = CATransform3DIdentity;
         _opacity = 1.0f;
         _cornerRadius = 0.0;
+        _borderWidth = 0.0;
+        _borderColor = NULL;
+        _shadowOpacity = 0.0f;
+        _shadowRadius = 3.0;
+        _shadowOffset.width = 0.0;
+        _shadowOffset.height = -3.0;
+        _shadowColor = NULL;
         _opaque = NO;
         _hidden = NO;
         _masksToBounds = NO;
+        _geometryFlipped = NO;
         _needsDisplay = NO;
+        _needsLayout = NO;
         _backgroundColor = NULL;
+        _contentsRaw = NULL;
+        _contentsIsIOSurface = NO;
+        _contentsGen = 0;
+        _contentsGravity = [kCAGravityResize copy];
+        _actions = nil;
+        _animations = nil;
     }
     return self;
 }
@@ -200,8 +955,23 @@ CACurrentMediaTime(void)
     }
     [_sublayers release];
     [_name release];
+    [_contentsGravity release];
+    [_actions release];
+    [_animations release];
+    if (_contentsRaw) {
+        if (_contentsIsIOSurface)
+            kcaReleaseIOSurface(_contentsRaw);
+        else
+            [(id)_contentsRaw release];
+        _contentsRaw = NULL;
+    }
     kcaReleaseColor(_backgroundColor);
     _backgroundColor = NULL;
+    kcaReleaseColor(_borderColor);
+    _borderColor = NULL;
+    kcaReleaseColor(_shadowColor);
+    _shadowColor = NULL;
+    pthread_mutex_destroy(&_contentsLock);
     [super dealloc];
 }
 
@@ -239,11 +1009,49 @@ CACurrentMediaTime(void)
         _contentsScale = contentsScale;
 }
 
+- (CGFloat)zPosition { return _zPosition; }
+- (void)setZPosition:(CGFloat)zPosition { _zPosition = zPosition; }
+
+- (CATransform3D)transform { return _transform; }
+- (void)setTransform:(CATransform3D)transform { _transform = transform; }
+
 - (float)opacity { return _opacity; }
 - (void)setOpacity:(float)opacity { _opacity = opacity; }
 
 - (CGFloat)cornerRadius { return _cornerRadius; }
 - (void)setCornerRadius:(CGFloat)cornerRadius { _cornerRadius = cornerRadius; }
+
+- (CGFloat)borderWidth { return _borderWidth; }
+- (void)setBorderWidth:(CGFloat)borderWidth { _borderWidth = borderWidth; }
+
+- (CGColorRef)borderColor { return _borderColor; }
+- (void)setBorderColor:(CGColorRef)borderColor
+{
+    if (_borderColor != borderColor) {
+        CGColorRef retained = kcaRetainColor(borderColor);
+        kcaReleaseColor(_borderColor);
+        _borderColor = retained;
+    }
+}
+
+- (float)shadowOpacity { return _shadowOpacity; }
+- (void)setShadowOpacity:(float)shadowOpacity { _shadowOpacity = shadowOpacity; }
+
+- (CGFloat)shadowRadius { return _shadowRadius; }
+- (void)setShadowRadius:(CGFloat)shadowRadius { _shadowRadius = shadowRadius; }
+
+- (CGSize)shadowOffset { return _shadowOffset; }
+- (void)setShadowOffset:(CGSize)shadowOffset { _shadowOffset = shadowOffset; }
+
+- (CGColorRef)shadowColor { return _shadowColor; }
+- (void)setShadowColor:(CGColorRef)shadowColor
+{
+    if (_shadowColor != shadowColor) {
+        CGColorRef retained = kcaRetainColor(shadowColor);
+        kcaReleaseColor(_shadowColor);
+        _shadowColor = retained;
+    }
+}
 
 - (BOOL)isOpaque { return _opaque; }
 - (void)setOpaque:(BOOL)opaque { _opaque = opaque; }
@@ -254,6 +1062,9 @@ CACurrentMediaTime(void)
 - (BOOL)masksToBounds { return _masksToBounds; }
 - (void)setMasksToBounds:(BOOL)masksToBounds { _masksToBounds = masksToBounds; }
 
+- (BOOL)isGeometryFlipped { return _geometryFlipped; }
+- (void)setGeometryFlipped:(BOOL)geometryFlipped { _geometryFlipped = geometryFlipped; }
+
 - (CGColorRef)backgroundColor { return _backgroundColor; }
 - (void)setBackgroundColor:(CGColorRef)backgroundColor
 {
@@ -261,6 +1072,85 @@ CACurrentMediaTime(void)
         CGColorRef retained = kcaRetainColor(backgroundColor);
         kcaReleaseColor(_backgroundColor);
         _backgroundColor = retained;
+    }
+}
+
+- (id)contents
+{
+    pthread_mutex_lock(&_contentsLock);
+    void *raw = _contentsRaw;
+    BOOL isSurf = _contentsIsIOSurface;
+    id ret = nil;
+    if (raw) {
+        if (isSurf)
+            ret = (id)raw; /* non-ObjC KidoIOSurfaceRef: caller treats as bridged IOSurfaceRef */
+        else
+            ret = [[(id)raw retain] autorelease];
+    }
+    pthread_mutex_unlock(&_contentsLock);
+    return ret;
+}
+
+- (void)setContents:(id)contents
+{
+    void *incoming = (void *)contents;
+    BOOL incomingIsSurf = kcaIsKidoIOSurface(incoming);
+    void *retained = NULL;
+    if (incoming) {
+        if (incomingIsSurf)
+            retained = kcaRetainIOSurface(incoming);
+        else
+            retained = (void *)[contents retain];
+    }
+    pthread_mutex_lock(&_contentsLock);
+    void *old = _contentsRaw;
+    BOOL oldIsSurf = _contentsIsIOSurface;
+    _contentsRaw = retained;
+    _contentsIsIOSurface = incomingIsSurf;
+    _contentsGen++;
+    _needsDisplay = YES;
+    pthread_mutex_unlock(&_contentsLock);
+    if (old) {
+        if (oldIsSurf)
+            kcaReleaseIOSurface(old);
+        else
+            [(id)old release];
+    }
+}
+
+- (BOOL)kidoCopyContentsIOSurfaceState:(KidoCAIOSurfaceState *)outState
+{
+    if (!outState)
+        return NO;
+    memset(outState, 0, sizeof(*outState));
+    pthread_mutex_lock(&_contentsLock);
+    void *raw = _contentsRaw;
+    uint64_t gen = _contentsGen;
+    BOOL isSurf = _contentsIsIOSurface;
+    if (raw && isSurf) {
+        kcaFillIOSurfaceState(raw, gen, outState);
+        pthread_mutex_unlock(&_contentsLock);
+        return YES;
+    }
+    pthread_mutex_unlock(&_contentsLock);
+    return NO;
+}
+
+- (CALayerContentsGravity)contentsGravity { return _contentsGravity; }
+- (void)setContentsGravity:(CALayerContentsGravity)contentsGravity
+{
+    if (_contentsGravity != contentsGravity) {
+        [_contentsGravity release];
+        _contentsGravity = [(contentsGravity ? contentsGravity : kCAGravityResize) copy];
+    }
+}
+
+- (NSDictionary *)actions { return _actions; }
+- (void)setActions:(NSDictionary *)actions
+{
+    if (_actions != actions) {
+        [_actions release];
+        _actions = [actions copy];
     }
 }
 
@@ -325,6 +1215,52 @@ CACurrentMediaTime(void)
     [layer release];
 }
 
+- (void)insertSublayer:(CALayer *)layer atIndex:(unsigned)idx
+{
+    if (!layer || layer == self)
+        return;
+    [layer retain];
+    if (layer->_superlayer)
+        [layer removeFromSuperlayer];
+    if (!_sublayers)
+        _sublayers = [[NSMutableArray alloc] init];
+    NSUInteger count = [_sublayers count];
+    NSUInteger pos = (idx > count) ? count : (NSUInteger)idx;
+    [_sublayers insertObject:layer atIndex:pos];
+    layer->_superlayer = self;
+    [layer release];
+}
+
+- (void)insertSublayer:(CALayer *)layer below:(CALayer *)sibling
+{
+    if (!layer || layer == self)
+        return;
+    if (!sibling || !_sublayers) {
+        [self insertSublayer:layer atIndex:0];
+        return;
+    }
+    NSUInteger idx = [_sublayers indexOfObjectIdenticalTo:sibling];
+    if (idx == NSNotFound)
+        [self addSublayer:layer];
+    else
+        [self insertSublayer:layer atIndex:(unsigned)idx];
+}
+
+- (void)insertSublayer:(CALayer *)layer above:(CALayer *)sibling
+{
+    if (!layer || layer == self)
+        return;
+    if (!sibling || !_sublayers) {
+        [self addSublayer:layer];
+        return;
+    }
+    NSUInteger idx = [_sublayers indexOfObjectIdenticalTo:sibling];
+    if (idx == NSNotFound)
+        [self addSublayer:layer];
+    else
+        [self insertSublayer:layer atIndex:(unsigned)(idx + 1)];
+}
+
 - (void)removeFromSuperlayer
 {
     CALayer *parent = _superlayer;
@@ -338,7 +1274,567 @@ CACurrentMediaTime(void)
 
 - (void)setNeedsDisplay { _needsDisplay = YES; }
 - (BOOL)needsDisplay { return _needsDisplay; }
-- (void)displayIfNeeded { _needsDisplay = NO; }
+- (void)display { _needsDisplay = NO; }
+- (void)displayIfNeeded
+{
+    if (_needsDisplay)
+        [self display];
+}
+
+- (void)setNeedsLayout { _needsLayout = YES; }
+- (BOOL)needsLayout { return _needsLayout; }
+- (void)layoutSublayers { _needsLayout = NO; }
+- (void)layoutIfNeeded
+{
+    if (_needsLayout)
+        [self layoutSublayers];
+}
+
+- (void)addAnimation:(CAAnimation *)anim forKey:(NSString *)key
+{
+    if (!anim)
+        return;
+    CAAnimation *copied = [anim copy];
+    NSString *k = key ? [key copy] : [[NSString alloc] initWithFormat:@"kca_anon_%p", (void *)copied];
+    pthread_mutex_lock(&_contentsLock);
+    if (!_animations)
+        _animations = [[NSMutableDictionary alloc] init];
+    [_animations setObject:copied forKey:k];
+    pthread_mutex_unlock(&_contentsLock);
+    [copied release];
+    [k release];
+}
+
+- (void)removeAnimationForKey:(NSString *)key
+{
+    if (!key)
+        return;
+    pthread_mutex_lock(&_contentsLock);
+    [_animations removeObjectForKey:key];
+    pthread_mutex_unlock(&_contentsLock);
+}
+
+- (void)removeAllAnimations
+{
+    pthread_mutex_lock(&_contentsLock);
+    [_animations removeAllObjects];
+    pthread_mutex_unlock(&_contentsLock);
+}
+
+- (CAAnimation *)animationForKey:(NSString *)key
+{
+    if (!key)
+        return nil;
+    pthread_mutex_lock(&_contentsLock);
+    CAAnimation *a = [[[_animations objectForKey:key] retain] autorelease];
+    pthread_mutex_unlock(&_contentsLock);
+    return a;
+}
+
+- (NSArray *)animationKeys
+{
+    pthread_mutex_lock(&_contentsLock);
+    NSArray *keys = (_animations && [_animations count] > 0)
+                        ? [[[_animations allKeys] copy] autorelease]
+                        : nil;
+    pthread_mutex_unlock(&_contentsLock);
+    return keys;
+}
+
+@end
+
+/* --- CAIOSurfaceLayer / IOSurfaceLayer (Zero-Copy 128-bit VirtioMetal Surface Layer) --- */
+
+@implementation CAIOSurfaceLayer
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        pthread_mutex_init(&_surfaceLock, NULL);
+        _surface = NULL;
+        _surfaceGen = 0;
+        _drawableSize.width = 0.0;
+        _drawableSize.height = 0.0;
+        _wantsExtendedDynamicRangeContent = NO;
+        _opaque = YES;
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    kcaReleaseIOSurface(_surface);
+    _surface = NULL;
+    pthread_mutex_destroy(&_surfaceLock);
+    [super dealloc];
+}
+
+- (void *)surface
+{
+    pthread_mutex_lock(&_surfaceLock);
+    void *s = _surface;
+    pthread_mutex_unlock(&_surfaceLock);
+    return s;
+}
+
+- (void)setSurface:(void *)surface
+{
+    void *retained = kcaRetainIOSurface(surface);
+    pthread_mutex_lock(&_surfaceLock);
+    void *old = _surface;
+    _surface = retained;
+    _surfaceGen++;
+    if (retained) {
+        KidoCAIOSurfaceState st;
+        kcaFillIOSurfaceState(retained, _surfaceGen, &st);
+        if (st.width > 0 && st.height > 0) {
+            _drawableSize.width = (CGFloat)st.width;
+            _drawableSize.height = (CGFloat)st.height;
+        }
+        KidoCAIOSurfaceStateRelease(&st);
+    }
+    pthread_mutex_unlock(&_surfaceLock);
+    kcaReleaseIOSurface(old);
+    [self setNeedsDisplay];
+}
+
+- (id)contents
+{
+    pthread_mutex_lock(&_surfaceLock);
+    void *s = _surface;
+    pthread_mutex_unlock(&_surfaceLock);
+    if (s)
+        return (id)s;
+    return [super contents];
+}
+
+- (void)setContents:(id)contents
+{
+    if (!contents) {
+        [self setSurface:NULL];
+        [super setContents:nil];
+        return;
+    }
+    /* Assigning an IOSurfaceRef directly to layer.contents routes zero-copy through _surface. */
+    if (kcaIsKidoIOSurface((const void *)contents)) {
+        [self setSurface:(void *)contents];
+        return;
+    }
+    /* Also accept native CF IOSurfaceRef when IOSurfaceGetTypeID matches. */
+    typedef CFTypeID (*kca_iosurf_typeid_fn)(void);
+    static kca_iosurf_typeid_fn sGetTypeID = NULL;
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
+        sGetTypeID = (kca_iosurf_typeid_fn)dlsym(RTLD_DEFAULT, "IOSurfaceGetTypeID");
+    });
+    if (sGetTypeID && CFGetTypeID((CFTypeRef)contents) == sGetTypeID()) {
+        [self setSurface:(void *)contents];
+        return;
+    }
+    [super setContents:contents];
+}
+
+- (CGSize)drawableSize
+{
+    pthread_mutex_lock(&_surfaceLock);
+    CGSize sz = _drawableSize;
+    pthread_mutex_unlock(&_surfaceLock);
+    return sz;
+}
+
+- (void)setDrawableSize:(CGSize)drawableSize
+{
+    pthread_mutex_lock(&_surfaceLock);
+    _drawableSize = drawableSize;
+    pthread_mutex_unlock(&_surfaceLock);
+}
+
+- (BOOL)wantsExtendedDynamicRangeContent
+{
+    pthread_mutex_lock(&_surfaceLock);
+    BOOL v = _wantsExtendedDynamicRangeContent;
+    pthread_mutex_unlock(&_surfaceLock);
+    return v;
+}
+
+- (void)setWantsExtendedDynamicRangeContent:(BOOL)wants
+{
+    pthread_mutex_lock(&_surfaceLock);
+    _wantsExtendedDynamicRangeContent = wants;
+    pthread_mutex_unlock(&_surfaceLock);
+}
+
+- (void)kidoCopyIOSurfaceState:(KidoCAIOSurfaceState *)outState
+{
+    if (!outState)
+        return;
+    pthread_mutex_lock(&_surfaceLock);
+    kcaFillIOSurfaceState(_surface, _surfaceGen, outState);
+    pthread_mutex_unlock(&_surfaceLock);
+}
+
++ (void)kidoReleaseIOSurfaceState:(KidoCAIOSurfaceState *)state
+{
+    KidoCAIOSurfaceStateRelease(state);
+}
+
+- (uint64_t)kidoSurfaceGeneration
+{
+    pthread_mutex_lock(&_surfaceLock);
+    uint64_t g = _surfaceGen;
+    pthread_mutex_unlock(&_surfaceLock);
+    return g;
+}
+
+@end
+
+@implementation IOSurfaceLayer
+@end
+
+/* --- CADisplayLink (Nanosecond-paced dispatch timer -> CFRunLoopSource) --- */
+
+static const void *
+kcaDLRetain(const void *info)
+{
+    return (const void *)[(CADisplayLink *)info retain];
+}
+
+static void
+kcaDLRelease(const void *info)
+{
+    [(CADisplayLink *)info release];
+}
+
+static CFStringRef
+kcaCopyCFRunLoopMode(NSRunLoopMode mode)
+{
+    if (!mode || [mode isEqualToString:NSDefaultRunLoopMode])
+        return (CFStringRef)CFRetain(kCFRunLoopDefaultMode);
+    if ([mode isEqualToString:NSRunLoopCommonModes])
+        return (CFStringRef)CFRetain(kCFRunLoopCommonModes);
+    const char *utf8 = [mode UTF8String];
+    if (!utf8)
+        return (CFStringRef)CFRetain(kCFRunLoopDefaultMode);
+    CFStringRef s = CFStringCreateWithCString(kCFAllocatorDefault, utf8, kCFStringEncodingUTF8);
+    return s ? s : (CFStringRef)CFRetain(kCFRunLoopDefaultMode);
+}
+
+@interface CADisplayLink (KidoPrivate)
+- (void)kidoHandleRunLoopTick;
+- (void)kidoTimerFired;
+@end
+
+static void
+kcaDLPerform(void *info)
+{
+    CADisplayLink *link = (CADisplayLink *)info;
+    [link kidoHandleRunLoopTick];
+}
+
+@implementation CADisplayLink
+
++ (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel
+{
+    if (!target || !sel)
+        return nil;
+    CADisplayLink *link = [[self alloc] init];
+    if (!link)
+        return nil;
+    link->_target = [target retain];
+    link->_selector = sel;
+    return [link autorelease];
+}
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        pthread_mutex_init(&_lock, NULL);
+        _target = nil;
+        _selector = NULL;
+        _runLoop = NULL;
+        _rlSource = NULL;
+        _timerSource = NULL;
+        _timestamp = 0.0;
+        _duration = 1.0 / (double)kDefDisplayHz;
+        _targetTimestamp = 0.0;
+        _preferredFramesPerSecond = 0;
+        _preferredFrameRateRange = CAFrameRateRangeDefault;
+        _paused = NO;
+        _invalidated = NO;
+        _scheduled = NO;
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    [self invalidate];
+    [_target release];
+    _target = nil;
+    pthread_mutex_destroy(&_lock);
+    [super dealloc];
+}
+
+- (uint64_t)kidoIntervalNsLocked
+{
+    double hz = (double)kDefDisplayHz;
+    if (_preferredFrameRateRange.preferred > 0.0f && isfinite(_preferredFrameRateRange.preferred)) {
+        hz = (double)_preferredFrameRateRange.preferred;
+    } else if (_preferredFrameRateRange.maximum > 0.0f && isfinite(_preferredFrameRateRange.maximum)) {
+        hz = (double)_preferredFrameRateRange.maximum;
+    } else if (_preferredFramesPerSecond > 0) {
+        hz = (double)_preferredFramesPerSecond;
+    }
+    if (hz < (double)kMinDisplayHz)
+        hz = (double)kMinDisplayHz;
+    if (hz > (double)kMaxDisplayHz)
+        hz = (double)kMaxDisplayHz;
+    _duration = 1.0 / hz;
+    return (uint64_t)llround(kNsPerSec / hz);
+}
+
+- (void)kidoConfigureTimerLocked
+{
+    dispatch_source_t timer = (dispatch_source_t)_timerSource;
+    if (!timer || _invalidated)
+        return;
+    uint64_t intervalNs = [self kidoIntervalNsLocked];
+    if (_paused) {
+        dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+    } else {
+        /* 0-leeway DISPATCH_TIMER_STRICT pacing avoids 8ms coalescing jitter. */
+        dispatch_time_t start = dispatch_time(DISPATCH_TIME_NOW, (int64_t)intervalNs);
+        dispatch_source_set_timer(timer, start, intervalNs, 0);
+    }
+}
+
+- (void)kidoTimerFired
+{
+    pthread_mutex_lock(&_lock);
+    if (_invalidated || _paused || !_rlSource || !_runLoop) {
+        pthread_mutex_unlock(&_lock);
+        return;
+    }
+    CFTimeInterval now = CACurrentMediaTime();
+    _timestamp = now;
+    _targetTimestamp = now + _duration;
+    CFRunLoopSourceRef src = (CFRunLoopSourceRef)CFRetain(_rlSource);
+    CFRunLoopRef rl = (CFRunLoopRef)CFRetain(_runLoop);
+    pthread_mutex_unlock(&_lock);
+
+    CFRunLoopSourceSignal(src);
+    CFRunLoopWakeUp(rl);
+    CFRelease(src);
+    CFRelease(rl);
+}
+
+- (void)kidoHandleRunLoopTick
+{
+    /* Hold strong self + target across callback so re-entrant invalidate cannot UAF. */
+    [self retain];
+    pthread_mutex_lock(&_lock);
+    if (_invalidated || _paused || !_target || !_selector) {
+        pthread_mutex_unlock(&_lock);
+        [self release];
+        return;
+    }
+    id target = [_target retain];
+    SEL sel = _selector;
+    pthread_mutex_unlock(&_lock);
+
+    ((void (*)(id, SEL, id))objc_msgSend)(target, sel, self);
+    [target release];
+    [self release];
+}
+
+- (void)addToRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode
+{
+    if (!runloop)
+        return;
+    CFRunLoopRef cfRL = (CFRunLoopRef)[runloop getCFRunLoop];
+    if (!cfRL)
+        return;
+    CFStringRef cfMode = kcaCopyCFRunLoopMode(mode);
+
+    pthread_mutex_lock(&_lock);
+    if (_invalidated) {
+        pthread_mutex_unlock(&_lock);
+        CFRelease(cfMode);
+        return;
+    }
+
+    if (!_rlSource) {
+        CFRunLoopSourceContext ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        ctx.version = 0;
+        ctx.info = (void *)self;
+        ctx.retain = kcaDLRetain;
+        ctx.release = kcaDLRelease;
+        ctx.perform = kcaDLPerform;
+        _rlSource = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &ctx);
+    }
+    if (!_runLoop) {
+        _runLoop = (CFRunLoopRef)CFRetain(cfRL);
+    }
+    CFRunLoopSourceRef src = _rlSource ? (CFRunLoopSourceRef)CFRetain(_rlSource) : NULL;
+
+    if (!_timerSource && _rlSource) {
+        dispatch_queue_t q = dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0);
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0,
+                                                         DISPATCH_TIMER_STRICT, q);
+        if (timer) {
+            _timerSource = (void *)timer;
+            /* Explicit +1 via void * so Blocks runtime does not double-retain; released in cancel handler. */
+            void *rawSelf = (void *)[self retain];
+            dispatch_source_set_event_handler(timer, ^{
+                [(CADisplayLink *)rawSelf kidoTimerFired];
+            });
+            dispatch_source_set_cancel_handler(timer, ^{
+                [(CADisplayLink *)rawSelf release];
+            });
+            [self kidoConfigureTimerLocked];
+            _scheduled = YES;
+            dispatch_resume(timer);
+        }
+    }
+    pthread_mutex_unlock(&_lock);
+
+    if (src) {
+        CFRunLoopAddSource(cfRL, src, cfMode);
+        CFRelease(src);
+    }
+    CFRelease(cfMode);
+}
+
+- (void)removeFromRunLoop:(NSRunLoop *)runloop forMode:(NSRunLoopMode)mode
+{
+    if (!runloop)
+        return;
+    CFRunLoopRef cfRL = (CFRunLoopRef)[runloop getCFRunLoop];
+    if (!cfRL)
+        return;
+    CFStringRef cfMode = kcaCopyCFRunLoopMode(mode);
+
+    pthread_mutex_lock(&_lock);
+    CFRunLoopSourceRef src = _rlSource ? (CFRunLoopSourceRef)CFRetain(_rlSource) : NULL;
+    pthread_mutex_unlock(&_lock);
+
+    if (src) {
+        CFRunLoopRemoveSource(cfRL, src, cfMode);
+        CFRelease(src);
+    }
+    CFRelease(cfMode);
+}
+
+- (void)invalidate
+{
+    pthread_mutex_lock(&_lock);
+    if (_invalidated && !_timerSource && !_rlSource && !_runLoop && !_target) {
+        pthread_mutex_unlock(&_lock);
+        return;
+    }
+    _invalidated = YES;
+    _scheduled = NO;
+    dispatch_source_t timer = (dispatch_source_t)_timerSource;
+    _timerSource = NULL;
+    CFRunLoopSourceRef src = _rlSource;
+    _rlSource = NULL;
+    CFRunLoopRef rl = _runLoop;
+    _runLoop = NULL;
+    id oldTarget = _target;
+    _target = nil;
+    pthread_mutex_unlock(&_lock);
+
+    if (timer) {
+        dispatch_source_cancel(timer);
+        dispatch_release(timer);
+    }
+    if (src) {
+        CFRunLoopSourceInvalidate(src);
+        CFRelease(src);
+    }
+    if (rl) {
+        CFRunLoopWakeUp(rl);
+        CFRelease(rl);
+    }
+    [oldTarget release];
+}
+
+- (CFTimeInterval)timestamp
+{
+    pthread_mutex_lock(&_lock);
+    CFTimeInterval v = _timestamp;
+    pthread_mutex_unlock(&_lock);
+    return v;
+}
+
+- (CFTimeInterval)duration
+{
+    pthread_mutex_lock(&_lock);
+    CFTimeInterval v = _duration;
+    pthread_mutex_unlock(&_lock);
+    return v;
+}
+
+- (CFTimeInterval)targetTimestamp
+{
+    pthread_mutex_lock(&_lock);
+    CFTimeInterval v = _targetTimestamp;
+    pthread_mutex_unlock(&_lock);
+    return v;
+}
+
+- (BOOL)isPaused
+{
+    pthread_mutex_lock(&_lock);
+    BOOL p = _paused;
+    pthread_mutex_unlock(&_lock);
+    return p;
+}
+
+- (void)setPaused:(BOOL)paused
+{
+    pthread_mutex_lock(&_lock);
+    if (_paused != paused) {
+        _paused = paused;
+        [self kidoConfigureTimerLocked];
+    }
+    pthread_mutex_unlock(&_lock);
+}
+
+- (NSInteger)preferredFramesPerSecond
+{
+    pthread_mutex_lock(&_lock);
+    NSInteger v = _preferredFramesPerSecond;
+    pthread_mutex_unlock(&_lock);
+    return v;
+}
+
+- (void)setPreferredFramesPerSecond:(NSInteger)fps
+{
+    pthread_mutex_lock(&_lock);
+    _preferredFramesPerSecond = fps;
+    [self kidoConfigureTimerLocked];
+    pthread_mutex_unlock(&_lock);
+}
+
+- (CAFrameRateRange)preferredFrameRateRange
+{
+    pthread_mutex_lock(&_lock);
+    CAFrameRateRange r = _preferredFrameRateRange;
+    pthread_mutex_unlock(&_lock);
+    return r;
+}
+
+- (void)setPreferredFrameRateRange:(CAFrameRateRange)range
+{
+    pthread_mutex_lock(&_lock);
+    _preferredFrameRateRange = range;
+    [self kidoConfigureTimerLocked];
+    pthread_mutex_unlock(&_lock);
+}
 
 @end
 
@@ -1147,15 +2643,12 @@ KidoCAShapeStateRelease(KidoCAShapeState *state)
                              allowTimeoutOut:(BOOL *)allowTimeoutOut
 {
     id dev = _device;
-    BOOL tempDev = NO;
     if (!dev) {
         dev = MTLCreateSystemDefaultDevice();
         if (!dev)
             return NO;
         _device = dev; /* transfers +1 ownership */
-        tempDev = NO;
     }
-    (void)tempDev;
 
     if (![dev respondsToSelector:@selector(kidoSupportsDisplay)] || ![dev kidoSupportsDisplay])
         return NO;
@@ -1261,7 +2754,6 @@ KidoCAShapeStateRelease(KidoCAShapeState *state)
     id dev = _surfaceDevice ? [_surfaceDevice retain] : nil;
     uint64_t sh = _surfaceHandle;
     if (!dev || sh == 0) {
-        /* Lazily bind surface so callers can query window size before first nextDrawable. */
         BOOL ok = [self kidoEnsureSurfaceLockedWithDeviceOut:&dev
                                             surfaceHandleOut:&sh
                                           framebufferOnlyOut:NULL

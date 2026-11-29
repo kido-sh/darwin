@@ -2,19 +2,210 @@
  * Copyright (c) 2026 The kido authors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Clean-room Swift 5 ABI-compatible Foundation overlay value types (Date,
- * TimeZone, Notification) and Objective-C bridging conformances (String,
- * Array, Bool, numeric scalars, Dictionary, Set).
+ * Clean-room Swift 5/6 ABI-compatible Foundation overlay value types
+ * (Date, TimeZone, Locale, Notification, URL, URLComponents, URLQueryItem,
+ *  URLResourceValues, URLRequest, UUID, CharacterSet, Calendar, IndexSet,
+ *  LocalizedError, CocoaError, URLError, NSKeyValueObservation, String/FileHandle/
+ *  NSEnumerator extensions) and Objective-C bridging conformances.
  */
 
 @_exported import Foundation
 
 private let kUTF8Encoding: UInt = 4 /* NSUTF8StringEncoding */
+private let kReferenceDateTo1970: Double = 978307200.0
+
+public let NSNotFound: Int = Int.max
+
+/* --- LocalizedError / _ErrorCodeProtocol / _BridgedStoredNSError / CocoaError / URLError --- */
+
+public protocol LocalizedError: Error {
+  var errorDescription: String? { get }
+  var failureReason: String? { get }
+  var recoverySuggestion: String? { get }
+  var helpAnchor: String? { get }
+}
+
+extension LocalizedError {
+  public var errorDescription: String? { return nil }
+  public var failureReason: String? { return nil }
+  public var recoverySuggestion: String? { return nil }
+  public var helpAnchor: String? { return nil }
+}
+
+public protocol _ErrorCodeProtocol: Equatable, RawRepresentable {
+  associatedtype _ErrorType: _BridgedStoredNSError where _ErrorType.Code == Self
+}
+
+extension _ErrorCodeProtocol {
+  public static func ~= (match: Self, error: Error) -> Bool {
+    guard let bridged = error as? Self._ErrorType else {
+      return false
+    }
+    return bridged.code == match
+  }
+}
+
+public protocol _BridgedStoredNSError: Error, Hashable {
+  associatedtype Code: RawRepresentable, Equatable where Code.RawValue == Int
+  static var _nsErrorDomain: String { get }
+  var _nsError: NSError { get }
+  init(_nsError error: NSError)
+}
+
+extension _BridgedStoredNSError {
+  public var code: Code {
+    return Code(rawValue: _nsError.code)!
+  }
+
+  public var hashValue: Int {
+    return _nsError.hash.hashValue
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(_nsError.code)
+  }
+
+  public static func == (lhs: Self, rhs: Self) -> Bool {
+    return lhs._nsError.isEqual(rhs._nsError)
+  }
+}
+
+public struct CocoaError: _BridgedStoredNSError {
+  public struct Code: RawRepresentable, Equatable, Hashable, _ErrorCodeProtocol {
+    public typealias _ErrorType = CocoaError
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+
+    public static var fileNoSuchFile: Code { return Code(rawValue: 4) }
+    public static var fileReadUnknown: Code { return Code(rawValue: 256) }
+    public static var fileReadNoSuchFile: Code { return Code(rawValue: 260) }
+    public static var fileWriteUnknown: Code { return Code(rawValue: 512) }
+    public static var userCancelled: Code { return Code(rawValue: 3072) }
+  }
+
+  public static var _nsErrorDomain: String { return "NSCocoaErrorDomain" }
+  public let _nsError: NSError
+
+  public init(_nsError error: NSError) {
+    self._nsError = error
+  }
+
+  public init(_ code: Code, userInfo: [String: Any] = [:]) {
+    let nsInfo = userInfo.isEmpty ? nil : userInfo._bridgeToObjectiveC()
+    self._nsError = NSError(
+      domain: CocoaError._nsErrorDomain._bridgeToObjectiveC(),
+      code: code.rawValue,
+      userInfo: nsInfo
+    )
+  }
+
+  public static var fileNoSuchFile: Code { return .fileNoSuchFile }
+}
+
+public struct URLError: _BridgedStoredNSError {
+  public struct Code: RawRepresentable, Equatable, Hashable, _ErrorCodeProtocol {
+    public typealias _ErrorType = URLError
+    public let rawValue: Int
+    public init(rawValue: Int) { self.rawValue = rawValue }
+
+    public static var unknown: Code { return Code(rawValue: -1) }
+    public static var cancelled: Code { return Code(rawValue: -999) }
+    public static var badURL: Code { return Code(rawValue: -1000) }
+    public static var timedOut: Code { return Code(rawValue: -1001) }
+    public static var cannotConnectToHost: Code { return Code(rawValue: -1004) }
+  }
+
+  public static var _nsErrorDomain: String { return "NSURLErrorDomain" }
+  public let _nsError: NSError
+
+  public init(_nsError error: NSError) {
+    self._nsError = error
+  }
+
+  public init(_ code: Code, userInfo: [String: Any] = [:]) {
+    let nsInfo = userInfo.isEmpty ? nil : userInfo._bridgeToObjectiveC()
+    self._nsError = NSError(
+      domain: URLError._nsErrorDomain._bridgeToObjectiveC(),
+      code: code.rawValue,
+      userInfo: nsInfo
+    )
+  }
+}
+
+extension NSError: Error {}
+extension CFError: Error {}
+
+private func _extractExistingNSError<E: Error>(_ err: E) -> NSError? {
+  if E.self is NSError.Type {
+    return (err as AnyObject) as? NSError
+  }
+  return nil
+}
+
+public func _convertNSErrorToError(_ error: NSError?) -> Error {
+  guard let nsErr = error else {
+    return NSError(domain: "Foundation.GenericError"._bridgeToObjectiveC(), code: -1, userInfo: nil)
+  }
+  let dom = String._unconditionallyBridgeFromObjectiveC(nsErr.domain)
+  if dom == URLError._nsErrorDomain {
+    return URLError(_nsError: nsErr)
+  }
+  if dom == CocoaError._nsErrorDomain {
+    return CocoaError(_nsError: nsErr)
+  }
+  return nsErr
+}
+
+public func _convertErrorToNSError(_ error: Error) -> NSError {
+  if let existing = _extractExistingNSError(error) {
+    return existing
+  }
+  if let ce = error as? CocoaError {
+    return ce._nsError
+  }
+  if let ue = error as? URLError {
+    return ue._nsError
+  }
+  let desc: String
+  if let le = error as? LocalizedError, let d = le.errorDescription {
+    desc = d
+  } else {
+    desc = String(describing: error)
+  }
+  let info = NSMutableDictionary(capacity: 1)
+  info.setObject(desc._bridgeToObjectiveC(), forKey: "NSLocalizedDescription"._bridgeToObjectiveC())
+  return NSError(domain: "Swift.Error"._bridgeToObjectiveC(), code: 1, userInfo: info)
+}
+
+extension Error {
+  public var localizedDescription: String {
+    if let le = self as? LocalizedError, let d = le.errorDescription {
+      return d
+    }
+    if let existing = _extractExistingNSError(self) {
+      return String._unconditionallyBridgeFromObjectiveC(existing.localizedDescription)
+    }
+    if let ce = self as? CocoaError {
+      return String._unconditionallyBridgeFromObjectiveC(ce._nsError.localizedDescription)
+    }
+    if let ue = self as? URLError {
+      return String._unconditionallyBridgeFromObjectiveC(ue._nsError.localizedDescription)
+    }
+    return String(describing: self)
+  }
+}
 
 /* --- Foundation.Date (resilient) --- */
 
-public struct Date: Equatable, Comparable, Hashable {
+public struct Date: Equatable, Comparable, Hashable, Codable {
   internal var _time: Double
+
+  public static var timeIntervalSinceReferenceDate: Double {
+    return NSDate.timeIntervalSinceReferenceDate()
+  }
+
+  public static let distantPast = Date(timeIntervalSinceReferenceDate: -63114076800.0)
+  public static let distantFuture = Date(timeIntervalSinceReferenceDate: 63113904000.0)
 
   public init() {
     self._time = NSDate.timeIntervalSinceReferenceDate()
@@ -25,7 +216,21 @@ public struct Date: Equatable, Comparable, Hashable {
   }
 
   public init(timeIntervalSince1970 ti: Double) {
-    self._time = ti - 978307200.0
+    self._time = ti - kReferenceDateTo1970
+  }
+
+  public init(timeIntervalSinceNow ti: Double) {
+    self._time = NSDate.timeIntervalSinceReferenceDate() + ti
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.singleValueContainer()
+    self._time = try c.decode(Double.self)
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var c = encoder.singleValueContainer()
+    try c.encode(_time)
   }
 
   public var timeIntervalSinceReferenceDate: Double {
@@ -33,7 +238,19 @@ public struct Date: Equatable, Comparable, Hashable {
   }
 
   public var timeIntervalSince1970: Double {
-    return _time + 978307200.0
+    return _time + kReferenceDateTo1970
+  }
+
+  public var timeIntervalSinceNow: Double {
+    return _time - NSDate.timeIntervalSinceReferenceDate()
+  }
+
+  public func timeIntervalSince(_ date: Date) -> Double {
+    return _time - date._time
+  }
+
+  public func addingTimeInterval(_ timeInterval: Double) -> Date {
+    return Date(timeIntervalSinceReferenceDate: _time + timeInterval)
   }
 
   public static func == (lhs: Date, rhs: Date) -> Bool {
@@ -42,6 +259,10 @@ public struct Date: Equatable, Comparable, Hashable {
 
   public static func < (lhs: Date, rhs: Date) -> Bool {
     return lhs._time < rhs._time
+  }
+
+  public static func > (lhs: Date, rhs: Date) -> Bool {
+    return lhs._time > rhs._time
   }
 
   public func hash(into hasher: inout Hasher) {
@@ -73,6 +294,602 @@ extension Date: _ObjectiveCBridgeable {
       return Date()
     }
     return Date(timeIntervalSinceReferenceDate: ns.timeIntervalSinceReferenceDate)
+  }
+}
+
+/* --- Foundation.URL / URLResourceValues / URLQueryItem / URLComponents / URLRequest --- */
+
+extension NSURLResourceKey: Hashable {
+  public static func == (lhs: NSURLResourceKey, rhs: NSURLResourceKey) -> Bool {
+    return lhs.rawValue.isEqual(rhs.rawValue)
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(rawValue.hash)
+  }
+}
+
+public struct URLResourceValues {
+  public var allValues: [NSURLResourceKey: Any]
+  public var fileSize: Int?
+  public var contentModificationDate: Date?
+  internal var _pathExtension: String?
+
+  public init() {
+    self.allValues = [:]
+    self.fileSize = nil
+    self.contentModificationDate = nil
+    self._pathExtension = nil
+  }
+
+  internal init(fileSize: Int?, contentModificationDate: Date?, pathExtension: String?) {
+    self.allValues = [:]
+    self.fileSize = fileSize
+    self.contentModificationDate = contentModificationDate
+    self._pathExtension = pathExtension
+  }
+
+  public var _kidoPathExtension: String? {
+    return _pathExtension
+  }
+}
+
+public struct URL: Equatable, Hashable, Codable {
+  internal var _wrapped: NSURL
+
+  internal init(_wrapped: NSURL) {
+    self._wrapped = _wrapped
+  }
+
+  public init?(string: __shared String) {
+    guard let u = NSURL(string: string._bridgeToObjectiveC()) else {
+      return nil
+    }
+    self._wrapped = u
+  }
+
+  public init?(string: __shared String, relativeTo url: __shared URL?) {
+    guard let u = NSURL(string: string._bridgeToObjectiveC(), relativeTo: url?._wrapped) else {
+      return nil
+    }
+    self._wrapped = u
+  }
+
+  public init(fileURLWithPath path: __shared String) {
+    self._wrapped = NSURL(fileURLWithPath: path._bridgeToObjectiveC())
+  }
+
+  public init(fileURLWithPath path: __shared String, isDirectory: Bool) {
+    self._wrapped = NSURL(fileURLWithPath: path._bridgeToObjectiveC(), isDirectory: isDirectory)
+  }
+
+  public init?(dataRepresentation data: __shared Data, relativeTo url: __shared URL?, isAbsolute: Bool = false) {
+    guard let s = String(data: data, encoding: .utf8) else {
+      return nil
+    }
+    if let base = url, !isAbsolute {
+      guard let u = NSURL(string: s._bridgeToObjectiveC(), relativeTo: base._wrapped) else {
+        return nil
+      }
+      self._wrapped = u
+    } else {
+      guard let u = NSURL(string: s._bridgeToObjectiveC()) else {
+        return nil
+      }
+      self._wrapped = u
+    }
+  }
+
+  public init(from decoder: Decoder) throws {
+    let container = try decoder.singleValueContainer()
+    let str = try container.decode(String.self)
+    guard let u = URL(string: str) else {
+      throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid URL: \(str)"))
+    }
+    self = u
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.singleValueContainer()
+    try container.encode(absoluteString)
+  }
+
+  public var absoluteString: String {
+    return String._unconditionallyBridgeFromObjectiveC(_wrapped.absoluteString)
+  }
+
+  public var path: String {
+    return String._unconditionallyBridgeFromObjectiveC(_wrapped.path)
+  }
+
+  public var scheme: String? {
+    return _wrapped.scheme.map { String._unconditionallyBridgeFromObjectiveC($0) }
+  }
+
+  public var host: String? {
+    return _wrapped.host.map { String._unconditionallyBridgeFromObjectiveC($0) }
+  }
+
+  public var lastPathComponent: String {
+    return String._unconditionallyBridgeFromObjectiveC(_wrapped.lastPathComponent)
+  }
+
+  public var pathExtension: String {
+    return String._unconditionallyBridgeFromObjectiveC(_wrapped.pathExtension)
+  }
+
+  public var isFileURL: Bool {
+    return _wrapped.isFileURL
+  }
+
+  public var standardizedFileURL: URL {
+    if let std = _wrapped.standardized {
+      return URL(_wrapped: std)
+    }
+    return self
+  }
+
+  public func appendingPathComponent(_ pathComponent: String) -> URL {
+    if let next = _wrapped.appendingPathComponent(pathComponent._bridgeToObjectiveC()) {
+      return URL(_wrapped: next)
+    }
+    return self
+  }
+
+  public func appendingPathComponent(_ pathComponent: String, isDirectory: Bool) -> URL {
+    if let next = _wrapped.appendingPathComponent(pathComponent._bridgeToObjectiveC(), isDirectory: isDirectory) {
+      return URL(_wrapped: next)
+    }
+    return self
+  }
+
+  public func appendingPathExtension(_ pathExtension: String) -> URL {
+    if let next = _wrapped.appendingPathExtension(pathExtension._bridgeToObjectiveC()) {
+      return URL(_wrapped: next)
+    }
+    return self
+  }
+
+  public func deletingLastPathComponent() -> URL {
+    if let next = _wrapped.deletingLastPathComponent() {
+      return URL(_wrapped: next)
+    }
+    return self
+  }
+
+  public func resolvingSymlinksInPath() -> URL {
+    if !isFileURL {
+      return self
+    }
+    return standardizedFileURL
+  }
+
+  public func startAccessingSecurityScopedResource() -> Bool {
+    return true
+  }
+
+  public func stopAccessingSecurityScopedResource() {}
+
+  public func resourceValues(forKeys keys: Set<NSURLResourceKey>) throws -> URLResourceValues {
+    _ = keys
+    let fm = NSFileManager.default()
+    var nsErr: NSError?
+    guard let attrs = fm.attributesOfItem(atPath: path._bridgeToObjectiveC(), error: &nsErr) else {
+      if let err = nsErr {
+        throw _convertNSErrorToError(err)
+      }
+      throw CocoaError(.fileReadNoSuchFile)
+    }
+    let sizeObj = attrs.object(forKey: "NSFileSize"._bridgeToObjectiveC()) as? NSNumber
+    let modObj = attrs.object(forKey: "NSFileModificationDate"._bridgeToObjectiveC()) as? NSDate
+    let fileSize = sizeObj.map { Int($0.longLongValue) }
+    let modDate = modObj.map { Date._unconditionallyBridgeFromObjectiveC($0) }
+    let ext = pathExtension
+    return URLResourceValues(
+      fileSize: fileSize,
+      contentModificationDate: modDate,
+      pathExtension: ext.isEmpty ? nil : ext
+    )
+  }
+
+  public static func == (lhs: URL, rhs: URL) -> Bool {
+    return lhs.absoluteString == rhs.absoluteString
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(absoluteString)
+  }
+}
+
+extension URL: _ObjectiveCBridgeable {
+  public typealias _ObjectiveCType = NSURL
+
+  public func _bridgeToObjectiveC() -> NSURL {
+    return _wrapped
+  }
+
+  public static func _forceBridgeFromObjectiveC(_ source: NSURL, result: inout URL?) {
+    result = URL(_wrapped: source)
+  }
+
+  public static func _conditionallyBridgeFromObjectiveC(_ source: NSURL, result: inout URL?) -> Bool {
+    result = URL(_wrapped: source)
+    return true
+  }
+
+  public static func _unconditionallyBridgeFromObjectiveC(_ source: NSURL?) -> URL {
+    guard let u = source else {
+      return URL(fileURLWithPath: "/")
+    }
+    return URL(_wrapped: u)
+  }
+}
+
+public struct URLQueryItem: Equatable, Hashable {
+  public var name: String
+  public var value: String?
+
+  public init(name: __shared String, value: __shared String?) {
+    self.name = name
+    self.value = value
+  }
+}
+
+extension URLQueryItem: _ObjectiveCBridgeable {
+  public typealias _ObjectiveCType = NSURLQueryItem
+
+  public func _bridgeToObjectiveC() -> NSURLQueryItem {
+    return NSURLQueryItem(name: name._bridgeToObjectiveC(), value: value?._bridgeToObjectiveC())
+  }
+
+  public static func _forceBridgeFromObjectiveC(_ source: NSURLQueryItem, result: inout URLQueryItem?) {
+    result = _unconditionallyBridgeFromObjectiveC(source)
+  }
+
+  public static func _conditionallyBridgeFromObjectiveC(
+    _ source: NSURLQueryItem,
+    result: inout URLQueryItem?
+  ) -> Bool {
+    result = _unconditionallyBridgeFromObjectiveC(source)
+    return true
+  }
+
+  public static func _unconditionallyBridgeFromObjectiveC(_ source: NSURLQueryItem?) -> URLQueryItem {
+    guard let q = source else {
+      return URLQueryItem(name: "", value: nil)
+    }
+    return URLQueryItem(
+      name: String._unconditionallyBridgeFromObjectiveC(q.name),
+      value: q.value.map { String._unconditionallyBridgeFromObjectiveC($0) }
+    )
+  }
+}
+
+public struct URLComponents: Equatable, Hashable {
+  internal var _wrapped: NSURLComponents
+
+  public init() {
+    self._wrapped = NSURLComponents()
+  }
+
+  public init?(string: __shared String) {
+    guard let c = NSURLComponents(string: string._bridgeToObjectiveC()) else {
+      return nil
+    }
+    self._wrapped = c
+  }
+
+  public init?(url: __shared URL, resolvingAgainstBaseURL resolve: Bool) {
+    guard let c = NSURLComponents(url: url._wrapped, resolvingAgainstBaseURL: resolve) else {
+      return nil
+    }
+    self._wrapped = c
+  }
+
+  public var url: URL? {
+    return _wrapped.url.map { URL(_wrapped: $0) }
+  }
+
+  public var scheme: String? {
+    get { return _wrapped.scheme.map { String._unconditionallyBridgeFromObjectiveC($0) } }
+    set { _wrapped.scheme = newValue?._bridgeToObjectiveC() }
+  }
+
+  public var user: String? {
+    get { return _wrapped.user.map { String._unconditionallyBridgeFromObjectiveC($0) } }
+    set { _wrapped.user = newValue?._bridgeToObjectiveC() }
+  }
+
+  public var password: String? {
+    get { return _wrapped.password.map { String._unconditionallyBridgeFromObjectiveC($0) } }
+    set { _wrapped.password = newValue?._bridgeToObjectiveC() }
+  }
+
+  public var host: String? {
+    get { return _wrapped.host.map { String._unconditionallyBridgeFromObjectiveC($0) } }
+    set { _wrapped.host = newValue?._bridgeToObjectiveC() }
+  }
+
+  public var port: Int? {
+    get { return _wrapped.port.map { Int($0.longLongValue) } }
+    set { _wrapped.port = newValue.map { NSNumber(longLong: Int64($0)) } }
+  }
+
+  public var path: String {
+    get { return String._unconditionallyBridgeFromObjectiveC(_wrapped.path) }
+    set { _wrapped.path = newValue._bridgeToObjectiveC() }
+  }
+
+  public var query: String? {
+    get { return _wrapped.query.map { String._unconditionallyBridgeFromObjectiveC($0) } }
+    set { _wrapped.query = newValue?._bridgeToObjectiveC() }
+  }
+
+  public var fragment: String? {
+    get { return _wrapped.fragment.map { String._unconditionallyBridgeFromObjectiveC($0) } }
+    set { _wrapped.fragment = newValue?._bridgeToObjectiveC() }
+  }
+
+  public var queryItems: [URLQueryItem]? {
+    get {
+      guard let arr = _wrapped.queryItems else { return nil }
+      var out: [URLQueryItem] = []
+      let n = arr.count
+      out.reserveCapacity(n)
+      for i in 0..<n {
+        if let q = arr.object(at: i) as? NSURLQueryItem {
+          out.append(URLQueryItem._unconditionallyBridgeFromObjectiveC(q))
+        }
+      }
+      return out
+    }
+    set {
+      if let items = newValue {
+        let mut = NSMutableArray(capacity: items.count)
+        for item in items {
+          mut.add(item._bridgeToObjectiveC())
+        }
+        _wrapped.queryItems = mut
+      } else {
+        _wrapped.queryItems = nil
+      }
+    }
+  }
+
+  public static func == (lhs: URLComponents, rhs: URLComponents) -> Bool {
+    return lhs.url == rhs.url
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(url)
+  }
+}
+
+public struct URLRequest {
+  internal var _wrapped: NSMutableURLRequest
+
+  public init(
+    url: URL,
+    cachePolicy: NSURLRequestCachePolicy = .useProtocolCachePolicy,
+    timeoutInterval: Double = 60.0
+  ) {
+    self._wrapped = NSMutableURLRequest(
+      url: url._wrapped,
+      cachePolicy: cachePolicy,
+      timeoutInterval: timeoutInterval
+    )
+  }
+
+  public var url: URL? {
+    return _wrapped.url.map { URL(_wrapped: $0) }
+  }
+
+  public mutating func setValue(_ value: String?, forHTTPHeaderField field: String) {
+    _wrapped.setValue(value?._bridgeToObjectiveC(), forHTTPHeaderField: field._bridgeToObjectiveC())
+  }
+
+  public func _bridgeToObjectiveC() -> NSURLRequest {
+    return _wrapped
+  }
+}
+
+/* --- Foundation.UUID (resilient) --- */
+
+public struct UUID: Equatable, Hashable, CustomStringConvertible, Codable {
+  internal var _wrapped: NSUUID
+
+  public init() {
+    self._wrapped = NSUUID()
+  }
+
+  public init?(uuidString string: __shared String) {
+    guard let u = NSUUID(uuidString: string._bridgeToObjectiveC()) else {
+      return nil
+    }
+    self._wrapped = u
+  }
+
+  internal init(_wrapped: NSUUID) {
+    self._wrapped = _wrapped
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.singleValueContainer()
+    let s = try c.decode(String.self)
+    guard let u = UUID(uuidString: s) else {
+      throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath, debugDescription: "Invalid UUID: \(s)"))
+    }
+    self = u
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var c = encoder.singleValueContainer()
+    try c.encode(uuidString)
+  }
+
+  public var uuidString: String {
+    return String._unconditionallyBridgeFromObjectiveC(_wrapped.uuidString)
+  }
+
+  public var description: String {
+    return uuidString
+  }
+
+  public static func == (lhs: UUID, rhs: UUID) -> Bool {
+    return lhs.uuidString == rhs.uuidString
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(uuidString)
+  }
+}
+
+extension UUID: _ObjectiveCBridgeable {
+  public typealias _ObjectiveCType = NSUUID
+
+  public func _bridgeToObjectiveC() -> NSUUID {
+    return _wrapped
+  }
+
+  public static func _forceBridgeFromObjectiveC(_ source: NSUUID, result: inout UUID?) {
+    result = UUID(_wrapped: source)
+  }
+
+  public static func _conditionallyBridgeFromObjectiveC(_ source: NSUUID, result: inout UUID?) -> Bool {
+    result = UUID(_wrapped: source)
+    return true
+  }
+
+  public static func _unconditionallyBridgeFromObjectiveC(_ source: NSUUID?) -> UUID {
+    guard let u = source else { return UUID() }
+    return UUID(_wrapped: u)
+  }
+}
+
+/* --- Foundation.CharacterSet (resilient) --- */
+
+public struct CharacterSet: Equatable, Hashable {
+  internal var _wrapped: NSCharacterSet
+
+  internal init(_wrapped: NSCharacterSet) {
+    self._wrapped = _wrapped
+  }
+
+  public static var whitespaces: CharacterSet {
+    return CharacterSet(_wrapped: NSCharacterSet.whitespaces())
+  }
+
+  public static var whitespacesAndNewlines: CharacterSet {
+    return CharacterSet(_wrapped: NSCharacterSet.whitespacesAndNewlines())
+  }
+
+  public static var alphanumerics: CharacterSet {
+    return CharacterSet(_wrapped: NSCharacterSet.alphanumerics())
+  }
+
+  public static var controlCharacters: CharacterSet {
+    return CharacterSet(_wrapped: NSCharacterSet.controlCharacters())
+  }
+
+  public init(charactersIn string: __shared String) {
+    self._wrapped = NSCharacterSet(charactersIn: string._bridgeToObjectiveC())
+  }
+
+  public func contains(_ member: Unicode.Scalar) -> Bool {
+    return _wrapped.longCharacterIsMember(member.value)
+  }
+
+  public static func == (lhs: CharacterSet, rhs: CharacterSet) -> Bool {
+    return lhs._wrapped.isEqual(rhs._wrapped)
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(_wrapped.hash)
+  }
+}
+
+/* --- Foundation.Calendar / IndexSet --- */
+
+public struct Calendar: Equatable, Hashable {
+  public enum Identifier {
+    case gregorian
+    case buddhist
+    case chinese
+    case coptic
+    case ethiopicAmeteMihret
+    case ethiopicAmeteAlem
+    case hebrew
+    case iso8601
+    case indian
+    case islamic
+    case islamicCivil
+    case japanese
+    case persian
+    case republicOfChina
+    case islamicTabular
+    case islamicUmmAlQura
+
+    internal var _nsIdentifier: String {
+      switch self {
+      case .gregorian: return "gregorian"
+      case .iso8601: return "iso8601"
+      case .japanese: return "japanese"
+      case .buddhist: return "buddhist"
+      case .chinese: return "chinese"
+      default: return "gregorian"
+      }
+    }
+  }
+
+  internal var _wrapped: NSCalendar
+
+  public init(identifier: __shared Identifier) {
+    self._wrapped = NSCalendar(calendarIdentifier: identifier._nsIdentifier._bridgeToObjectiveC()) ?? NSCalendar.current()
+  }
+
+  internal init(_wrapped: NSCalendar) {
+    self._wrapped = _wrapped
+  }
+
+  public func _bridgeToObjectiveC() -> NSCalendar {
+    return _wrapped
+  }
+
+  public static func == (lhs: Calendar, rhs: Calendar) -> Bool {
+    return lhs._wrapped.isEqual(rhs._wrapped)
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(_wrapped.hash)
+  }
+}
+
+public struct IndexSet: Equatable, Hashable {
+  internal var _wrapped: NSIndexSet
+
+  public init() {
+    self._wrapped = NSIndexSet()
+  }
+
+  public init(integer: Int) {
+    self._wrapped = NSIndexSet(index: Swift.max(0, integer))
+  }
+
+  public var count: Int {
+    return Int(_wrapped.count)
+  }
+
+  public func contains(_ integer: Int) -> Bool {
+    guard integer >= 0 else { return false }
+    return _wrapped.contains(integer)
+  }
+
+  public static func == (lhs: IndexSet, rhs: IndexSet) -> Bool {
+    return lhs._wrapped.isEqual(rhs._wrapped)
+  }
+
+  public func hash(into hasher: inout Hasher) {
+    hasher.combine(_wrapped.hash)
   }
 }
 
@@ -181,6 +998,10 @@ public struct Locale: Equatable, Hashable {
     return Locale(_wrapped: NSLocale.current())
   }
 
+  public static var autoupdatingCurrent: Locale {
+    return Locale(_wrapped: NSLocale.autoupdatingCurrent())
+  }
+
   public init(identifier: String) {
     self._wrapped = NSLocale(localeIdentifier: identifier._bridgeToObjectiveC())
   }
@@ -287,6 +1108,698 @@ extension Notification: _ObjectiveCBridgeable {
       Dictionary<AnyHashable, Any>._unconditionallyBridgeFromObjectiveC($0)
     }
     return Notification(name: Notification.Name(bridgedName), object: ns.object, userInfo: bridgedInfo)
+  }
+}
+
+/* --- NSKeyValueObservation / _KeyValueCodingAndObserving --- */
+
+public struct NSKeyValueObservedChange<Value> {
+  public let oldValue: Value?
+  public let newValue: Value?
+  public let isPrior: Bool
+
+  public init(oldValue: Value? = nil, newValue: Value? = nil, isPrior: Bool = false) {
+    self.oldValue = oldValue
+    self.newValue = newValue
+    self.isPrior = isPrior
+  }
+}
+
+open class NSKeyValueObservation: NSObject {
+  internal weak var _object: NSObject?
+  internal let _path: String
+  internal var _callback: ((NSObject, NSDictionary?) -> Void)?
+  internal var _active: Bool = false
+
+  internal init(object: NSObject, keyPath: String, callback: @escaping (NSObject, NSDictionary?) -> Void) {
+    self._object = object
+    self._path = keyPath
+    self._callback = callback
+    super.init()
+  }
+
+  internal func _start(options: NSKeyValueObservingOptions) {
+    guard let obj = _object, !_active else { return }
+    _active = true
+    obj.addObserver(self, forKeyPath: _path._bridgeToObjectiveC(), options: options, context: nil)
+  }
+
+  @objc
+  open override func observeValue(
+    forKeyPath keyPath: NSString?,
+    of object: Any?,
+    change: NSDictionary?,
+    context: UnsafeMutableRawPointer?
+  ) {
+    _ = keyPath
+    _ = context
+    guard _active, let cb = _callback else { return }
+    if let obj = (object as? NSObject) ?? _object {
+      cb(obj, change)
+    }
+  }
+
+  open func invalidate() {
+    guard _active else { return }
+    _active = false
+    if let obj = _object {
+      obj.removeObserver(self, forKeyPath: _path._bridgeToObjectiveC(), context: nil)
+    }
+    _object = nil
+    _callback = nil
+  }
+
+  deinit {
+    invalidate()
+  }
+}
+
+public protocol _KeyValueCodingAndObserving: NSObject {}
+
+extension NSObject: _KeyValueCodingAndObserving {}
+
+extension _KeyValueCodingAndObserving {
+  public func observe<Value>(
+    _ keyPath: KeyPath<Self, Value>,
+    options: NSKeyValueObservingOptions = [],
+    changeHandler: @escaping (Self, NSKeyValueObservedChange<Value>) -> Void
+  ) -> NSKeyValueObservation {
+    let pathStr = _kidoKeyPathString(keyPath)
+    let obs = NSKeyValueObservation(object: self, keyPath: pathStr) { [weak self] _, change in
+      guard let strongSelf = self else { return }
+      let isPriorNum = change?.object(forKey: "notificationIsPrior"._bridgeToObjectiveC()) as? NSNumber
+      let isPrior = isPriorNum?.boolValue ?? false
+      let oldVal = change?.object(forKey: "old"._bridgeToObjectiveC()) as? Value
+      let newVal = (change?.object(forKey: "new"._bridgeToObjectiveC()) as? Value) ?? strongSelf[keyPath: keyPath]
+      changeHandler(strongSelf, NSKeyValueObservedChange(oldValue: oldVal, newValue: newVal, isPrior: isPrior))
+    }
+    if !pathStr.isEmpty {
+      obs._start(options: options)
+    } else if options.contains(.initial) {
+      let cur = self[keyPath: keyPath]
+      changeHandler(self, NSKeyValueObservedChange(oldValue: nil, newValue: cur, isPrior: false))
+    }
+    return obs
+  }
+}
+
+private func _kidoKeyPathString<Root, Value>(_ kp: KeyPath<Root, Value>) -> String {
+  return kp._kvcKeyPathString ?? ""
+}
+
+/* --- NSFastEnumerationIterator / NSEnumerator / NSFileHandle / NSFileManager / NSLog --- */
+
+public struct NSFastEnumerationIterator: IteratorProtocol {
+  internal let _enumerator: NSEnumerator
+
+  public init(_ enumerator: NSEnumerator) {
+    self._enumerator = enumerator
+  }
+
+  public mutating func next() -> Any? {
+    return _enumerator.nextObject()
+  }
+}
+
+extension NSEnumerator {
+  public func makeIterator() -> NSFastEnumerationIterator {
+    return NSFastEnumerationIterator(self)
+  }
+}
+
+extension NSFileHandle {
+  public func read(upToCount count: Int) throws -> Data? {
+    guard count >= 0 else { return nil }
+    let nsData = self.readData(ofLength: count)
+    if nsData.length == 0 {
+      return nil
+    }
+    return Data._unconditionallyBridgeFromObjectiveC(nsData)
+  }
+
+  public func write<T: DataProtocol>(contentsOf data: T) throws {
+    let flat = Data(data)
+    self.write(flat._bridgeToObjectiveC())
+  }
+}
+
+extension NSFileManager {
+  public func enumerator(
+    at url: URL,
+    includingPropertiesForKeys keys: [NSURLResourceKey]?,
+    options mask: NSDirectoryEnumerationOptions = [],
+    errorHandler handler: ((URL, Error) -> Bool)? = nil
+  ) -> NSDirectoryEnumerator? {
+    _ = keys
+    _ = mask
+    _ = handler
+    return self.enumerator(atPath: url.path._bridgeToObjectiveC())
+  }
+}
+
+public func NSLog(_ format: String, _ args: CVarArg...) {
+  let rendered = _kidoSimpleFormat(format, args)
+  let fmtObj = "%s"._bridgeToObjectiveC()
+  rendered.withCString { cstr in
+    kido_nslog_fmt_cstr(fmtObj, cstr)
+  }
+}
+
+public func NSLocalizedString(
+  _ key: String,
+  tableName: String? = nil,
+  bundle: NSBundle = NSBundle.main(),
+  value: String = "",
+  comment: String
+) -> String {
+  _ = comment
+  let res = bundle.localizedString(
+    forKey: key._bridgeToObjectiveC(),
+    value: value._bridgeToObjectiveC(),
+    table: tableName?._bridgeToObjectiveC()
+  )
+  return String._unconditionallyBridgeFromObjectiveC(res)
+}
+
+/* --- String / StringProtocol Foundation extensions & CVarArg / FormatStyle helpers --- */
+
+public protocol _FormatSpecifiable {}
+extension Int: _FormatSpecifiable {}
+
+public enum NumberFormatStyleConfiguration {
+  public struct Grouping {
+    internal let _raw: Int
+    public static var never: Grouping { return Grouping(_raw: 0) }
+    public static var automatic: Grouping { return Grouping(_raw: 1) }
+  }
+
+  public struct Precision {
+    internal let _minFrac: Int
+    internal let _maxFrac: Int
+
+    public static func fractionLength(_ length: Int) -> Precision {
+      return Precision(_minFrac: length, _maxFrac: length)
+    }
+
+    public static func fractionLength<R: RangeExpression>(_ limits: R) -> Precision where R.Bound == Int {
+      let lo = limits.contains(0) ? 0 : 1
+      return Precision(_minFrac: lo, _maxFrac: 6)
+    }
+  }
+}
+
+public protocol FormatStyle {
+  associatedtype FormatInput
+  associatedtype FormatOutput
+  func format(_ value: FormatInput) -> FormatOutput
+}
+
+public struct FloatingPointFormatStyle<Value: BinaryFloatingPoint>: FormatStyle {
+  public typealias FormatInput = Value
+  public typealias FormatOutput = String
+
+  internal var _locale: Locale
+  internal var _precision: NumberFormatStyleConfiguration.Precision?
+  internal var _grouping: NumberFormatStyleConfiguration.Grouping
+
+  public init(locale: Locale = .autoupdatingCurrent) {
+    self._locale = locale
+    self._precision = nil
+    self._grouping = .automatic
+  }
+
+  public func grouping(_ group: NumberFormatStyleConfiguration.Grouping) -> FloatingPointFormatStyle<Value> {
+    var copy = self
+    copy._grouping = group
+    return copy
+  }
+
+  public func precision(_ p: NumberFormatStyleConfiguration.Precision) -> FloatingPointFormatStyle<Value> {
+    var copy = self
+    copy._precision = p
+    return copy
+  }
+
+  public func format(_ value: Value) -> String {
+    let d = Double(value)
+    if let p = _precision {
+      return _kidoFormatFixed(d, decimals: max(0, min(12, p._maxFrac)))
+    }
+    return String(d)
+  }
+
+  public struct Percent: FormatStyle {
+    public typealias FormatInput = Value
+    public typealias FormatOutput = String
+
+    internal var _locale: Locale
+    internal var _precision: NumberFormatStyleConfiguration.Precision?
+
+    public init(locale: Locale = .autoupdatingCurrent) {
+      self._locale = locale
+      self._precision = nil
+    }
+
+    public func precision(_ p: NumberFormatStyleConfiguration.Precision) -> Percent {
+      var copy = self
+      copy._precision = p
+      return copy
+    }
+
+    public func format(_ value: Value) -> String {
+      let pct = Double(value) * 100.0
+      if let p = _precision {
+        return _kidoFormatFixed(pct, decimals: max(0, min(12, p._maxFrac))) + "%"
+      }
+      return "\(Int(pct.rounded()))%"
+    }
+  }
+}
+
+private func _kidoFormatFixed(_ value: Double, decimals: Int) -> String {
+  if !value.isFinite { return String(value) }
+  if decimals == 0 { return String(Int64(value.rounded())) }
+  var scale = 1.0
+  for _ in 0..<decimals { scale *= 10.0 }
+  let neg = value < 0
+  let scaled = Int64((abs(value) * scale).rounded())
+  let intScale = Int64(scale)
+  let whole = scaled / intScale
+  var frac = String(scaled % intScale)
+  while frac.count < decimals { frac = "0" + frac }
+  return (neg ? "-" : "") + "\(whole).\(frac)"
+}
+
+extension BinaryFloatingPoint {
+  public func formatted<S: FormatStyle>(_ format: S) -> S.FormatOutput where S.FormatInput == Self {
+    return format.format(self)
+  }
+}
+
+extension BinaryInteger {
+  public func formatted() -> String {
+    return String(self)
+  }
+}
+
+private func _kidoSimpleFormat(_ format: String, _ args: [CVarArg]) -> String {
+  var out = ""
+  var idx = 0
+  var it = format.makeIterator()
+  while let ch = it.next() {
+    if ch != "%" {
+      out.append(ch)
+      continue
+    }
+    guard let next = it.next() else {
+      out.append("%")
+      break
+    }
+    if next == "%" {
+      out.append("%")
+      continue
+    }
+    var spec = next
+    var prec: Int? = nil
+    while spec == "-" || spec == "+" || spec == " " || spec == "#" || spec == "0" ||
+          (spec >= "0" && spec <= "9") || spec == "." || spec == "l" || spec == "h" || spec == "z" {
+      if spec == "." {
+        var digits = ""
+        while let d = it.next() {
+          if d >= "0" && d <= "9" {
+            digits.append(d)
+          } else {
+            spec = d
+            break
+          }
+        }
+        prec = Int(digits)
+        continue
+      }
+      guard let after = it.next() else { break }
+      spec = after
+    }
+    if idx < args.count {
+      let arg = args[idx]
+      idx += 1
+      if (spec == "f" || spec == "F"), let d = arg as? Double, let p = prec {
+        out.append(_kidoFormatFixed(d, decimals: p))
+      } else if (spec == "x" || spec == "X"), let n = arg as? Int {
+        let hex = String(n, radix: 16, uppercase: spec == "X")
+        out.append(hex)
+      } else if (spec == "x" || spec == "X"), let u = arg as? UInt {
+        let hex = String(u, radix: 16, uppercase: spec == "X")
+        out.append(hex)
+      } else {
+        out.append(String(describing: arg))
+      }
+    } else {
+      out.append("%")
+      out.append(spec)
+    }
+  }
+  return out
+}
+
+extension String {
+  public struct Encoding: RawRepresentable, Equatable, Hashable {
+    public let rawValue: UInt
+    public init(rawValue: UInt) { self.rawValue = rawValue }
+
+    public static let ascii = Encoding(rawValue: 1)
+    public static let utf8 = Encoding(rawValue: 4)
+    public static let isoLatin1 = Encoding(rawValue: 5)
+    public static let utf16 = Encoding(rawValue: 10)
+    public static let utf32 = Encoding(rawValue: 0x8c000100)
+  }
+
+  public struct LocalizationValue: ExpressibleByStringLiteral, ExpressibleByStringInterpolation {
+    public struct StringInterpolation: StringInterpolationProtocol {
+      internal var _parts: String = ""
+
+      public init(literalCapacity: Int, interpolationCount: Int) {
+        _parts.reserveCapacity(literalCapacity + interpolationCount * 8)
+      }
+
+      public mutating func appendLiteral(_ literal: String) {
+        _parts.append(literal)
+      }
+
+      public mutating func appendInterpolation(_ value: String) {
+        _parts.append(value)
+      }
+
+      public mutating func appendInterpolation<T: _FormatSpecifiable>(_ value: T, specifier: String = "") {
+        _ = specifier
+        _parts.append(String(describing: value))
+      }
+    }
+
+    internal let _text: String
+
+    public init(stringLiteral value: String) {
+      self._text = value
+    }
+
+    public init(stringInterpolation: StringInterpolation) {
+      self._text = stringInterpolation._parts
+    }
+  }
+
+  public init(
+    localized keyAndValue: LocalizationValue,
+    table: String? = nil,
+    bundle: NSBundle? = nil,
+    locale: Locale = .current,
+    comment: StaticString? = nil
+  ) {
+    _ = locale
+    _ = comment
+    let b = bundle ?? NSBundle.main()
+    let ns = b.localizedString(
+      forKey: keyAndValue._text._bridgeToObjectiveC(),
+      value: keyAndValue._text._bridgeToObjectiveC(),
+      table: table?._bridgeToObjectiveC()
+    )
+    self = String._unconditionallyBridgeFromObjectiveC(ns)
+  }
+
+  public init?(data: __shared Data, encoding: Encoding) {
+    if encoding == .utf8 || encoding == .ascii {
+      self = data.withUnsafeBytes { raw in
+        if raw.count == 0 { return "" }
+        guard let base = raw.baseAddress else { return "" }
+        let buf = UnsafeBufferPointer<UInt8>(start: base.assumingMemoryBound(to: UInt8.self), count: raw.count)
+        return String(decoding: buf, as: UTF8.self)
+      }
+      return
+    }
+    guard let ns = data.withUnsafeBytes({ raw -> NSString? in
+      guard let base = raw.baseAddress else { return NSString(utf8String: "") }
+      return NSString(bytes: base, length: raw.count, encoding: encoding.rawValue)
+    }) else {
+      return nil
+    }
+    self = String._unconditionallyBridgeFromObjectiveC(ns)
+  }
+
+  public init?<S: Sequence>(bytes: __shared S, encoding: Encoding) where S.Element == UInt8 {
+    let d = Data(bytes)
+    guard let s = String(data: d, encoding: encoding) else {
+      return nil
+    }
+    self = s
+  }
+
+  public init(contentsOfFile path: __shared String, encoding enc: Encoding) throws {
+    let url = URL(fileURLWithPath: path)
+    let data = try Data(contentsOf: url)
+    guard let s = String(data: data, encoding: enc) else {
+      throw CocoaError(.fileReadUnknown)
+    }
+    self = s
+  }
+
+  public init(format: __shared String, _ arguments: CVarArg...) {
+    self = _kidoSimpleFormat(format, arguments)
+  }
+
+  public static func localizedStringWithFormat(_ format: String, _ arguments: CVarArg...) -> String {
+    return _kidoSimpleFormat(format, arguments)
+  }
+}
+
+extension String: CVarArg {
+  public var _cVarArgEncoding: [Int] {
+    return [Int(bitPattern: Unmanaged.passUnretained(self._bridgeToObjectiveC()).toOpaque())]
+  }
+}
+
+extension NSStringCompareOptions {
+  public static var caseInsensitive: NSStringCompareOptions { return NSStringCompareOptions(rawValue: 1) }
+  public static var literal: NSStringCompareOptions { return NSStringCompareOptions(rawValue: 2) }
+  public static var backwards: NSStringCompareOptions { return NSStringCompareOptions(rawValue: 4) }
+  public static var anchored: NSStringCompareOptions { return NSStringCompareOptions(rawValue: 8) }
+  public static var numeric: NSStringCompareOptions { return NSStringCompareOptions(rawValue: 64) }
+  public static var diacriticInsensitive: NSStringCompareOptions { return NSStringCompareOptions(rawValue: 128) }
+  public static var widthInsensitive: NSStringCompareOptions { return NSStringCompareOptions(rawValue: 256) }
+  public static var forcedOrdering: NSStringCompareOptions { return NSStringCompareOptions(rawValue: 512) }
+  public static var regularExpression: NSStringCompareOptions { return NSStringCompareOptions(rawValue: 1024) }
+}
+
+extension StringProtocol {
+  public func components<T: StringProtocol>(separatedBy separator: T) -> [String] {
+    let src = String(self)
+    let sep = String(separator)
+    if sep.isEmpty { return [src] }
+    var out: [String] = []
+    var start = src.startIndex
+    while start <= src.endIndex {
+      if let r = src.range(of: sep, options: [], range: start..<src.endIndex, locale: nil) {
+        out.append(String(src[start..<r.lowerBound]))
+        start = r.upperBound
+      } else {
+        out.append(String(src[start..<src.endIndex]))
+        break
+      }
+    }
+    return out
+  }
+
+  public func trimmingCharacters(in set: CharacterSet) -> String {
+    let scalars = Array(self.unicodeScalars)
+    var lo = 0
+    var hi = scalars.count
+    while lo < hi && set.contains(scalars[lo]) { lo += 1 }
+    while hi > lo && set.contains(scalars[hi - 1]) { hi -= 1 }
+    var view = String.UnicodeScalarView()
+    view.append(contentsOf: scalars[lo..<hi])
+    return String(view)
+  }
+
+  public func data(using encoding: String.Encoding, allowLossyConversion: Bool = false) -> Data? {
+    let s = String(self)
+    if encoding == .utf8 {
+      return Data(s.utf8)
+    }
+    guard let nsData = s._bridgeToObjectiveC().data(usingEncoding: encoding.rawValue, allowLossyConversion: allowLossyConversion) else {
+      return nil
+    }
+    return Data._unconditionallyBridgeFromObjectiveC(nsData)
+  }
+
+  public var removingPercentEncoding: String? {
+    let bytes = Array(self.utf8)
+    var out: [UInt8] = []
+    out.reserveCapacity(bytes.count)
+    var i = 0
+    func hexVal(_ b: UInt8) -> UInt8? {
+      if b >= 0x30 && b <= 0x39 { return b - 0x30 }
+      if b >= 0x61 && b <= 0x66 { return b - 0x61 + 10 }
+      if b >= 0x41 && b <= 0x46 { return b - 0x41 + 10 }
+      return nil
+    }
+    while i < bytes.count {
+      if bytes[i] == 0x25 { /* % */
+        guard i + 2 < bytes.count,
+              let hi = hexVal(bytes[i + 1]),
+              let lo = hexVal(bytes[i + 2]) else {
+          return nil
+        }
+        out.append((hi << 4) | lo)
+        i += 3
+      } else {
+        out.append(bytes[i])
+        i += 1
+      }
+    }
+    return String(decoding: out, as: UTF8.self)
+  }
+
+  public func range<T: StringProtocol>(
+    of aString: T,
+    options mask: NSStringCompareOptions = [],
+    range searchRange: Range<String.Index>? = nil,
+    locale: Locale? = nil
+  ) -> Range<String.Index>? {
+    _ = locale
+    let haystack = String(self)
+    let needle = String(aString)
+    if needle.isEmpty { return nil }
+    let subRange = searchRange ?? (haystack.startIndex..<haystack.endIndex)
+    let ci = mask.contains(.caseInsensitive)
+    let back = mask.contains(.backwards)
+    let nCmp = ci ? needle.lowercased() : needle
+    let nChars = Array(nCmp)
+    let hSlice = haystack[subRange]
+    let hIndices = Array(hSlice.indices)
+    let hChars: [Character] = ci ? Array(String(hSlice).lowercased()) : Array(hSlice)
+    if hChars.count < nChars.count { return nil }
+    let limit = hChars.count - nChars.count
+    if back {
+      var i = limit
+      while i >= 0 {
+        if hChars[i..<(i + nChars.count)].elementsEqual(nChars) {
+          let lo = hIndices[i]
+          let hi = (i + nChars.count < hIndices.count) ? hIndices[i + nChars.count] : subRange.upperBound
+          return lo..<hi
+        }
+        i -= 1
+      }
+    } else {
+      for i in 0...limit {
+        if hChars[i..<(i + nChars.count)].elementsEqual(nChars) {
+          let lo = hIndices[i]
+          let hi = (i + nChars.count < hIndices.count) ? hIndices[i + nChars.count] : subRange.upperBound
+          return lo..<hi
+        }
+      }
+    }
+    return nil
+  }
+
+  public func replacingOccurrences<Target: StringProtocol, Replacement: StringProtocol>(
+    of target: Target,
+    with replacement: Replacement,
+    options: NSStringCompareOptions = [],
+    range searchRange: Range<String.Index>? = nil
+  ) -> String {
+    let src = String(self)
+    let tgt = String(target)
+    let rep = String(replacement)
+    if tgt.isEmpty { return src }
+    let bounds = searchRange ?? (src.startIndex..<src.endIndex)
+    var out = String(src[src.startIndex..<bounds.lowerBound])
+    var cursor = bounds.lowerBound
+    while cursor < bounds.upperBound {
+      if let found = src.range(of: tgt, options: options, range: cursor..<bounds.upperBound, locale: nil) {
+        out.append(contentsOf: src[cursor..<found.lowerBound])
+        out.append(rep)
+        cursor = found.upperBound
+      } else {
+        out.append(contentsOf: src[cursor..<bounds.upperBound])
+        break
+      }
+    }
+    out.append(contentsOf: src[bounds.upperBound..<src.endIndex])
+    return out
+  }
+
+  public func contains<T: StringProtocol>(_ other: T) -> Bool {
+    return self.range(of: other, options: [], range: nil, locale: nil) != nil
+  }
+
+  public func localizedStandardCompare<T: StringProtocol>(_ string: T) -> NSComparisonResult {
+    return String(self)._bridgeToObjectiveC().localizedStandardCompare(String(string)._bridgeToObjectiveC())
+  }
+
+  public func localizedStandardContains<T: StringProtocol>(_ string: T) -> Bool {
+    return self.range(of: string, options: .caseInsensitive, range: nil, locale: nil) != nil
+  }
+
+  public func localizedCaseInsensitiveCompare<T: StringProtocol>(_ string: T) -> NSComparisonResult {
+    return String(self)._bridgeToObjectiveC().localizedCaseInsensitiveCompare(String(string)._bridgeToObjectiveC())
+  }
+
+  public func localizedCaseInsensitiveContains<T: StringProtocol>(_ string: T) -> Bool {
+    return self.range(of: string, options: .caseInsensitive, range: nil, locale: nil) != nil
+  }
+
+  public func commonPrefix<T: StringProtocol>(with aString: T, options: NSStringCompareOptions = []) -> String {
+    let ci = options.contains(.caseInsensitive)
+    var out = ""
+    var it1 = self.makeIterator()
+    var it2 = aString.makeIterator()
+    while let c1 = it1.next(), let c2 = it2.next() {
+      let match = ci ? (String(c1).lowercased() == String(c2).lowercased()) : (c1 == c2)
+      if !match { break }
+      out.append(c1)
+    }
+    return out
+  }
+
+  public func padding<T: StringProtocol>(toLength newLength: Int, withPad padString: T, startingAt padIndex: Int) -> String {
+    let src = String(self)
+    if newLength <= src.count {
+      return String(src.prefix(Swift.max(0, newLength)))
+    }
+    let padChars = Array(padString)
+    if padChars.isEmpty { return src }
+    var out = src
+    var idx = padIndex % padChars.count
+    while out.count < newLength {
+      out.append(padChars[idx])
+      idx = (idx + 1) % padChars.count
+    }
+    return out
+  }
+
+  public func write(to url: URL, atomically useAuxiliaryFile: Bool, encoding enc: String.Encoding) throws {
+    guard let data = self.data(using: enc, allowLossyConversion: false) else {
+      throw CocoaError(.fileWriteUnknown)
+    }
+    try data.write(to: url, options: useAuxiliaryFile ? [.atomic] : [])
+  }
+}
+
+extension NSString {
+  public convenience init(stringLiteral value: StaticString) {
+    if value.hasPointerRepresentation {
+      self.init(utf8String: UnsafeRawPointer(value.utf8Start).assumingMemoryBound(to: CChar.self))!
+    } else {
+      let s = String(value.unicodeScalar)
+      self.init(utf8String: s)!
+    }
+  }
+}
+
+extension NSArray {
+  public convenience init(arrayLiteral elements: Any...) {
+    let mut = NSMutableArray(capacity: elements.count)
+    for elem in elements {
+      mut.add(_bridgeAnythingToObjectiveC(elem))
+    }
+    self.init(array: mut)
   }
 }
 
@@ -653,5 +2166,95 @@ extension NSNumber {
 
   public convenience init(floatLiteral value: Double) {
     self.init(double: value)
+  }
+}
+
+/* --- NSRunLoop scheduler types & NSURLSession async data(for:delegate:) --- */
+
+extension NSRunLoop {
+  public struct SchedulerOptions {
+    public init() {}
+  }
+
+  public struct SchedulerTimeType: Comparable, Hashable {
+    public var date: Date
+
+    public init(_ date: Date) {
+      self.date = date
+    }
+
+    public static func == (lhs: SchedulerTimeType, rhs: SchedulerTimeType) -> Bool {
+      return lhs.date == rhs.date
+    }
+
+    public static func < (lhs: SchedulerTimeType, rhs: SchedulerTimeType) -> Bool {
+      return lhs.date < rhs.date
+    }
+
+    public func hash(into hasher: inout Hasher) {
+      hasher.combine(date)
+    }
+
+    public struct Stride: Comparable, SignedNumeric, ExpressibleByFloatLiteral {
+      public var timeInterval: Double
+
+      public var magnitude: Double {
+        return abs(timeInterval)
+      }
+
+      public init(_ timeInterval: Double) {
+        self.timeInterval = timeInterval
+      }
+
+      public init(integerLiteral value: Int) {
+        self.timeInterval = Double(value)
+      }
+
+      public init(floatLiteral value: Double) {
+        self.timeInterval = value
+      }
+
+      public init?<T>(exactly source: T) where T: BinaryInteger {
+        guard let v = Double(exactly: source) else { return nil }
+        self.timeInterval = v
+      }
+
+      public static func seconds(_ s: Int) -> Stride { return Stride(Double(s)) }
+      public static func seconds(_ s: Double) -> Stride { return Stride(s) }
+      public static func milliseconds(_ ms: Int) -> Stride { return Stride(Double(ms) * 1e-3) }
+      public static func microseconds(_ us: Int) -> Stride { return Stride(Double(us) * 1e-6) }
+      public static func nanoseconds(_ ns: Int) -> Stride { return Stride(Double(ns) * 1e-9) }
+
+      public static func == (lhs: Stride, rhs: Stride) -> Bool { return lhs.timeInterval == rhs.timeInterval }
+      public static func < (lhs: Stride, rhs: Stride) -> Bool { return lhs.timeInterval < rhs.timeInterval }
+      public static func + (lhs: Stride, rhs: Stride) -> Stride { return Stride(lhs.timeInterval + rhs.timeInterval) }
+      public static func - (lhs: Stride, rhs: Stride) -> Stride { return Stride(lhs.timeInterval - rhs.timeInterval) }
+      public static func * (lhs: Stride, rhs: Stride) -> Stride { return Stride(lhs.timeInterval * rhs.timeInterval) }
+      public static func *= (lhs: inout Stride, rhs: Stride) { lhs = lhs * rhs }
+    }
+  }
+}
+
+extension NSURLSession {
+  public func data(
+    for request: URLRequest,
+    delegate: NSURLSessionTaskDelegate? = nil
+  ) async throws -> (Data, NSURLResponse) {
+    _ = delegate
+    return try await withCheckedThrowingContinuation { continuation in
+      let task = self.dataTask(with: request._bridgeToObjectiveC()) { nsData, nsResp, nsErr in
+        if let err = nsErr {
+          continuation.resume(throwing: _convertNSErrorToError(err))
+          return
+        }
+        guard let resp = nsResp else {
+          continuation.resume(throwing: URLError(.unknown))
+          return
+        }
+        let swiftData = nsData.map { Data._unconditionallyBridgeFromObjectiveC($0) } ?? Data()
+        continuation.resume(returning: (swiftData, resp))
+      }
+      task.resume()
+    }
   }
 }

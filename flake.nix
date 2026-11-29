@@ -46,6 +46,9 @@
         compat-stubs = darwin.compatStubsArm64eBuild;
         metal = darwin.metalArm64Build;
         quartzcore = darwin.quartzCoreArm64Build;
+        uniformtypeidentifiers = darwin.uniformTypeIdentifiersArm64Build;
+        security = darwin.securityArm64Build;
+        foundation = darwin.foundationArm64Build;
         iosurface = darwin.ioSurfaceArm64Build;
         suisei = darwin.suiseiArm64Build;
         yozora = darwin.yozoraArm64Build;
