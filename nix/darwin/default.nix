@@ -46,6 +46,7 @@ let
     systemConfigurationSource
     uikitSource
     uniformTypeIdentifiersSource
+    libcompressionSource
     userlandSource
     xcselectSource
     xnuHeadersSource
@@ -285,6 +286,13 @@ let
     foundation = foundationArm64Build;
     metal = metalArm64Build;
     quartzcore = quartzCoreArm64Build;
+  };
+  libcompressionArm64Build = mkArm64Build ./apple/libcompression.nix {
+    src = libcompressionSource;
+    libz = libzDylibArm64Build;
+    zlibDev = pkgs.zlib.dev;
+    liblzma = liblzmaDylibArm64eBuild;
+    xzDev = pkgs.xz.dev;
   };
   ioSurfaceArm64Build = mkArm64Build ./apple/iosurface.nix {
     src = ioSurfaceSource;
@@ -718,6 +726,7 @@ in
     toyboxArm64Build
     uiKitArm64Build
     uniformTypeIdentifiersArm64Build
+    libcompressionArm64Build
     xcselectArm64eBuild
     zshArm64Build
     ;

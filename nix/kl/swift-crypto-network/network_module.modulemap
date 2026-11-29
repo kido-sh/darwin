@@ -1,0 +1,4 @@
+module KidoNetworkShim {
+    header "network_shim.h"
+    export *
+}

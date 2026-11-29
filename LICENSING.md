@@ -97,6 +97,7 @@ the release a directory came from and the other licenses its files carry.
 | `darwin/src/Frameworks/Metal/**` | `Apache-2.0` | kido's open-source Metal.framework backed by virtio-metal |
 | `darwin/src/Frameworks/QuartzCore/**` | `Apache-2.0` | kido's clean-room QuartzCore.framework (CALayer, CAShapeLayer, CAMetalLayer, CAIOSurfaceLayer, CADisplayLink, CAAnimation, CATransaction) |
 | `darwin/src/Frameworks/UniformTypeIdentifiers/**` | `Apache-2.0` | kido's clean-room UniformTypeIdentifiers.framework (UTType ObjC ABI) |
+| `darwin/src/Libraries/libcompression/**` | `Apache-2.0` | kido's clean-room libcompression.dylib backed by zlib and liblzma |
 | `darwin/src/Frameworks/IOSurface/**` | `Apache-2.0` | kido's clean-room IOSurface.framework with 128-bit VirtioMetal token sharing |
 | `darwin/src/Frameworks/Suisei/**` | `Apache-2.0` | kido's clean-room Suisei.framework Semantic UI IR and MCP YAML codec |
 | `darwin/src/Frameworks/Yozora/**` | `Apache-2.0` | kido's clean-room Yozora.framework open window and compositor protocol |
@@ -209,6 +210,7 @@ and is enforced against a strictly permissive SPDX allowlist at build time.
 | combine | 5.10.1 | `Apache-2.0` | /System/Library/Frameworks/Combine.framework/Versions/A/Combine |
 | swift-overlays | 5.10.1 | `Apache-2.0` | /usr/lib/swift/libswift{CoreFoundation,CoreGraphics,Dispatch,Foundation,ObjectiveC,QuartzCore,UniformTypeIdentifiers,os}.dylib, /System/Library/Frameworks/Foundation.framework/Versions/A/Foundation |
 | libswiftUIKit | 5.10.1 | `Apache-2.0` | /System/iOSSupport/usr/lib/swift/libswiftUIKit.dylib |
+| swift-crypto-network | 5.10.1 | `Apache-2.0` | /System/Library/Frameworks/CryptoKit.framework/Versions/A/CryptoKit, /usr/lib/swift/libswiftNetwork.dylib |
 | accelerate | 0.3.33 | `BSD-3-Clause` (OpenBLAS, Netlib CLAPACK 3.2.1), `Apache-2.0` (BNNS, vDSP, vForce, f2c runtime) | /System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate |
 | darwin-sdk | 26.5 | `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `Apache-2.0 WITH Swift-exception`, `APSL-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MIT`, `MPL-2.0`, `Zlib` | /usr/share/darwin-sdk/MacOSX.sdk, /usr/bin/xcrun, /usr/bin/xcode-select |
 | standard | 1.0.0 | `Apache-2.0` | /usr/share/kl/packages/standard.json (meta-package depending on libffi, libxml2, python3) |

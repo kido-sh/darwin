@@ -47,6 +47,7 @@
         metal = darwin.metalArm64Build;
         quartzcore = darwin.quartzCoreArm64Build;
         uniformtypeidentifiers = darwin.uniformTypeIdentifiersArm64Build;
+        libcompression = darwin.libcompressionArm64Build;
         security = darwin.securityArm64Build;
         foundation = darwin.foundationArm64Build;
         iosurface = darwin.ioSurfaceArm64Build;
@@ -87,6 +88,7 @@
         kl-swift-runtime = kl.arm64.swiftRuntime;
         kl-combine = kl.arm64.combine;
         kl-swift-overlays = kl.arm64.swiftOverlays;
+        kl-swift-crypto-network = kl.arm64.swiftCryptoNetwork;
         kl-accelerate = kl.arm64.accelerate;
         kl-darwin-sdk = kl.arm64.darwinSdk;
         kl-standard = kl.arm64.standard;
@@ -104,6 +106,7 @@
         kl-arm64e-swift-runtime = kl.arm64e.swiftRuntime;
         kl-arm64e-combine = kl.arm64e.combine;
         kl-arm64e-swift-overlays = kl.arm64e.swiftOverlays;
+        kl-arm64e-swift-crypto-network = kl.arm64e.swiftCryptoNetwork;
         kl-arm64e-accelerate = kl.arm64e.accelerate;
         kl-arm64e-darwin-sdk = kl.arm64e.darwinSdk;
         kl-arm64e-standard = kl.arm64e.standard;

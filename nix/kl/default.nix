@@ -137,6 +137,13 @@ let
         foundation = darwin.foundationArm64Build;
         uikit = darwin.uiKitArm64Build;
       };
+      swiftCryptoNetwork = pkgs.callPackage ./swift-crypto-network.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch swiftRuntime swiftOverlays;
+        inherit (pkgs) llvmPackages_21 swiftPackages;
+        libSystem = darwin.libSystemArm64Build;
+        libobjc = darwin.libobjcArm64Build;
+        libressl = darwin.libresslArm64eBuild;
+      };
       accelerate = pkgs.callPackage ./accelerate.nix {
         inherit darwinCrossToolchain nativeLd appleSdk arch;
         libSystem = darwin.libSystemArm64Build;
@@ -193,6 +200,7 @@ let
         swiftRuntime
         combine
         swiftOverlays
+        swiftCryptoNetwork
         accelerate
         darwinSdk
         standard
@@ -219,6 +227,7 @@ let
             combine
             swiftOverlays
             libswiftUIKit
+            swiftCryptoNetwork
             accelerate
             darwinSdk
             standard
@@ -251,6 +260,7 @@ EOF
         combine
         swiftOverlays
         libswiftUIKit
+        swiftCryptoNetwork
         accelerate
         darwinSdk
         standard

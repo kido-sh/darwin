@@ -283,6 +283,9 @@ let
   xcselectSource = sourceWith "kido-xcselect-source" [
     "src/Libraries/xcselect"
   ];
+  libcompressionSource = sourceWith "kido-libcompression-source" [
+    "src/Libraries/libcompression"
+  ];
   swVersSource = sourceWith "kido-sw-vers-source" [
     "src/Userspace/sw_vers"
   ];
@@ -301,6 +304,7 @@ in {
     kernelSource
     kextsOnlySource
     libSystemSource
+    libcompressionSource
     libcxxDylibSource
     metalSource
     minatoSource

@@ -21,6 +21,7 @@ let
     kernelArm64VirtBuild
     kextsArm64Build
     libSystemArm64Build
+    libcompressionArm64Build
     libeditArm64Build
     libresslArm64eBuild
     libzDylibArm64Build
@@ -175,12 +176,13 @@ EOF
   # clean-room Combine.framework, Catalyst UIKit.framework + libswiftUIKit,
   # and Darwin Swift overlays on top of the base rootfs.
   swiftExtraPackages = baseExtraPackages
-    ++ [ uiKitArm64Build ]
+    ++ [ uiKitArm64Build libcompressionArm64Build ]
     ++ pkgs.lib.optionals (kl != null) [
       kl.arm64.swiftRuntime
       kl.arm64.combine
       kl.arm64.swiftOverlays
       kl.arm64.libswiftUIKit
+      kl.arm64.swiftCryptoNetwork
     ];
   swiftRootfs = pkgs.callPackage ./rootfs.nix {
     baseSystem = containerBaseSystemArm64;

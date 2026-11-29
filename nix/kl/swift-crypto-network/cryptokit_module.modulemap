@@ -1,0 +1,4 @@
+module KidoCryptoKitShim {
+    header "cryptokit_shim.h"
+    export *
+}
