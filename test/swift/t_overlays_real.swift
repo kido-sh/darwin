@@ -310,6 +310,16 @@ func runFoundationOverlayTests() {
 
   /* padding with valid padIndex */
   precondition("ab".padding(toLength: 6, withPad: "123", startingAt: 1) == "ab2312")
+
+  /* NSRunLoop.schedule finite fire-date guard (NaN / Inf must never trap). */
+  let rl = NSRunLoop.current()
+  rl.schedule(after: NSRunLoop.SchedulerTimeType(Date(timeIntervalSinceReferenceDate: .nan)),
+              tolerance: .seconds(0), options: nil) {}
+  rl.schedule(after: NSRunLoop.SchedulerTimeType(Date(timeIntervalSinceReferenceDate: .infinity)),
+              tolerance: .seconds(0), options: nil) {}
+  let cRl = rl.schedule(after: NSRunLoop.SchedulerTimeType(Date(timeIntervalSinceReferenceDate: .nan)),
+                        interval: .seconds(0), tolerance: .seconds(0), options: nil) {}
+  cRl.cancel()
 }
 
 /* --- 4. NSKeyValueObservation thread-safe proxy, .prior/.new, re-entrant invalidate --- */

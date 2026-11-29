@@ -12,6 +12,7 @@
 enum {
     kUiMaxCtxDepth  = 64u,
     kUiMaxPngDim    = 16384u,
+    kUiMaxImgBytes  = 64u * 1024u * 1024u,
     kUiMaxBtnNum    = 62,
     kUiZlibBlkMax   = 65535u,
 };
@@ -114,6 +115,7 @@ static void kui_cg_init(void)
     KUI_SYM(colorGetComponents, "CGColorGetComponents");
     KUI_SYM(colorGetNumComponents, "CGColorGetNumberOfComponents");
     KUI_SYM(createBitmapCtx, "CGBitmapContextCreate");
+    KUI_SYM(retainContext, "CGContextRetain");
     KUI_SYM(releaseContext, "CGContextRelease");
     KUI_SYM(bitmapCreateImage, "CGBitmapContextCreateImage");
     KUI_SYM(bitmapGetData, "CGBitmapContextGetData");
@@ -195,25 +197,31 @@ UIEventButtonMask UIEventButtonMaskForButtonNumber(NSInteger buttonNumber)
 
 typedef struct kui_ctx_stack {
     CGContextRef items[kUiMaxCtxDepth];
+    uint8_t retained[kUiMaxCtxDepth];
     uint32_t count;
 } kui_ctx_stack_t;
 
 static pthread_key_t gKuiCtxKey;
-static pthread_once_t gKuiCtxKeyOnce = PTHREAD_ONCE_INIT;
 
 static void kui_ctx_stack_dtor(void *ptr)
 {
-    free(ptr);
-}
-
-static void kui_ctx_key_init(void)
-{
-    pthread_key_create(&gKuiCtxKey, kui_ctx_stack_dtor);
+    kui_ctx_stack_t *st = (kui_ctx_stack_t *)ptr;
+    if (!st)
+        return;
+    const kido_ui_cg_vtable_t *cg = kui_cg();
+    for (uint32_t i = 0u; i < st->count; i++) {
+        if (st->items[i] && st->retained[i] && cg->releaseContext)
+            cg->releaseContext(st->items[i]);
+    }
+    free(st);
 }
 
 static kui_ctx_stack_t *kui_ctx_stack_get(BOOL create)
 {
-    pthread_once(&gKuiCtxKeyOnce, kui_ctx_key_init);
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        pthread_key_create(&gKuiCtxKey, kui_ctx_stack_dtor);
+    });
     kui_ctx_stack_t *st = (kui_ctx_stack_t *)pthread_getspecific(gKuiCtxKey);
     if (!st && create) {
         st = (kui_ctx_stack_t *)calloc(1, sizeof(*st));
@@ -238,7 +246,15 @@ void UIGraphicsPushContext(CGContextRef context)
     kui_ctx_stack_t *st = kui_ctx_stack_get(YES);
     if (!st || st->count >= kUiMaxCtxDepth)
         return;
-    st->items[st->count++] = context;
+    const kido_ui_cg_vtable_t *cg = kui_cg();
+    uint8_t didRetain = 0u;
+    if (cg->retainContext && cg->releaseContext) {
+        context = cg->retainContext(context);
+        didRetain = 1u;
+    }
+    st->items[st->count] = context;
+    st->retained[st->count] = didRetain;
+    st->count++;
 }
 
 void UIGraphicsPopContext(void)
@@ -247,7 +263,15 @@ void UIGraphicsPopContext(void)
     if (!st || st->count == 0u)
         return;
     st->count--;
+    CGContextRef ctx = st->items[st->count];
+    uint8_t wasRetained = st->retained[st->count];
     st->items[st->count] = NULL;
+    st->retained[st->count] = 0u;
+    if (ctx && wasRetained) {
+        const kido_ui_cg_vtable_t *cg = kui_cg();
+        if (cg->releaseContext)
+            cg->releaseContext(ctx);
+    }
 }
 
 void UIRectFill(CGRect rect)
@@ -403,11 +427,24 @@ NSData *UIImagePNGRepresentation(UIImage *image)
 /* --- UITraitCollection --- */
 
 static pthread_key_t gKuiTraitKey;
-static pthread_once_t gKuiTraitKeyOnce = PTHREAD_ONCE_INIT;
 
-static void kui_trait_key_init(void)
+static void kui_trait_tls_destroy(void *ptr)
 {
-    pthread_key_create(&gKuiTraitKey, NULL);
+    if (!ptr)
+        return;
+#if __has_feature(objc_arc)
+    (void)CFBridgingRelease(ptr);
+#else
+    [(id)ptr release];
+#endif
+}
+
+static void kui_trait_key_ensure(void)
+{
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        pthread_key_create(&gKuiTraitKey, kui_trait_tls_destroy);
+    });
 }
 
 @implementation UITraitCollection {
@@ -455,8 +492,10 @@ static void kui_trait_key_init(void)
         c->_displayScale = _displayScale;
         c->_horizontalSizeClass = _horizontalSizeClass;
         c->_verticalSizeClass = _verticalSizeClass;
-        KUI_RELEASE(c->_preferredContentSizeCategory);
-        c->_preferredContentSizeCategory = KUI_COPY(_preferredContentSizeCategory);
+        UIContentSizeCategory nextCat = KUI_COPY(_preferredContentSizeCategory);
+        UIContentSizeCategory oldCat = c->_preferredContentSizeCategory;
+        c->_preferredContentSizeCategory = nextCat;
+        KUI_RELEASE(oldCat);
     }
     return c;
 }
@@ -464,29 +503,46 @@ static void kui_trait_key_init(void)
 + (UITraitCollection *)kidoDefaultTraitCollection
 {
     static UITraitCollection *sDef = nil;
-    if (!sDef)
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         sDef = [[UITraitCollection alloc] init];
+    });
     return sDef;
 }
 
 + (UITraitCollection *)currentTraitCollection
 {
-    pthread_once(&gKuiTraitKeyOnce, kui_trait_key_init);
+    kui_trait_key_ensure();
     void *ptr = pthread_getspecific(gKuiTraitKey);
-    if (ptr)
-        return KUI_BRIDGE_CAST(UITraitCollection *, ptr);
+    if (ptr) {
+#if __has_feature(objc_arc)
+        return (__bridge UITraitCollection *)ptr;
+#else
+        return (UITraitCollection *)ptr;
+#endif
+    }
     return [self kidoDefaultTraitCollection];
 }
 
 + (void)setCurrentTraitCollection:(UITraitCollection *)traitCollection
 {
-    pthread_once(&gKuiTraitKeyOnce, kui_trait_key_init);
+    kui_trait_key_ensure();
     void *prev = pthread_getspecific(gKuiTraitKey);
-    UITraitCollection *retained = traitCollection ? KUI_RETAIN(traitCollection) : nil;
-    pthread_setspecific(gKuiTraitKey, retained ? KUI_BRIDGE_CAST(void *, retained) : NULL);
+    void *next = NULL;
+    if (traitCollection) {
+#if __has_feature(objc_arc)
+        next = (void *)CFBridgingRetain(traitCollection);
+#else
+        next = (void *)[traitCollection retain];
+#endif
+    }
+    pthread_setspecific(gKuiTraitKey, next);
     if (prev) {
-        UITraitCollection *oldObj = KUI_BRIDGE_CAST(UITraitCollection *, prev);
-        KUI_RELEASE(oldObj);
+#if __has_feature(objc_arc)
+        (void)CFBridgingRelease(prev);
+#else
+        [(id)prev release];
+#endif
     }
 }
 
@@ -514,8 +570,10 @@ static void kui_trait_key_init(void)
 + (UITraitCollection *)traitCollectionWithPreferredContentSizeCategory:(UIContentSizeCategory)category
 {
     UITraitCollection *tc = KUI_AUTORELEASE([[UITraitCollection alloc] init]);
-    KUI_RELEASE(tc->_preferredContentSizeCategory);
-    tc->_preferredContentSizeCategory = KUI_COPY(category ?: UIContentSizeCategoryLarge);
+    UIContentSizeCategory nextCat = KUI_COPY(category ?: UIContentSizeCategoryLarge);
+    UIContentSizeCategory oldCat = tc->_preferredContentSizeCategory;
+    tc->_preferredContentSizeCategory = nextCat;
+    KUI_RELEASE(oldCat);
     return tc;
 }
 
@@ -535,8 +593,10 @@ static void kui_trait_key_init(void)
         if (tc->_verticalSizeClass != UIUserInterfaceSizeClassUnspecified)
             out->_verticalSizeClass = tc->_verticalSizeClass;
         if (tc->_preferredContentSizeCategory.length > 0u) {
-            KUI_RELEASE(out->_preferredContentSizeCategory);
-            out->_preferredContentSizeCategory = KUI_COPY(tc->_preferredContentSizeCategory);
+            UIContentSizeCategory nextCat = KUI_COPY(tc->_preferredContentSizeCategory);
+            UIContentSizeCategory oldCat = out->_preferredContentSizeCategory;
+            out->_preferredContentSizeCategory = nextCat;
+            KUI_RELEASE(oldCat);
         }
     }
     return out;
@@ -554,9 +614,12 @@ static void kui_trait_key_init(void)
     if (!actions) return;
     UITraitCollection *prev = KUI_RETAIN([UITraitCollection currentTraitCollection]);
     [UITraitCollection setCurrentTraitCollection:self];
-    actions();
-    [UITraitCollection setCurrentTraitCollection:prev];
-    KUI_RELEASE(prev);
+    @try {
+        actions();
+    } @finally {
+        [UITraitCollection setCurrentTraitCollection:prev];
+        KUI_RELEASE(prev);
+    }
 }
 
 @end
@@ -724,6 +787,8 @@ static CGFloat kui_clamp01(CGFloat v)
     return YES;
 }
 
+static pthread_mutex_t gKuiColorLock = PTHREAD_MUTEX_INITIALIZER;
+
 - (CGColorRef)CGColor
 {
     if (_dynamicProvider) {
@@ -731,18 +796,38 @@ static CGFloat kui_clamp01(CGFloat v)
         if (res != self)
             return res.CGColor;
     }
-    if (!_cgColor) {
-        const kido_ui_cg_vtable_t *cg = kui_cg();
-        if (cg->createDeviceRGB && cg->createColor && cg->releaseColorSpace) {
-            CGColorSpaceRef cs = cg->createDeviceRGB();
-            if (cs) {
-                CGFloat comps[4] = { _r, _g, _b, _a };
-                _cgColor = cg->createColor(cs, comps);
-                cg->releaseColorSpace(cs);
-            }
+    pthread_mutex_lock(&gKuiColorLock);
+    CGColorRef cached = _cgColor;
+    pthread_mutex_unlock(&gKuiColorLock);
+    if (cached)
+        return cached;
+
+    CGColorRef created = NULL;
+    const kido_ui_cg_vtable_t *cg = kui_cg();
+    if (cg->createDeviceRGB && cg->createColor && cg->releaseColorSpace) {
+        CGColorSpaceRef cs = cg->createDeviceRGB();
+        if (cs) {
+            CGFloat comps[4] = { _r, _g, _b, _a };
+            created = cg->createColor(cs, comps);
+            cg->releaseColorSpace(cs);
         }
     }
-    return _cgColor;
+    if (!created)
+        return NULL;
+
+    CGColorRef toRelease = NULL;
+    pthread_mutex_lock(&gKuiColorLock);
+    if (!_cgColor) {
+        _cgColor = created;
+        cached = created;
+    } else {
+        cached = _cgColor;
+        toRelease = created;
+    }
+    pthread_mutex_unlock(&gKuiColorLock);
+    if (toRelease && cg->releaseColor)
+        cg->releaseColor(toRelease);
+    return cached;
 }
 
 - (void)setFill
@@ -962,7 +1047,10 @@ static CGFloat kui_clamp01(CGFloat v)
 
 + (instancetype)bezierPathWithRoundedRect:(CGRect)rect cornerRadius:(CGFloat)cornerRadius
 {
-    CGFloat r = fmax(0.0, fmin(cornerRadius, fmin(rect.size.width * 0.5, rect.size.height * 0.5)));
+    double rw = kui_clamp_d((double)rect.size.width, 0.0, 1e9, 0.0);
+    double rh = kui_clamp_d((double)rect.size.height, 0.0, 1e9, 0.0);
+    double halfMin = (rw < rh) ? (rw * 0.5) : (rh * 0.5);
+    CGFloat r = (CGFloat)kui_clamp_d((double)cornerRadius, 0.0, halfMin, 0.0);
     if (r <= 0.0)
         return [self bezierPathWithRect:rect];
     UIBezierPath *bp = [self bezierPath];
@@ -1482,12 +1570,17 @@ static CGFloat kui_clamp01(CGFloat v)
 - (UIImage *)imageWithActions:(void (^)(UIGraphicsImageRendererContext *))actions
 {
     CGFloat scale = (_format && isfinite((double)_format.scale) && _format.scale > 0.0) ? _format.scale : 1.0;
-    double rw = isfinite((double)_bounds.size.width) ? fmax(1.0, ceil(_bounds.size.width * scale)) : 1.0;
-    double rh = isfinite((double)_bounds.size.height) ? fmax(1.0, ceil(_bounds.size.height * scale)) : 1.0;
-    if (rw > (double)kUiMaxPngDim) rw = (double)kUiMaxPngDim;
-    if (rh > (double)kUiMaxPngDim) rh = (double)kUiMaxPngDim;
+    double bw = (isfinite((double)_bounds.size.width) && _bounds.size.width > 0.0) ? (double)_bounds.size.width : 0.0;
+    double bh = (isfinite((double)_bounds.size.height) && _bounds.size.height > 0.0) ? (double)_bounds.size.height : 0.0;
+    double rw = (bw > 0.0) ? ceil(bw * (double)scale) : 1.0;
+    double rh = (bh > 0.0) ? ceil(bh * (double)scale) : 1.0;
+    rw = kui_clamp_d(rw, 1.0, (double)kUiMaxPngDim, 1.0);
+    rh = kui_clamp_d(rh, 1.0, (double)kUiMaxPngDim, 1.0);
     uint32_t w = (uint32_t)rw;
     uint32_t h = (uint32_t)rh;
+    if ((uint64_t)w * (uint64_t)h * 4ULL > (uint64_t)kUiMaxImgBytes)
+        return nil;
+
     size_t bpr = (size_t)w * 4u;
     uint8_t *rgba = (uint8_t *)calloc((size_t)h, bpr);
     if (!rgba)
@@ -1495,47 +1588,55 @@ static CGFloat kui_clamp01(CGFloat v)
 
     CGContextRef ctx = NULL;
     CGImageRef cgImg = NULL;
+    BOOL pushed = NO;
+    UIImage *img = nil;
     const kido_ui_cg_vtable_t *cg = kui_cg();
-    if (cg->createDeviceRGB && cg->createBitmapCtx && cg->releaseColorSpace) {
-        CGColorSpaceRef cs = cg->createDeviceRGB();
-        if (cs) {
-            uint32_t binfo = 1u; /* kCGImageAlphaPremultipliedLast (RGBA8) */
-            ctx = cg->createBitmapCtx(rgba, w, h, 8u, bpr, cs, binfo);
-            cg->releaseColorSpace(cs);
+
+    @try {
+        if (cg->createDeviceRGB && cg->createBitmapCtx && cg->releaseColorSpace) {
+            CGColorSpaceRef cs = cg->createDeviceRGB();
+            if (cs) {
+                uint32_t binfo = 1u; /* kCGImageAlphaPremultipliedLast (RGBA8) */
+                ctx = cg->createBitmapCtx(rgba, w, h, 8u, bpr, cs, binfo);
+                cg->releaseColorSpace(cs);
+            }
         }
-    }
 
-    if (ctx) {
-        if (cg->ctxTranslateCTM && cg->ctxScaleCTM) {
-            cg->ctxTranslateCTM(ctx, 0.0, (CGFloat)h);
-            cg->ctxScaleCTM(ctx, scale, -scale);
-            if (_bounds.origin.x != 0.0 || _bounds.origin.y != 0.0)
-                cg->ctxTranslateCTM(ctx, -_bounds.origin.x, -_bounds.origin.y);
+        if (ctx) {
+            if (cg->ctxTranslateCTM && cg->ctxScaleCTM) {
+                cg->ctxTranslateCTM(ctx, 0.0, (CGFloat)h);
+                cg->ctxScaleCTM(ctx, scale, -scale);
+                double ox = isfinite((double)_bounds.origin.x) ? (double)_bounds.origin.x : 0.0;
+                double oy = isfinite((double)_bounds.origin.y) ? (double)_bounds.origin.y : 0.0;
+                if (ox != 0.0 || oy != 0.0)
+                    cg->ctxTranslateCTM(ctx, (CGFloat)(-ox), (CGFloat)(-oy));
+            }
+            UIGraphicsPushContext(ctx);
+            pushed = YES;
         }
-        UIGraphicsPushContext(ctx);
-    }
 
-    UIGraphicsImageRendererContext *rctx =
-        KUI_AUTORELEASE([[UIGraphicsImageRendererContext alloc] initWithFormat:_format cgContext:ctx]);
-    if (actions)
-        actions(rctx);
+        UIGraphicsImageRendererContext *rctx =
+            KUI_AUTORELEASE([[UIGraphicsImageRendererContext alloc] initWithFormat:_format cgContext:ctx]);
+        if (actions)
+            actions(rctx);
 
-    if (ctx) {
-        UIGraphicsPopContext();
-        if (cg->bitmapCreateImage)
+        if (ctx && cg->bitmapCreateImage)
             cgImg = cg->bitmapCreateImage(ctx);
-        if (cg->releaseContext)
-            cg->releaseContext(ctx);
-    }
 
-    UIImage *img = KUI_AUTORELEASE([[UIImage alloc] initWithKidoRGBA8Bytes:rgba
-                                                                     width:w
-                                                                    height:h
-                                                                     scale:scale
-                                                                   cgImage:cgImg]);
-    if (cgImg && cg->imageRelease)
-        cg->imageRelease(cgImg);
-    free(rgba);
+        img = KUI_AUTORELEASE([[UIImage alloc] initWithKidoRGBA8Bytes:rgba
+                                                                width:w
+                                                               height:h
+                                                                scale:scale
+                                                              cgImage:cgImg]);
+    } @finally {
+        if (pushed)
+            UIGraphicsPopContext();
+        if (ctx && cg->releaseContext)
+            cg->releaseContext(ctx);
+        if (cgImg && cg->imageRelease)
+            cg->imageRelease(cgImg);
+        free(rgba);
+    }
     return img;
 }
 
@@ -1556,8 +1657,10 @@ static CGFloat kui_clamp01(CGFloat v)
 + (UIFontMetrics *)defaultMetrics
 {
     static UIFontMetrics *sDef = nil;
-    if (!sDef)
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         sDef = [[UIFontMetrics alloc] initForTextStyle:UIFontTextStyleBody];
+    });
     return sDef;
 }
 
@@ -1624,8 +1727,10 @@ static CGFloat kui_clamp01(CGFloat v)
 + (UIDevice *)currentDevice
 {
     static UIDevice *sDev = nil;
-    if (!sDev)
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         sDev = [[UIDevice alloc] init];
+    });
     return sDev;
 }
 
@@ -1668,8 +1773,10 @@ static CGFloat kui_clamp01(CGFloat v)
 + (UIScreen *)mainScreen
 {
     static UIScreen *sMain = nil;
-    if (!sMain)
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         sMain = [[UIScreen alloc] init];
+    });
     return sMain;
 }
 

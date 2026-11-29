@@ -42,8 +42,10 @@ internal final class _CombineLock: @unchecked Sendable {
 
 /* --- CombineIdentifier & Cancellable --- */
 
+@frozen
 public struct CombineIdentifier: Hashable, CustomStringConvertible {
-  private let _raw: UInt64
+  @usableFromInline
+  internal let _raw: UInt64
 
   public init() {
     self._raw = kido_combine_next_id()
@@ -121,63 +123,88 @@ public final class AnyCancellable: Cancellable, Hashable {
 public enum Subscribers {}
 
 extension Subscribers {
+  @frozen
   public struct Demand: Equatable, Comparable, Hashable, CustomStringConvertible {
-    private let _raw: UInt
+    /* Apple Combine ABI bit representation: 0..Int.max are finite counts;
+     * 0x8000000000000000 (UInt(Int.max) + 1) is .unlimited. */
+    @usableFromInline
+    internal let rawValue: UInt
 
-    private init(rawValue: UInt) {
-      self._raw = rawValue
+    @inline(__always)
+    private static var _unlimRaw: UInt {
+      return UInt(Int.max) &+ 1
     }
 
-    public static let unlimited = Demand(rawValue: UInt.max)
+    @inline(__always)
+    private var _isUnlimited: Bool {
+      return rawValue >= Self._unlimRaw
+    }
+
+    @usableFromInline
+    internal init(rawValue: UInt) {
+      self.rawValue = rawValue
+    }
+
+    public static let unlimited = Demand(rawValue: UInt(Int.max) &+ 1)
     public static let none = Demand(rawValue: 0)
 
     public static func max(_ value: Int) -> Demand {
       precondition(value >= 0, "Demand.max must be non-negative")
-      let u = UInt(value)
-      return u == UInt.max ? .unlimited : Demand(rawValue: u)
+      return Demand(rawValue: UInt(value))
     }
 
     public var max: Int? {
-      if _raw == UInt.max { return nil }
-      return Int(clamping: _raw)
+      if _isUnlimited { return nil }
+      return Int(rawValue)
     }
 
     public var description: String {
-      if _raw == UInt.max { return "unlimited" }
-      return "max(\(_raw))"
+      if _isUnlimited { return "unlimited" }
+      return "max(\(rawValue))"
+    }
+
+    public static func == (lhs: Demand, rhs: Demand) -> Bool {
+      if lhs._isUnlimited && rhs._isUnlimited { return true }
+      return lhs.rawValue == rhs.rawValue
+    }
+
+    public func hash(into hasher: inout Hasher) {
+      hasher.combine(_isUnlimited ? Self._unlimRaw : rawValue)
     }
 
     public static func < (lhs: Demand, rhs: Demand) -> Bool {
-      return lhs._raw < rhs._raw
+      if lhs._isUnlimited { return false }
+      if rhs._isUnlimited { return true }
+      return lhs.rawValue < rhs.rawValue
     }
 
     public static func < (lhs: Demand, rhs: Int) -> Bool {
-      if lhs._raw == UInt.max { return false }
+      if lhs._isUnlimited { return false }
       if rhs < 0 { return false }
-      return lhs._raw < UInt(rhs)
+      return lhs.rawValue < UInt(rhs)
     }
 
     public static func <= (lhs: Demand, rhs: Int) -> Bool {
-      if lhs._raw == UInt.max { return false }
+      if lhs._isUnlimited { return false }
       if rhs < 0 { return false }
-      return lhs._raw <= UInt(rhs)
+      return lhs.rawValue <= UInt(rhs)
     }
 
     public static func > (lhs: Demand, rhs: Int) -> Bool {
-      if lhs._raw == UInt.max { return true }
+      if lhs._isUnlimited { return true }
       if rhs < 0 { return true }
-      return lhs._raw > UInt(rhs)
+      return lhs.rawValue > UInt(rhs)
     }
 
     public static func >= (lhs: Demand, rhs: Int) -> Bool {
-      if lhs._raw == UInt.max { return true }
+      if lhs._isUnlimited { return true }
       if rhs < 0 { return true }
-      return lhs._raw >= UInt(rhs)
+      return lhs.rawValue >= UInt(rhs)
     }
 
     public static func == (lhs: Demand, rhs: Int) -> Bool {
-      if lhs._raw == UInt.max || rhs < 0 { return false }
-      return lhs._raw == UInt(rhs)
+      if lhs._isUnlimited || rhs < 0 { return false }
+      return lhs.rawValue == UInt(rhs)
     }
 
     public static func != (lhs: Demand, rhs: Int) -> Bool {
@@ -185,11 +212,11 @@ extension Subscribers {
     }
 
     public static func + (lhs: Demand, rhs: Demand) -> Demand {
-      if lhs._raw == UInt.max || rhs._raw == UInt.max {
+      if lhs._isUnlimited || rhs._isUnlimited {
         return .unlimited
       }
-      let (sum, overflow) = lhs._raw.addingReportingOverflow(rhs._raw)
-      return overflow || sum == UInt.max ? .unlimited : Demand(rawValue: sum)
+      let (sum, overflow) = lhs.rawValue.addingReportingOverflow(rhs.rawValue)
+      return overflow || sum >= Self._unlimRaw ? .unlimited : Demand(rawValue: sum)
     }
 
     public static func += (lhs: inout Demand, rhs: Demand) {
@@ -197,13 +224,13 @@ extension Subscribers {
     }
 
     public static func + (lhs: Demand, rhs: Int) -> Demand {
-      if lhs._raw == UInt.max { return .unlimited }
+      if lhs._isUnlimited { return .unlimited }
       if rhs >= 0 {
-        let (sum, overflow) = lhs._raw.addingReportingOverflow(UInt(rhs))
-        return overflow || sum == UInt.max ? .unlimited : Demand(rawValue: sum)
+        let (sum, overflow) = lhs.rawValue.addingReportingOverflow(UInt(rhs))
+        return overflow || sum >= Self._unlimRaw ? .unlimited : Demand(rawValue: sum)
       }
       let mag = rhs.magnitude
-      return lhs._raw <= mag ? .none : Demand(rawValue: lhs._raw - mag)
+      return lhs.rawValue <= mag ? .none : Demand(rawValue: lhs.rawValue - mag)
     }
 
     public static func += (lhs: inout Demand, rhs: Int) {
@@ -211,9 +238,9 @@ extension Subscribers {
     }
 
     public static func - (lhs: Demand, rhs: Demand) -> Demand {
-      if lhs._raw == UInt.max { return .unlimited }
-      if rhs._raw == UInt.max || rhs._raw >= lhs._raw { return .none }
-      return Demand(rawValue: lhs._raw - rhs._raw)
+      if lhs._isUnlimited { return .unlimited }
+      if rhs._isUnlimited || rhs.rawValue >= lhs.rawValue { return .none }
+      return Demand(rawValue: lhs.rawValue - rhs.rawValue)
     }
 
     public static func -= (lhs: inout Demand, rhs: Demand) {
@@ -221,13 +248,13 @@ extension Subscribers {
     }
 
     public static func - (lhs: Demand, rhs: Int) -> Demand {
-      if lhs._raw == UInt.max { return .unlimited }
+      if lhs._isUnlimited { return .unlimited }
       if rhs < 0 {
-        let (sum, overflow) = lhs._raw.addingReportingOverflow(rhs.magnitude)
-        return overflow || sum == UInt.max ? .unlimited : Demand(rawValue: sum)
+        let (sum, overflow) = lhs.rawValue.addingReportingOverflow(rhs.magnitude)
+        return overflow || sum >= Self._unlimRaw ? .unlimited : Demand(rawValue: sum)
       }
       let sub = UInt(rhs)
-      return sub >= lhs._raw ? .none : Demand(rawValue: lhs._raw - sub)
+      return sub >= lhs.rawValue ? .none : Demand(rawValue: lhs.rawValue - sub)
     }
 
     public static func -= (lhs: inout Demand, rhs: Int) {
@@ -235,10 +262,10 @@ extension Subscribers {
     }
 
     public static func * (lhs: Demand, rhs: Int) -> Demand {
-      if lhs._raw == UInt.max { return .unlimited }
+      if lhs._isUnlimited { return .unlimited }
       if rhs <= 0 { return .none }
-      let (prod, overflow) = lhs._raw.multipliedReportingOverflow(by: UInt(rhs))
-      return overflow || prod == UInt.max ? .unlimited : Demand(rawValue: prod)
+      let (prod, overflow) = lhs.rawValue.multipliedReportingOverflow(by: UInt(rhs))
+      return overflow || prod >= Self._unlimRaw ? .unlimited : Demand(rawValue: prod)
     }
 
     public static func *= (lhs: inout Demand, rhs: Int) {
@@ -246,6 +273,7 @@ extension Subscribers {
     }
   }
 
+  @frozen
   public enum Completion<Failure: Error> {
     case finished
     case failure(Failure)
@@ -342,27 +370,42 @@ extension Publisher {
 
 /* --- Type-Erased Subscriber & Publisher --- */
 
+@usableFromInline
+internal class AnySubscriberBase<Input, Failure: Error> {
+  internal init() {}
+}
+
+private final class _EmptySubscriberBox<Input, Failure: Error>: AnySubscriberBase<Input, Failure> {}
+
+@frozen
 public struct AnySubscriber<Input, Failure: Error>: Subscriber {
+  @usableFromInline
+  internal let box: AnySubscriberBase<Input, Failure>
+  @usableFromInline
+  internal let _receiveSubscription: (Subscription) -> Void
+  @usableFromInline
+  internal let _receiveValue: (Input) -> Subscribers.Demand
+  @usableFromInline
+  internal let _receiveCompletion: (Subscribers.Completion<Failure>) -> Void
   public let combineIdentifier: CombineIdentifier
-  private let _receiveSubscription: (Subscription) -> Void
-  private let _receiveValue: (Input) -> Subscribers.Demand
-  private let _receiveCompletion: (Subscribers.Completion<Failure>) -> Void
 
   public init<S: Subscriber>(_ s: S) where S.Input == Input, S.Failure == Failure {
-    self.combineIdentifier = s.combineIdentifier
+    self.box = _EmptySubscriberBox<Input, Failure>()
     self._receiveSubscription = s.receive(subscription:)
     self._receiveValue = s.receive(_:)
     self._receiveCompletion = s.receive(completion:)
+    self.combineIdentifier = s.combineIdentifier
   }
 
   public init<S: Subject>(_ s: S) where S.Output == Input, S.Failure == Failure {
-    self.combineIdentifier = CombineIdentifier(s)
+    self.box = _EmptySubscriberBox<Input, Failure>()
     self._receiveSubscription = s.send(subscription:)
     self._receiveValue = { value in
       s.send(value)
       return .unlimited
     }
     self._receiveCompletion = s.send(completion:)
+    self.combineIdentifier = CombineIdentifier(s)
   }
 
   public init(
@@ -370,10 +413,11 @@ public struct AnySubscriber<Input, Failure: Error>: Subscriber {
     receiveValue: ((Input) -> Subscribers.Demand)? = nil,
     receiveCompletion: ((Subscribers.Completion<Failure>) -> Void)? = nil
   ) {
-    self.combineIdentifier = CombineIdentifier()
+    self.box = _EmptySubscriberBox<Input, Failure>()
     self._receiveSubscription = receiveSubscription ?? { $0.request(.unlimited) }
     self._receiveValue = receiveValue ?? { _ in .none }
     self._receiveCompletion = receiveCompletion ?? { _ in }
+    self.combineIdentifier = CombineIdentifier()
   }
 
   public func receive(subscription: Subscription) {
@@ -389,23 +433,44 @@ public struct AnySubscriber<Input, Failure: Error>: Subscriber {
   }
 }
 
+@usableFromInline
+internal class PublisherBoxBase<Output, Failure: Error> {
+  internal init() {}
+  internal func receive(subscriber: AnySubscriber<Output, Failure>) {
+    fatalError("abstract PublisherBoxBase.receive(subscriber:)")
+  }
+}
+
+private final class PublisherBox<Base: Publisher>: PublisherBoxBase<Base.Output, Base.Failure> {
+  let base: Base
+
+  init(base: Base) {
+    self.base = base
+    super.init()
+  }
+
+  override func receive(subscriber: AnySubscriber<Base.Output, Base.Failure>) {
+    base.receive(subscriber: subscriber)
+  }
+}
+
+@frozen
 public struct AnyPublisher<Output, Failure: Error>: Publisher {
-  private let _receive: (AnySubscriber<Output, Failure>) -> Void
+  @usableFromInline
+  internal let box: PublisherBoxBase<Output, Failure>
 
   public init<P: Publisher>(_ publisher: P) where P.Output == Output, P.Failure == Failure {
     if let existing = publisher as? AnyPublisher<Output, Failure> {
-      self._receive = existing._receive
+      self.box = existing.box
     } else {
-      self._receive = { subscriber in
-        publisher.receive(subscriber: subscriber)
-      }
+      self.box = PublisherBox(base: publisher)
     }
   }
 
   public func receive<S: Subscriber>(subscriber: S)
     where S.Input == Output, S.Failure == Failure
   {
-    _receive(AnySubscriber(subscriber))
+    box.receive(subscriber: AnySubscriber(subscriber))
   }
 }
 
@@ -461,29 +526,37 @@ extension Subscribers {
     }
 
     public func receive(completion: Subscribers.Completion<Failure>) {
-      let handler: ((Subscribers.Completion<Failure>) -> Void)? = _lock.withLock {
-        if _cancelled { return nil }
+      let dropped: (Subscription?, ((Subscribers.Completion<Failure>) -> Void)?, ((Input) -> Void)?) = _lock.withLock {
+        if _cancelled { return (nil, nil, nil) }
         _cancelled = true
+        let sub = _subscription
         let fn = _receiveCompletion
+        let val = _receiveValue
         _subscription = nil
         _receiveCompletion = nil
         _receiveValue = nil
-        return fn
+        return (sub, fn, val)
       }
-      handler?(completion)
+      _ = dropped.0
+      _ = dropped.2
+      dropped.1?(completion)
     }
 
     public func cancel() {
-      let sub: Subscription? = _lock.withLock {
-        if _cancelled { return nil }
+      let dropped: (Subscription?, ((Subscribers.Completion<Failure>) -> Void)?, ((Input) -> Void)?) = _lock.withLock {
+        if _cancelled { return (nil, nil, nil) }
         _cancelled = true
         let s = _subscription
+        let c = _receiveCompletion
+        let v = _receiveValue
         _subscription = nil
         _receiveCompletion = nil
         _receiveValue = nil
-        return s
+        return (s, c, v)
       }
-      sub?.cancel()
+      _ = dropped.1
+      _ = dropped.2
+      dropped.0?.cancel()
     }
   }
 
@@ -532,23 +605,30 @@ extension Subscribers {
     }
 
     public func receive(completion: Subscribers.Completion<Never>) {
-      _lock.withLock {
+      let dropped: (Subscription?, Root?) = _lock.withLock {
+        if _cancelled { return (nil, nil) }
         _cancelled = true
+        let s = _subscription
+        let o = _object
         _subscription = nil
         _object = nil
+        return (s, o)
       }
+      _ = dropped
     }
 
     public func cancel() {
-      let sub: Subscription? = _lock.withLock {
-        if _cancelled { return nil }
+      let dropped: (Subscription?, Root?) = _lock.withLock {
+        if _cancelled { return (nil, nil) }
         _cancelled = true
         let s = _subscription
+        let o = _object
         _subscription = nil
         _object = nil
-        return s
+        return (s, o)
       }
-      sub?.cancel()
+      dropped.0?.cancel()
+      _ = dropped.1
     }
   }
 }
@@ -588,12 +668,20 @@ extension Publisher where Failure == Never {
 
   public func assign(to published: inout Published<Output>.Publisher) {
     let box = published._box
+    var tokenID: ObjectIdentifier?
     let sub = Subscribers.Sink<Output, Never>(
-      receiveCompletion: { _ in },
-      receiveValue: { val in
-        box.send(val)
+      receiveCompletion: { [weak box] _ in
+        if let tid = tokenID {
+          box?.clearAssignedIfMatches(tid)
+        }
+      },
+      receiveValue: { [weak box] val in
+        box?.sendWithWillChange(val)
       }
     )
+    let cancellable = AnyCancellable(sub)
+    tokenID = ObjectIdentifier(cancellable)
+    box.setAssigned(cancellable)
     subscribe(sub)
   }
 }
@@ -643,23 +731,27 @@ private final class _SubjectSubscriber<S: Subject>: Subscriber, Cancellable {
   }
 
   func receive(completion: Subscribers.Completion<S.Failure>) {
-    let subj: S? = _lock.withLock {
+    let dropped: (S?, Subscription?) = _lock.withLock {
       let s = _subject
+      let sub = _subscription
       _subject = nil
       _subscription = nil
-      return s
+      return (s, sub)
     }
-    subj?.send(completion: completion)
+    _ = dropped.1
+    dropped.0?.send(completion: completion)
   }
 
   func cancel() {
-    let sub: Subscription? = _lock.withLock {
+    let dropped: (Subscription?, S?) = _lock.withLock {
       let s = _subscription
+      let subj = _subject
       _subscription = nil
       _subject = nil
-      return s
+      return (s, subj)
     }
-    sub?.cancel()
+    dropped.0?.cancel()
+    _ = dropped.1
   }
 }
 
@@ -710,9 +802,11 @@ internal final class _SubjectConduit<Output, Failure: Error>: Subscription {
   }
 
   func deliver(_ value: Output) {
+    var droppedInit: Output?
     let target: AnySubscriber<Output, Failure>? = _lock.withLock {
       guard let ds = _downstream else { return nil }
       if _hasInitial {
+        droppedInit = _pendingInitial
         _pendingInitial = value
         return nil
       }
@@ -720,6 +814,7 @@ internal final class _SubjectConduit<Output, Failure: Error>: Subscription {
       _demand -= 1
       return ds
     }
+    _ = droppedInit
     if let ds = target {
       let more = ds.receive(value)
       if more > 0 {
@@ -733,27 +828,35 @@ internal final class _SubjectConduit<Output, Failure: Error>: Subscription {
   }
 
   func deliver(completion: Subscribers.Completion<Failure>) {
-    let target: AnySubscriber<Output, Failure>? = _lock.withLock {
+    let dropped: (AnySubscriber<Output, Failure>?, Output?, ((CombineIdentifier) -> Void)?) = _lock.withLock {
       let ds = _downstream
+      let initVal = _pendingInitial
+      let cb = _onCancel
       _downstream = nil
       _pendingInitial = nil
       _hasInitial = false
       _onCancel = nil
-      return ds
+      return (ds, initVal, cb)
     }
-    target?.receive(completion: completion)
+    _ = dropped.1
+    _ = dropped.2
+    dropped.0?.receive(completion: completion)
   }
 
   func cancel() {
-    let cb: ((CombineIdentifier) -> Void)? = _lock.withLock {
+    let dropped: (AnySubscriber<Output, Failure>?, Output?, ((CombineIdentifier) -> Void)?) = _lock.withLock {
+      let ds = _downstream
+      let initVal = _pendingInitial
+      let c = _onCancel
       _downstream = nil
       _pendingInitial = nil
       _hasInitial = false
-      let c = _onCancel
       _onCancel = nil
-      return c
+      return (ds, initVal, c)
     }
-    cb?(combineIdentifier)
+    _ = dropped.0
+    _ = dropped.1
+    dropped.2?(combineIdentifier)
   }
 }
 
@@ -830,9 +933,10 @@ public final class PassthroughSubject<Output, Failure: Error>: Subject {
   }
 
   private func _removeConduit(_ id: CombineIdentifier) {
-    _lock.withLock {
+    let removed = _lock.withLock {
       _conduits.removeValue(forKey: id)
     }
+    _ = removed
   }
 }
 
@@ -897,11 +1001,13 @@ public final class CurrentValueSubject<Output, Failure: Error>: Subject {
   }
 
   public func send(_ input: Output) {
-    let snapshot: [_SubjectConduit<Output, Failure>] = _lock.withLock {
-      if _completion != nil { return [] }
+    let (oldVal, snapshot): (Output?, [_SubjectConduit<Output, Failure>]) = _lock.withLock {
+      if _completion != nil { return (nil, []) }
+      let prev = _value
       _value = input
-      return Array(_conduits.values)
+      return (prev, Array(_conduits.values))
     }
+    _ = oldVal
     for conduit in snapshot {
       conduit.deliver(input)
     }
@@ -926,9 +1032,10 @@ public final class CurrentValueSubject<Output, Failure: Error>: Subject {
   }
 
   private func _removeConduit(_ id: CombineIdentifier) {
-    _lock.withLock {
+    let removed = _lock.withLock {
       _conduits.removeValue(forKey: id)
     }
+    _ = removed
   }
 }
 
@@ -1104,9 +1211,10 @@ public final class ObservableObjectPublisher: Publisher {
   }
 
   private func _removeConduit(_ id: CombineIdentifier) {
-    _lock.withLock {
+    let removed = _lock.withLock {
       _conduits.removeValue(forKey: id)
     }
+    _ = removed
   }
 }
 
@@ -1120,6 +1228,35 @@ private final class _WeakObsEntry {
   }
 }
 
+private protocol _PublishedWillChangeBindable {
+  func _bindObjectWillChange(_ publisher: ObservableObjectPublisher)
+}
+
+private func _bindPublishedFields(of object: AnyObject, to publisher: ObservableObjectPublisher) {
+  var mirror: Mirror? = Mirror(reflecting: object)
+  while let m = mirror {
+    for child in m.children {
+      if let bindable = child.value as? _PublishedWillChangeBindable {
+        bindable._bindObjectWillChange(publisher)
+      }
+    }
+    mirror = m.superclassMirror
+  }
+}
+
+private func _findCustomWillChangePublisher(of object: AnyObject) -> ObservableObjectPublisher? {
+  var mirror: Mirror? = Mirror(reflecting: object)
+  while let m = mirror {
+    for child in m.children {
+      if child.label == "objectWillChange", let pub = child.value as? ObservableObjectPublisher {
+        return pub
+      }
+    }
+    mirror = m.superclassMirror
+  }
+  return nil
+}
+
 private final class _ObservableRegistry: @unchecked Sendable {
   static let shared = _ObservableRegistry()
   private let _lock = _CombineLock()
@@ -1128,19 +1265,35 @@ private final class _ObservableRegistry: @unchecked Sendable {
 
   func publisher(for object: AnyObject) -> ObservableObjectPublisher {
     let key = ObjectIdentifier(object)
-    return _lock.withLock {
+    let (pub, created, pruned): (ObservableObjectPublisher, Bool, [_WeakObsEntry]) = _lock.withLock {
       if let existing = _entries[key], existing.owner === object {
-        return existing.publisher
+        return (existing.publisher, false, [])
       }
-      let pub = ObservableObjectPublisher()
-      _entries[key] = _WeakObsEntry(owner: object, publisher: pub)
+      let p = ObservableObjectPublisher()
+      let old = _entries.updateValue(_WeakObsEntry(owner: object, publisher: p), forKey: key)
+      var dead: [_WeakObsEntry] = []
+      if let o = old { dead.append(o) }
       _opsSincePrune += 1
       if _opsSincePrune >= 64 {
         _opsSincePrune = 0
-        _entries = _entries.filter { $0.value.owner != nil }
+        var kept: [ObjectIdentifier: _WeakObsEntry] = [:]
+        kept.reserveCapacity(_entries.count)
+        for (k, v) in _entries {
+          if v.owner != nil {
+            kept[k] = v
+          } else {
+            dead.append(v)
+          }
+        }
+        _entries = kept
       }
-      return pub
+      return (p, true, dead)
     }
+    _ = pruned
+    if created {
+      _bindPublishedFields(of: object, to: pub)
+    }
+    return pub
   }
 
   func existingPublisher(for object: AnyObject) -> ObservableObjectPublisher? {
@@ -1167,13 +1320,16 @@ extension ObservableObject where Self.ObjectWillChangePublisher == ObservableObj
   }
 }
 
-private func _fireObjectWillChange<T: ObservableObject>(_ obj: T) {
+private func _fireObjectWillChange<T: ObservableObject>(_ obj: T, box: AnyObject?) {
   if T.ObjectWillChangePublisher.self == ObservableObjectPublisher.self {
     if let existing = _ObservableRegistry.shared.existingPublisher(for: obj) {
       existing.send()
       return
     }
-    if let custom = obj.objectWillChange as? ObservableObjectPublisher {
+    if let custom = _findCustomWillChangePublisher(of: obj) {
+      if let bindable = box as? _PublishedWillChangeBindable {
+        bindable._bindObjectWillChange(custom)
+      }
       custom.send()
     }
   } else if let custom = obj.objectWillChange as? ObservableObjectPublisher {
@@ -1181,24 +1337,91 @@ private func _fireObjectWillChange<T: ObservableObject>(_ obj: T) {
   }
 }
 
-internal final class _PublishedBox<Value>: @unchecked Sendable {
+internal final class _PublishedBox<Value>: _PublishedWillChangeBindable, @unchecked Sendable {
   private let _lock = _CombineLock()
   private var _value: Value
   private var _conduits: [CombineIdentifier: _SubjectConduit<Value, Never>] = [:]
+  private var _assigned: AnyCancellable?
+  private weak var _willChange: ObservableObjectPublisher?
+  private var _checkedCustomWillChange: Bool = false
 
   init(_ value: Value) {
     self._value = value
+  }
+
+  deinit {
+    let old = _lock.withLock { () -> AnyCancellable? in
+      let a = _assigned
+      _assigned = nil
+      return a
+    }
+    old?.cancel()
   }
 
   var value: Value {
     return _lock.withLock { _value }
   }
 
-  func send(_ newValue: Value) {
-    let snapshot: [_SubjectConduit<Value, Never>] = _lock.withLock {
-      _value = newValue
-      return Array(_conduits.values)
+  func _bindObjectWillChange(_ publisher: ObservableObjectPublisher) {
+    _lock.withLock {
+      _willChange = publisher
+      _checkedCustomWillChange = true
     }
+  }
+
+  func fireWillChangeIfNeeded<T: ObservableObject>(for object: T) {
+    let (bound, checked): (ObservableObjectPublisher?, Bool) = _lock.withLock {
+      return (_willChange, _checkedCustomWillChange)
+    }
+    if let pub = bound {
+      pub.send()
+      return
+    }
+    if let existing = _ObservableRegistry.shared.existingPublisher(for: object) {
+      _lock.withLock {
+        _willChange = existing
+        _checkedCustomWillChange = true
+      }
+      existing.send()
+      return
+    }
+    if !checked {
+      _lock.withLock { _checkedCustomWillChange = true }
+      _fireObjectWillChange(object, box: self)
+    }
+  }
+
+  func setAssigned(_ cancellable: AnyCancellable?) {
+    let old: AnyCancellable? = _lock.withLock {
+      let prev = _assigned
+      _assigned = cancellable
+      return prev
+    }
+    old?.cancel()
+  }
+
+  func clearAssignedIfMatches(_ id: ObjectIdentifier) {
+    let old: AnyCancellable? = _lock.withLock {
+      guard let cur = _assigned, ObjectIdentifier(cur) == id else { return nil }
+      _assigned = nil
+      return cur
+    }
+    _ = old
+  }
+
+  func sendWithWillChange(_ newValue: Value) {
+    let pub: ObservableObjectPublisher? = _lock.withLock { _willChange }
+    pub?.send()
+    send(newValue)
+  }
+
+  func send(_ newValue: Value) {
+    let (oldVal, snapshot): (Value, [_SubjectConduit<Value, Never>]) = _lock.withLock {
+      let prev = _value
+      _value = newValue
+      return (prev, Array(_conduits.values))
+    }
+    _ = oldVal
     for conduit in snapshot {
       conduit.deliver(newValue)
     }
@@ -1222,20 +1445,25 @@ internal final class _PublishedBox<Value>: @unchecked Sendable {
   }
 
   private func _removeConduit(_ id: CombineIdentifier) {
-    _lock.withLock {
+    let removed = _lock.withLock {
       _conduits.removeValue(forKey: id)
     }
+    _ = removed
   }
 }
 
 private typealias _CombinePublisherProtocol = Publisher
 
 @propertyWrapper
-public struct Published<Value> {
+public struct Published<Value>: _PublishedWillChangeBindable {
   internal var _box: _PublishedBox<Value>
 
   public init(wrappedValue: Value) {
     self._box = _PublishedBox(wrappedValue)
+  }
+
+  internal func _bindObjectWillChange(_ publisher: ObservableObjectPublisher) {
+    _box._bindObjectWillChange(publisher)
   }
 
   public struct Publisher: _CombinePublisherProtocol {
@@ -1278,10 +1506,11 @@ public struct Published<Value> {
       return object[keyPath: storageKeyPath]._box.value
     }
     set {
+      let box = object[keyPath: storageKeyPath]._box
       if let observable = object as? any ObservableObject {
-        _fireObjectWillChange(observable)
+        box.fireWillChangeIfNeeded(for: observable)
       }
-      object[keyPath: storageKeyPath]._box.send(newValue)
+      box.send(newValue)
     }
   }
 }

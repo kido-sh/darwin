@@ -10,6 +10,14 @@
 
 #include <objc/message.h>
 
+static id kui_copy_or_retain(id obj)
+{
+    if (!obj) return nil;
+    if ([obj respondsToSelector:@selector(copyWithZone:)])
+        return KUI_COPY(obj);
+    return KUI_RETAIN(obj);
+}
+
 /* --- Text Input: UITextPosition, UITextRange, UITextSelectionRect, Tokenizer, UITextField --- */
 
 @implementation UITextPosition {
@@ -207,8 +215,13 @@
 {
     [_buffer setString:(text ?: @"")];
     UITextPosition *end = [UITextPosition kidoPositionWithOffset:(NSInteger)_buffer.length];
-    KUI_RELEASE(_selectedTextRange);
-    _selectedTextRange = KUI_RETAIN([UITextRange kidoRangeWithStart:end end:end]);
+    UITextRange *nextSel = KUI_RETAIN([UITextRange kidoRangeWithStart:end end:end]);
+    UITextRange *oldSel = _selectedTextRange;
+    _selectedTextRange = nextSel;
+    KUI_RELEASE(oldSel);
+    UITextRange *oldMarked = _markedTextRange;
+    _markedTextRange = nil;
+    KUI_RELEASE(oldMarked);
     [self setNeedsDisplay];
 }
 
@@ -219,8 +232,10 @@
     if (text.length == 0u) return;
     [_buffer appendString:text];
     UITextPosition *end = [UITextPosition kidoPositionWithOffset:(NSInteger)_buffer.length];
-    KUI_RELEASE(_selectedTextRange);
-    _selectedTextRange = KUI_RETAIN([UITextRange kidoRangeWithStart:end end:end]);
+    UITextRange *nextSel = KUI_RETAIN([UITextRange kidoRangeWithStart:end end:end]);
+    UITextRange *oldSel = _selectedTextRange;
+    _selectedTextRange = nextSel;
+    KUI_RELEASE(oldSel);
     [self setNeedsDisplay];
 }
 
@@ -229,8 +244,10 @@
     if (_buffer.length == 0u) return;
     [_buffer deleteCharactersInRange:NSMakeRange(_buffer.length - 1u, 1u)];
     UITextPosition *end = [UITextPosition kidoPositionWithOffset:(NSInteger)_buffer.length];
-    KUI_RELEASE(_selectedTextRange);
-    _selectedTextRange = KUI_RETAIN([UITextRange kidoRangeWithStart:end end:end]);
+    UITextRange *nextSel = KUI_RETAIN([UITextRange kidoRangeWithStart:end end:end]);
+    UITextRange *oldSel = _selectedTextRange;
+    _selectedTextRange = nextSel;
+    KUI_RELEASE(oldSel);
     [self setNeedsDisplay];
 }
 
@@ -238,8 +255,9 @@
 - (void)setSelectedTextRange:(UITextRange *)selectedTextRange
 {
     if (_selectedTextRange == selectedTextRange) return;
+    UITextRange *nextSel = KUI_RETAIN(selectedTextRange);
     UITextRange *old = _selectedTextRange;
-    _selectedTextRange = KUI_RETAIN(selectedTextRange);
+    _selectedTextRange = nextSel;
     KUI_RELEASE(old);
 }
 
@@ -249,10 +267,12 @@
 - (NSString *)textInRange:(UITextRange *)range
 {
     if (!range) return @"";
+    NSInteger len = (NSInteger)_buffer.length;
     NSInteger s = range.start.kidoOffset;
     NSInteger e = range.end.kidoOffset;
     if (s < 0) s = 0;
-    if (e > (NSInteger)_buffer.length) e = (NSInteger)_buffer.length;
+    if (s > len) s = len;
+    if (e > len) e = len;
     if (e <= s) return @"";
     return [_buffer substringWithRange:NSMakeRange((NSUInteger)s, (NSUInteger)(e - s))];
 }
@@ -260,10 +280,12 @@
 - (void)replaceRange:(UITextRange *)range withText:(NSString *)text
 {
     if (!range) return;
+    NSInteger len = (NSInteger)_buffer.length;
     NSInteger s = range.start.kidoOffset;
     NSInteger e = range.end.kidoOffset;
     if (s < 0) s = 0;
-    if (e > (NSInteger)_buffer.length) e = (NSInteger)_buffer.length;
+    if (s > len) s = len;
+    if (e > len) e = len;
     if (e < s) e = s;
     [_buffer replaceCharactersInRange:NSMakeRange((NSUInteger)s, (NSUInteger)(e - s))
                            withString:(text ?: @"")];
@@ -272,22 +294,56 @@
 
 - (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange
 {
-    (void)selectedRange;
-    if (markedText.length == 0u) {
-        [self unmarkText];
-        return;
+    NSInteger len = (NSInteger)_buffer.length;
+    NSInteger s = len;
+    NSInteger e = len;
+    UITextRange *targetRange = _markedTextRange ?: _selectedTextRange;
+    if (targetRange) {
+        s = targetRange.start.kidoOffset;
+        e = targetRange.end.kidoOffset;
+        if (s < 0) s = 0;
+        if (s > len) s = len;
+        if (e > len) e = len;
+        if (e < s) e = s;
     }
-    NSInteger startOff = (NSInteger)_buffer.length;
-    [_buffer appendString:markedText];
-    KUI_RELEASE(_markedTextRange);
-    _markedTextRange = KUI_RETAIN([UITextRange kidoRangeWithStart:[UITextPosition kidoPositionWithOffset:startOff]
-                                                              end:[UITextPosition kidoPositionWithOffset:(NSInteger)_buffer.length]]);
+    NSString *insert = markedText ?: @"";
+    [_buffer replaceCharactersInRange:NSMakeRange((NSUInteger)s, (NSUInteger)(e - s))
+                           withString:insert];
+    if (insert.length == 0u) {
+        [self unmarkText];
+        UITextPosition *caret = [UITextPosition kidoPositionWithOffset:s];
+        UITextRange *nextSel = KUI_RETAIN([UITextRange kidoRangeWithStart:caret end:caret]);
+        UITextRange *oldSel = _selectedTextRange;
+        _selectedTextRange = nextSel;
+        KUI_RELEASE(oldSel);
+    } else {
+        NSInteger endOff = s + (NSInteger)insert.length;
+        UITextRange *nextMarked = KUI_RETAIN([UITextRange kidoRangeWithStart:[UITextPosition kidoPositionWithOffset:s]
+                                                                         end:[UITextPosition kidoPositionWithOffset:endOff]]);
+        UITextRange *oldMarked = _markedTextRange;
+        _markedTextRange = nextMarked;
+        KUI_RELEASE(oldMarked);
+
+        NSUInteger relLoc = selectedRange.location;
+        if (relLoc > insert.length) relLoc = insert.length;
+        NSUInteger relLen = selectedRange.length;
+        if (relLen > insert.length - relLoc) relLen = insert.length - relLoc;
+        NSInteger selStart = s + (NSInteger)relLoc;
+        NSInteger selEnd = selStart + (NSInteger)relLen;
+        UITextRange *nextSel = KUI_RETAIN([UITextRange kidoRangeWithStart:[UITextPosition kidoPositionWithOffset:selStart]
+                                                                      end:[UITextPosition kidoPositionWithOffset:selEnd]]);
+        UITextRange *oldSel = _selectedTextRange;
+        _selectedTextRange = nextSel;
+        KUI_RELEASE(oldSel);
+    }
+    [self setNeedsDisplay];
 }
 
 - (void)unmarkText
 {
-    KUI_RELEASE(_markedTextRange);
+    UITextRange *old = _markedTextRange;
     _markedTextRange = nil;
+    KUI_RELEASE(old);
 }
 
 - (UITextRange *)textRangeFromPosition:(UITextPosition *)fromPosition toPosition:(UITextPosition *)toPosition
@@ -298,7 +354,9 @@
 - (UITextPosition *)positionFromPosition:(UITextPosition *)position offset:(NSInteger)offset
 {
     if (!position) return nil;
-    NSInteger next = position.kidoOffset + offset;
+    NSInteger next = 0;
+    if (__builtin_add_overflow(position.kidoOffset, offset, &next))
+        return nil;
     if (next < 0 || next > (NSInteger)_buffer.length) return nil;
     return [UITextPosition kidoPositionWithOffset:next];
 }
@@ -314,7 +372,12 @@
 
 - (NSInteger)offsetFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)toPosition
 {
-    return (toPosition ? toPosition.kidoOffset : 0) - (from ? from.kidoOffset : 0);
+    NSInteger a = from ? from.kidoOffset : 0;
+    NSInteger b = toPosition ? toPosition.kidoOffset : 0;
+    NSInteger diff = 0;
+    if (__builtin_sub_overflow(b, a, &diff))
+        return (b > a) ? NSIntegerMax : NSIntegerMin;
+    return diff;
 }
 
 @end
@@ -500,10 +563,14 @@
 {
     (void)target;
     if (_attributes & UIMenuElementAttributesDisabled) return;
+    KUI_HOLD_LOCAL(holdSelf, self);
+    void (^h)(UIAction *) = KUI_COPY(_handler);
     _sender = sender;
-    if (_handler)
-        _handler(self);
+    if (h)
+        h(self);
     _sender = nil;
+    KUI_RELEASE(h);
+    KUI_DROP_LOCAL(holdSelf);
 }
 
 @end
@@ -748,15 +815,22 @@
         return _cached;
     if (!_provider)
         return [NSArray array];
+    __block BOOL done = NO;
     __block NSArray *resolved = nil;
     _provider(^(NSArray *elems) {
+        if (done)
+            return;
+        done = YES;
         resolved = KUI_COPY(elems ?: [NSArray array]);
     });
+    done = YES;
     if (!resolved)
         resolved = [[NSArray alloc] init];
     if (!_uncached) {
-        KUI_RELEASE(_cached);
-        _cached = KUI_RETAIN(resolved);
+        NSArray *next = KUI_RETAIN(resolved);
+        NSArray *old = _cached;
+        _cached = next;
+        KUI_RELEASE(old);
     }
     return KUI_AUTORELEASE(resolved);
 }
@@ -857,18 +931,28 @@
                           parentID:(uint32_t)parentID
                             nextID:(uint32_t *)nextID
 {
-    if (!itemsBuf || !titles || !idMap || !nextID) return;
+    [self kidoFlattenIntoYozoraItems:itemsBuf titles:titles idToElem:idMap parentID:parentID nextID:nextID depth:0u];
+}
+
+- (void)kidoFlattenIntoYozoraItems:(NSMutableData *)itemsBuf
+                            titles:(NSMutableArray *)titles
+                          idToElem:(NSMutableDictionary *)idMap
+                          parentID:(uint32_t)parentID
+                            nextID:(uint32_t *)nextID
+                             depth:(uint32_t)depth
+{
+    if (!itemsBuf || !titles || !idMap || !nextID || depth >= kUiMaxTreeDepth) return;
     for (UIMenuElement *elem in _children) {
         if ([elem isKindOfClass:[UIDeferredMenuElement class]]) {
             NSArray *resolved = [(UIDeferredMenuElement *)elem kidoResolveElements];
             UIMenu *tmp = [UIMenu menuWithTitle:@"" children:resolved];
-            [tmp kidoFlattenIntoYozoraItems:itemsBuf titles:titles idToElem:idMap parentID:parentID nextID:nextID];
+            [tmp kidoFlattenIntoYozoraItems:itemsBuf titles:titles idToElem:idMap parentID:parentID nextID:nextID depth:depth + 1u];
             continue;
         }
         if ([elem isKindOfClass:[UIMenu class]]) {
             UIMenu *sub = (UIMenu *)elem;
             if ((sub.options & UIMenuOptionsDisplayInline) != 0u) {
-                [sub kidoFlattenIntoYozoraItems:itemsBuf titles:titles idToElem:idMap parentID:parentID nextID:nextID];
+                [sub kidoFlattenIntoYozoraItems:itemsBuf titles:titles idToElem:idMap parentID:parentID nextID:nextID depth:depth + 1u];
                 continue;
             }
             uint32_t myID = (*nextID)++;
@@ -883,7 +967,7 @@
             [itemsBuf appendBytes:&rec length:sizeof(rec)];
             [titles addObject:title];
             idMap[@(myID)] = sub;
-            [sub kidoFlattenIntoYozoraItems:itemsBuf titles:titles idToElem:idMap parentID:myID nextID:nextID];
+            [sub kidoFlattenIntoYozoraItems:itemsBuf titles:titles idToElem:idMap parentID:myID nextID:nextID depth:depth + 1u];
             continue;
         }
         uint32_t myID = (*nextID)++;
@@ -953,39 +1037,40 @@
     KUI_SUPER_DEALLOC();
 }
 
-- (UIMenu *)kuiFindMenu:(UIMenuIdentifier)ident inMenu:(UIMenu *)menu
+- (UIMenu *)kuiFindMenu:(UIMenuIdentifier)ident inMenu:(UIMenu *)menu depth:(uint32_t)depth
 {
-    if (!menu || ident.length == 0u) return nil;
+    if (!menu || ident.length == 0u || depth >= kUiMaxTreeDepth) return nil;
     if ([menu.identifier isEqualToString:ident]) return menu;
     for (UIMenuElement *e in menu.children) {
         if ([e isKindOfClass:[UIMenu class]]) {
-            UIMenu *found = [self kuiFindMenu:ident inMenu:(UIMenu *)e];
+            UIMenu *found = [self kuiFindMenu:ident inMenu:(UIMenu *)e depth:depth + 1u];
             if (found) return found;
         }
     }
     return nil;
 }
 
-- (UIAction *)kuiFindAction:(UIActionIdentifier)ident inMenu:(UIMenu *)menu
+- (UIAction *)kuiFindAction:(UIActionIdentifier)ident inMenu:(UIMenu *)menu depth:(uint32_t)depth
 {
-    if (!menu || ident.length == 0u) return nil;
+    if (!menu || ident.length == 0u || depth >= kUiMaxTreeDepth) return nil;
     for (UIMenuElement *e in menu.children) {
         if ([e isKindOfClass:[UIAction class]] && [[(UIAction *)e identifier] isEqualToString:ident])
             return (UIAction *)e;
         if ([e isKindOfClass:[UIMenu class]]) {
-            UIAction *found = [self kuiFindAction:ident inMenu:(UIMenu *)e];
+            UIAction *found = [self kuiFindAction:ident inMenu:(UIMenu *)e depth:depth + 1u];
             if (found) return found;
         }
     }
     return nil;
 }
 
-- (UIMenu *)kuiTransformMenu:(UIMenu *)menu block:(NSArray *(^)(UIMenu *m))fn
+- (UIMenu *)kuiTransformMenu:(UIMenu *)menu block:(NSArray *(^)(UIMenu *m))fn depth:(uint32_t)depth
 {
+    if (!menu || depth >= kUiMaxTreeDepth) return menu;
     NSMutableArray *next = [NSMutableArray arrayWithCapacity:menu.children.count];
     for (UIMenuElement *e in menu.children) {
         if ([e isKindOfClass:[UIMenu class]]) {
-            UIMenu *sub = [self kuiTransformMenu:(UIMenu *)e block:fn];
+            UIMenu *sub = [self kuiTransformMenu:(UIMenu *)e block:fn depth:depth + 1u];
             NSArray *repl = fn(sub);
             if (repl) {
                 [next addObjectsFromArray:repl];
@@ -999,14 +1084,23 @@
     return [menu menuByReplacingChildren:next];
 }
 
+- (void)kuiReplaceRootMenu:(UIMenu *)updated
+{
+    if (_rootMenu == updated) return;
+    UIMenu *next = KUI_RETAIN(updated);
+    UIMenu *old = _rootMenu;
+    _rootMenu = next;
+    KUI_RELEASE(old);
+}
+
 - (UIMenu *)menuForIdentifier:(UIMenuIdentifier)identifier
 {
-    return [self kuiFindMenu:identifier inMenu:_rootMenu];
+    return [self kuiFindMenu:identifier inMenu:_rootMenu depth:0u];
 }
 
 - (UIAction *)actionForIdentifier:(UIActionIdentifier)identifier
 {
-    return [self kuiFindAction:identifier inMenu:_rootMenu];
+    return [self kuiFindAction:identifier inMenu:_rootMenu depth:0u];
 }
 
 - (void)replaceMenuForIdentifier:(UIMenuIdentifier)replacedIdentifier withMenu:(UIMenu *)replacementMenu
@@ -1016,9 +1110,8 @@
         if ([m.identifier isEqualToString:replacedIdentifier])
             return [NSArray arrayWithObject:replacementMenu];
         return nil;
-    }];
-    KUI_RELEASE(_rootMenu);
-    _rootMenu = KUI_RETAIN(updated);
+    } depth:0u];
+    [self kuiReplaceRootMenu:updated];
 }
 
 - (void)replaceChildrenOfMenuForIdentifier:(UIMenuIdentifier)parentIdentifier
@@ -1031,9 +1124,8 @@
             return [NSArray arrayWithObject:[m menuByReplacingChildren:(nc ?: [NSArray array])]];
         }
         return nil;
-    }];
-    KUI_RELEASE(_rootMenu);
-    _rootMenu = KUI_RETAIN(updated);
+    } depth:0u];
+    [self kuiReplaceRootMenu:updated];
 }
 
 - (void)insertSiblingMenu:(UIMenu *)siblingMenu beforeMenuForIdentifier:(UIMenuIdentifier)siblingIdentifier
@@ -1043,9 +1135,8 @@
         if ([m.identifier isEqualToString:siblingIdentifier])
             return [NSArray arrayWithObjects:siblingMenu, m, nil];
         return nil;
-    }];
-    KUI_RELEASE(_rootMenu);
-    _rootMenu = KUI_RETAIN(updated);
+    } depth:0u];
+    [self kuiReplaceRootMenu:updated];
 }
 
 - (void)insertSiblingMenu:(UIMenu *)siblingMenu afterMenuForIdentifier:(UIMenuIdentifier)siblingIdentifier
@@ -1055,9 +1146,8 @@
         if ([m.identifier isEqualToString:siblingIdentifier])
             return [NSArray arrayWithObjects:m, siblingMenu, nil];
         return nil;
-    }];
-    KUI_RELEASE(_rootMenu);
-    _rootMenu = KUI_RETAIN(updated);
+    } depth:0u];
+    [self kuiReplaceRootMenu:updated];
 }
 
 - (void)insertChildMenu:(UIMenu *)childMenu atStartOfMenuForIdentifier:(UIMenuIdentifier)parentIdentifier
@@ -1087,9 +1177,8 @@
         if ([m.identifier isEqualToString:removedIdentifier])
             return [NSArray array];
         return nil;
-    }];
-    KUI_RELEASE(_rootMenu);
-    _rootMenu = KUI_RETAIN(updated);
+    } depth:0u];
+    [self kuiReplaceRootMenu:updated];
 }
 
 @end
@@ -1105,16 +1194,20 @@
 + (UIMenuSystem *)mainSystem
 {
     static UIMenuSystem *sMain = nil;
-    if (!sMain)
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         sMain = [[UIMenuSystem alloc] init];
+    });
     return sMain;
 }
 
 + (UIMenuSystem *)contextSystem
 {
     static UIMenuSystem *sCtx = nil;
-    if (!sCtx)
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         sCtx = [[UIMenuSystem alloc] init];
+    });
     return sCtx;
 }
 
@@ -1179,8 +1272,10 @@
     if (del && [(id)del respondsToSelector:@selector(buildMenuWithBuilder:)] && (id)del != target)
         [(id)del buildMenuWithBuilder:builder];
 
-    KUI_RELEASE(_rootMenu);
-    _rootMenu = KUI_RETAIN(builder.rootMenu);
+    UIMenu *nextRoot = KUI_RETAIN(builder.rootMenu);
+    UIMenu *oldRoot = _rootMenu;
+    _rootMenu = nextRoot;
+    KUI_RELEASE(oldRoot);
     _needsRebuild = NO;
 }
 
@@ -1236,8 +1331,10 @@
 + (UIMenuController *)sharedMenuController
 {
     static UIMenuController *sCtrl = nil;
-    if (!sCtrl)
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         sCtrl = [[UIMenuController alloc] init];
+    });
     return sCtrl;
 }
 
@@ -1275,7 +1372,7 @@
 {
     UIContextMenuConfiguration *cfg = KUI_AUTORELEASE([[self alloc] init]);
     if (cfg) {
-        cfg->_identifier = KUI_COPY(identifier);
+        cfg->_identifier = kui_copy_or_retain(identifier);
         cfg->_previewProvider = KUI_COPY(previewProvider);
         cfg->_actionProvider = KUI_COPY(actionProvider);
     }
@@ -1333,7 +1430,7 @@
 {
     self = [super init];
     if (self) {
-        _identifier = KUI_COPY(identifier ?: [[NSUUID UUID] UUIDString]);
+        _identifier = kui_copy_or_retain(identifier ?: [[NSUUID UUID] UUIDString]);
         _sourcePoint = sourcePoint;
     }
     return self;
@@ -1382,8 +1479,9 @@
 
 - (void)dismissMenu
 {
-    KUI_RELEASE(_activeConfig);
+    UIEditMenuConfiguration *old = _activeConfig;
     _activeConfig = nil;
+    KUI_RELEASE(old);
 }
 
 - (void)reloadVisibleMenu {}

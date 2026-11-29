@@ -62,7 +62,23 @@ KFND_EXPORT
 
 @implementation NSItemProvider
 
-@synthesize suggestedName = _suggestedName;
+- (NSString *)suggestedName
+{
+    pthread_mutex_lock(&_lock);
+    NSString *copy = [_suggestedName copy];
+    pthread_mutex_unlock(&_lock);
+    return [copy autorelease];
+}
+
+- (void)setSuggestedName:(NSString *)suggestedName
+{
+    NSString *copy = [suggestedName copy];
+    pthread_mutex_lock(&_lock);
+    NSString *old = _suggestedName;
+    _suggestedName = copy;
+    pthread_mutex_unlock(&_lock);
+    [old release];
+}
 
 - (instancetype)init
 {
@@ -307,20 +323,38 @@ KFND_EXPORT
     [super dealloc];
 }
 
+- (id)copyWithZone:(NSZone *)zone
+{
+    NSListFormatter *c = [[[self class] allocWithZone:zone] init];
+    if (c) {
+        NSLocale *loc = [_locale copy];
+        NSLocale *oldLoc = c->_locale;
+        c->_locale = loc;
+        [oldLoc release];
+        c->_itemFormatter = [_itemFormatter retain];
+    }
+    return c;
+}
+
 + (NSString *)localizedStringByJoiningStrings:(NSArray *)strings
 {
     NSUInteger n = strings.count;
     if (n == 0u) return @"";
-    if (n == 1u) return [strings[0] description];
-    if (n == 2u) return [NSString stringWithFormat:@"%@ and %@", strings[0], strings[1]];
+    if (n == 1u) return [strings[0] description] ?: @"";
+    if (n == 2u) {
+        NSString *s0 = [strings[0] description] ?: @"";
+        NSString *s1 = [strings[1] description] ?: @"";
+        return [NSString stringWithFormat:@"%@ and %@", s0, s1];
+    }
     NSMutableString *out = [NSMutableString string];
     for (NSUInteger i = 0u; i < n; i++) {
+        NSString *part = [strings[i] description] ?: @"";
         if (i == n - 1u)
-            [out appendFormat:@", and %@", strings[i]];
+            [out appendFormat:@", and %@", part];
         else if (i > 0u)
-            [out appendFormat:@", %@", strings[i]];
+            [out appendFormat:@", %@", part];
         else
-            [out appendString:[strings[i] description]];
+            [out appendString:part];
     }
     return out;
 }
@@ -389,12 +423,33 @@ KFND_EXPORT
     [super dealloc];
 }
 
+- (id)copyWithZone:(NSZone *)zone
+{
+    NSRelativeDateTimeFormatter *c = [[[self class] allocWithZone:zone] init];
+    if (c) {
+        NSLocale *loc = [_locale copy];
+        NSLocale *oldLoc = c->_locale;
+        c->_locale = loc;
+        [oldLoc release];
+        NSCalendar *cal = [_calendar copy];
+        NSCalendar *oldCal = c->_calendar;
+        c->_calendar = cal;
+        [oldCal release];
+        c->_unitsStyle = _unitsStyle;
+        c->_dateTimeStyle = _dateTimeStyle;
+        c->_formattingContext = _formattingContext;
+    }
+    return c;
+}
+
 - (NSString *)localizedStringFromTimeInterval:(NSTimeInterval)timeInterval
 {
     if (!isfinite(timeInterval) || fabs(timeInterval) < 1.0)
         return @"now";
     BOOL future = (timeInterval > 0.0);
     double secs = fabs(timeInterval);
+    if (secs > 1e12)
+        secs = 1e12;
     long long val = 0;
     const char *unit = "second";
     if (secs < 60.0) {

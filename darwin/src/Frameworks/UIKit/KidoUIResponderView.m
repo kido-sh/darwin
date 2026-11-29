@@ -440,6 +440,10 @@
 - (void)setTranslation:(CGPoint)translation inView:(UIView *)view
 {
     (void)view;
+    if (!isfinite((double)translation.x) || !isfinite((double)translation.y))
+        return;
+    CGPoint cur = [self locationInView:self.view];
+    _startPoint = CGPointMake(cur.x - translation.x, cur.y - translation.y);
     _translation = translation;
 }
 
@@ -503,24 +507,48 @@
 
 /* --- Focus & Pointer --- */
 
+static pthread_mutex_t gKuiFocusLock = PTHREAD_MUTEX_INITIALIZER;
+static UIFocusSystem *gKuiFocusSys = nil;
+
 @implementation UIFocusSystem {
     __unsafe_unretained id _focusedItem;
 }
 
-@synthesize focusedItem = _focusedItem;
+- (id)focusedItem
+{
+    pthread_mutex_lock(&gKuiFocusLock);
+    id item = _focusedItem;
+    pthread_mutex_unlock(&gKuiFocusLock);
+    return item;
+}
 
 + (UIFocusSystem *)focusSystemForEnvironment:(id<UIFocusEnvironment>)environment
 {
     (void)environment;
-    static UIFocusSystem *sSys = nil;
-    if (!sSys)
-        sSys = [[UIFocusSystem alloc] init];
-    return sSys;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        UIFocusSystem *sys = [[UIFocusSystem alloc] init];
+        pthread_mutex_lock(&gKuiFocusLock);
+        gKuiFocusSys = sys;
+        pthread_mutex_unlock(&gKuiFocusLock);
+    });
+    return gKuiFocusSys;
+}
+
++ (void)kidoClearFocusedItemIfMatches:(id)item
+{
+    if (!item) return;
+    pthread_mutex_lock(&gKuiFocusLock);
+    if (gKuiFocusSys && gKuiFocusSys->_focusedItem == item)
+        gKuiFocusSys->_focusedItem = nil;
+    pthread_mutex_unlock(&gKuiFocusLock);
 }
 
 - (void)requestFocusUpdateToEnvironment:(id<UIFocusEnvironment>)environment
 {
+    pthread_mutex_lock(&gKuiFocusLock);
     _focusedItem = environment;
+    pthread_mutex_unlock(&gKuiFocusLock);
 }
 
 - (void)updateFocusIfNeeded {}
@@ -717,6 +745,16 @@
     BOOL _isFirstResponder;
 }
 
+- (void)dealloc
+{
+    if (_isFirstResponder) {
+        _isFirstResponder = NO;
+        [[UIApplication sharedApplication] kidoClearResponderIfMatches:self];
+    }
+    [UIFocusSystem kidoClearFocusedItemIfMatches:self];
+    KUI_SUPER_DEALLOC();
+}
+
 - (UIResponder *)nextResponder { return nil; }
 - (BOOL)canBecomeFirstResponder { return NO; }
 - (BOOL)canResignFirstResponder { return YES; }
@@ -731,12 +769,14 @@
     if ([self isKindOfClass:[UIView class]])
         return ((UIView *)self).window;
     UIResponder *r = self.nextResponder;
-    while (r) {
+    uint32_t depth = 0u;
+    while (r && depth < kUiMaxTreeDepth) {
         if ([r isKindOfClass:[UIWindow class]])
             return (UIWindow *)r;
         if ([r isKindOfClass:[UIView class]] && ((UIView *)r).window)
             return ((UIView *)r).window;
         r = r.nextResponder;
+        depth++;
     }
     return [UIApplication sharedApplication].keyWindow;
 }
@@ -781,14 +821,31 @@
 - (id)targetForAction:(SEL)action withSender:(id)sender
 {
     if (!action) return nil;
-    if ([self canPerformAction:action withSender:sender])
-        return self;
-    return [self.nextResponder targetForAction:action withSender:sender];
+    UIResponder *cur = self;
+    uint32_t depth = 0u;
+    while (cur && depth < kUiMaxTreeDepth) {
+        if ([cur canPerformAction:action withSender:sender])
+            return cur;
+        cur = cur.nextResponder;
+        depth++;
+    }
+    return nil;
 }
 
 - (void)buildMenuWithBuilder:(id<UIMenuBuilder>)builder
 {
-    [self.nextResponder buildMenuWithBuilder:builder];
+    UIResponder *cur = self.nextResponder;
+    uint32_t depth = 0u;
+    while (cur && depth < kUiMaxTreeDepth) {
+        IMP mine = [UIResponder instanceMethodForSelector:@selector(buildMenuWithBuilder:)];
+        IMP his = [cur methodForSelector:@selector(buildMenuWithBuilder:)];
+        if (his && his != mine) {
+            [cur buildMenuWithBuilder:builder];
+            return;
+        }
+        cur = cur.nextResponder;
+        depth++;
+    }
 }
 
 - (void)validateCommand:(UICommand *)command
@@ -888,18 +945,24 @@
 
 - (void)dealloc
 {
-    if (_window && _window.kidoFirstResponder == self)
-        [_window kidoSetFirstResponder:nil];
-    for (UIView *sv in _subviews) {
+    if (_window)
+        [_window kidoViewWillDetach:self];
+    NSArray *subSnap = KUI_COPY(_subviews);
+    for (UIView *sv in subSnap) {
         sv->_superview = nil;
         [sv kidoSetWindow:nil];
     }
-    for (UIGestureRecognizer *gr in _gestureRecognizers)
+    KUI_RELEASE(subSnap);
+    NSArray *grSnap = KUI_COPY(_gestureRecognizers);
+    for (UIGestureRecognizer *gr in grSnap)
         [gr kidoSetView:nil];
-    for (id<UIInteraction> inter in _interactions) {
+    KUI_RELEASE(grSnap);
+    NSArray *interSnap = KUI_COPY(_interactions);
+    for (id<UIInteraction> inter in interSnap) {
         [inter willMoveToView:nil];
         [inter didMoveToView:nil];
     }
+    KUI_RELEASE(interSnap);
     _layer.delegate = nil;
     [_layer removeFromSuperlayer];
     KUI_RELEASE(_layer);
@@ -926,28 +989,59 @@
     _viewController = vc;
 }
 
-- (void)kidoSetWindow:(UIWindow *)window
+- (UIViewController *)kidoNextResponderController
 {
-    if (_window == window)
-        return;
-    [self willMoveToWindow:window];
-    if (_window && _window.kidoFirstResponder == self && window == nil)
-        [_window kidoSetFirstResponder:nil];
-    _window = window;
-    [self didMoveToWindow];
-    for (UIView *sv in _subviews)
-        [sv kidoSetWindow:window];
+    return _viewController;
 }
 
-- (void)kidoSetSafeAreaInsets:(UIEdgeInsets)insets
+- (void)kidoMarkWindowDirty
 {
+    UIWindow *w = [self isKindOfClass:[UIWindow class]] ? (UIWindow *)self : _window;
+    if (w)
+        [w kidoMarkNeedsComposite];
+}
+
+- (void)kuiSetWindow:(UIWindow *)window depth:(uint32_t)depth
+{
+    if (depth >= kUiMaxTreeDepth || _window == window)
+        return;
+    UIWindow *oldWin = _window;
+    [self willMoveToWindow:window];
+    if (oldWin && oldWin != window)
+        [oldWin kidoViewWillDetach:self];
+    _window = window;
+    [self didMoveToWindow];
+    if (window)
+        [window kidoMarkNeedsComposite];
+    NSArray *subSnap = KUI_COPY(_subviews);
+    for (UIView *sv in subSnap)
+        [sv kuiSetWindow:window depth:depth + 1u];
+    KUI_RELEASE(subSnap);
+}
+
+- (void)kidoSetWindow:(UIWindow *)window
+{
+    [self kuiSetWindow:window depth:0u];
+}
+
+- (void)kuiSetSafeAreaInsets:(UIEdgeInsets)insets depth:(uint32_t)depth
+{
+    if (depth >= kUiMaxTreeDepth)
+        return;
     if (_safeAreaInsets.top == insets.top && _safeAreaInsets.left == insets.left &&
         _safeAreaInsets.bottom == insets.bottom && _safeAreaInsets.right == insets.right)
         return;
     _safeAreaInsets = insets;
     [self safeAreaInsetsDidChange];
-    for (UIView *sv in _subviews)
-        [sv kidoSetSafeAreaInsets:insets];
+    NSArray *subSnap = KUI_COPY(_subviews);
+    for (UIView *sv in subSnap)
+        [sv kuiSetSafeAreaInsets:insets depth:depth + 1u];
+    KUI_RELEASE(subSnap);
+}
+
+- (void)kidoSetSafeAreaInsets:(UIEdgeInsets)insets
+{
+    [self kuiSetSafeAreaInsets:insets depth:0u];
 }
 
 - (UITraitCollection *)traitCollection
@@ -955,73 +1049,103 @@
     return _traitCollection ?: [UITraitCollection currentTraitCollection];
 }
 
-- (void)kidoSetTraitCollection:(UITraitCollection *)tc
+- (void)kuiSetTraitCollection:(UITraitCollection *)tc depth:(uint32_t)depth
 {
-    if (!tc) return;
-    UITraitCollection *prev = KUI_RETAIN(_traitCollection);
-    KUI_RELEASE(_traitCollection);
-    _traitCollection = KUI_COPY(tc);
+    if (!tc || depth >= kUiMaxTreeDepth) return;
+    UITraitCollection *next = KUI_COPY(tc);
+    UITraitCollection *prev = _traitCollection;
+    _traitCollection = next;
     [self traitCollectionDidChange:prev];
     KUI_RELEASE(prev);
-    for (UIView *sv in _subviews)
-        [sv kidoSetTraitCollection:tc];
+    NSArray *subSnap = KUI_COPY(_subviews);
+    for (UIView *sv in subSnap)
+        [sv kuiSetTraitCollection:tc depth:depth + 1u];
+    KUI_RELEASE(subSnap);
+}
+
+- (void)kidoSetTraitCollection:(UITraitCollection *)tc
+{
+    [self kuiSetTraitCollection:tc depth:0u];
 }
 
 - (CGRect)frame { return _layer.frame; }
 
 - (void)setFrame:(CGRect)frame
 {
+    if (!isfinite((double)frame.origin.x) || !isfinite((double)frame.origin.y) ||
+        !isfinite((double)frame.size.width) || !isfinite((double)frame.size.height))
+        return;
     CGRect old = _layer.frame;
     _layer.frame = frame;
     if (old.size.width != frame.size.width || old.size.height != frame.size.height) {
         [self kuiResizeSubviewsFromOldSize:old.size newSize:frame.size];
         [self setNeedsLayout];
     }
+    [self kidoMarkWindowDirty];
 }
 
 - (void)kuiResizeSubviewsFromOldSize:(CGSize)oldSz newSize:(CGSize)newSz
 {
     CGFloat dw = newSz.width - oldSz.width;
     CGFloat dh = newSz.height - oldSz.height;
+    if (!isfinite((double)dw) || !isfinite((double)dh))
+        return;
     if (fabs(dw) < 1e-6 && fabs(dh) < 1e-6)
         return;
-    for (UIView *sv in _subviews) {
+    NSArray *subSnap = KUI_COPY(_subviews);
+    for (UIView *sv in subSnap) {
         UIViewAutoresizing m = sv.autoresizingMask;
         if (m == UIViewAutoresizingNone) continue;
         CGRect f = sv.frame;
         if (m & UIViewAutoresizingFlexibleWidth)
-            f.size.width = fmax(0.0, f.size.width + dw);
+            f.size.width = (CGFloat)kui_clamp_d((double)f.size.width + (double)dw, 0.0, 1e9, 0.0);
         else if (m & UIViewAutoresizingFlexibleLeftMargin)
             f.origin.x += dw;
         if (m & UIViewAutoresizingFlexibleHeight)
-            f.size.height = fmax(0.0, f.size.height + dh);
+            f.size.height = (CGFloat)kui_clamp_d((double)f.size.height + (double)dh, 0.0, 1e9, 0.0);
         else if (m & UIViewAutoresizingFlexibleTopMargin)
             f.origin.y += dh;
         sv.frame = f;
     }
+    KUI_RELEASE(subSnap);
 }
 
 - (CGRect)bounds { return _layer.bounds; }
 - (void)setBounds:(CGRect)bounds
 {
+    if (!isfinite((double)bounds.origin.x) || !isfinite((double)bounds.origin.y) ||
+        !isfinite((double)bounds.size.width) || !isfinite((double)bounds.size.height))
+        return;
     CGRect old = _layer.bounds;
     _layer.bounds = bounds;
     if (old.size.width != bounds.size.width || old.size.height != bounds.size.height)
         [self setNeedsLayout];
+    [self kidoMarkWindowDirty];
 }
 
 - (CGPoint)center { return _layer.position; }
-- (void)setCenter:(CGPoint)center { _layer.position = center; }
+- (void)setCenter:(CGPoint)center
+{
+    if (!isfinite((double)center.x) || !isfinite((double)center.y))
+        return;
+    _layer.position = center;
+    [self kidoMarkWindowDirty];
+}
 
 - (CGFloat)alpha { return (CGFloat)_layer.opacity; }
 - (void)setAlpha:(CGFloat)alpha
 {
-    CGFloat a = isfinite((double)alpha) ? fmin(fmax(0.0, alpha), 1.0) : 1.0;
+    CGFloat a = (CGFloat)kui_clamp_d((double)alpha, 0.0, 1.0, 1.0);
     _layer.opacity = (float)a;
+    [self kidoMarkWindowDirty];
 }
 
 - (BOOL)isHidden { return _layer.isHidden; }
-- (void)setHidden:(BOOL)hidden { _layer.hidden = hidden; }
+- (void)setHidden:(BOOL)hidden
+{
+    _layer.hidden = hidden;
+    [self kidoMarkWindowDirty];
+}
 
 - (BOOL)isOpaque { return _layer.isOpaque; }
 - (void)setOpaque:(BOOL)opaque { _layer.opaque = opaque; }
@@ -1079,7 +1203,7 @@
 {
     if (!view || view == self || [self isDescendantOfView:view])
         return;
-    KUI_HOLD(view);
+    KUI_HOLD_LOCAL(holdView, view);
     if (view->_superview)
         [view removeFromSuperview];
     NSUInteger clamped = (index < 0) ? 0u : (NSUInteger)index;
@@ -1092,7 +1216,7 @@
     [view kidoSetWindow:targetWin];
     [view didMoveToSuperview];
     [self setNeedsLayout];
-    KUI_RELEASE(view);
+    KUI_DROP_LOCAL(holdView);
 }
 
 - (void)insertSubview:(UIView *)view belowSubview:(UIView *)siblingSubview
@@ -1110,30 +1234,30 @@
 - (void)bringSubviewToFront:(UIView *)view
 {
     if (!view || view->_superview != self) return;
-    KUI_HOLD(view);
+    KUI_HOLD_LOCAL(holdView, view);
     [_subviews removeObjectIdenticalTo:view];
     [_subviews addObject:view];
     [view.layer removeFromSuperlayer];
     [_layer addSublayer:view.layer];
-    KUI_RELEASE(view);
+    KUI_DROP_LOCAL(holdView);
 }
 
 - (void)sendSubviewToBack:(UIView *)view
 {
     if (!view || view->_superview != self) return;
-    KUI_HOLD(view);
+    KUI_HOLD_LOCAL(holdView, view);
     [_subviews removeObjectIdenticalTo:view];
     [_subviews insertObject:view atIndex:0u];
     [view.layer removeFromSuperlayer];
     [_layer insertSublayer:view.layer atIndex:0u];
-    KUI_RELEASE(view);
+    KUI_DROP_LOCAL(holdView);
 }
 
 - (void)removeFromSuperview
 {
     UIView *parent = _superview;
     if (!parent) return;
-    KUI_HOLD(self);
+    KUI_HOLD_LOCAL(holdSelf, self);
     [self willMoveToSuperview:nil];
     [parent->_subviews removeObjectIdenticalTo:self];
     _superview = nil;
@@ -1141,27 +1265,38 @@
     [self kidoSetWindow:nil];
     [self didMoveToSuperview];
     [parent setNeedsLayout];
-    KUI_RELEASE(self);
+    KUI_DROP_LOCAL(holdSelf);
 }
 
 - (BOOL)isDescendantOfView:(UIView *)view
 {
     UIView *cur = self;
-    while (cur) {
+    uint32_t depth = 0u;
+    while (cur && depth < kUiMaxTreeDepth) {
         if (cur == view) return YES;
         cur = cur->_superview;
+        depth++;
     }
     return NO;
 }
 
+- (UIView *)kuiViewWithTag:(NSInteger)tag depth:(uint32_t)depth
+{
+    if (depth >= kUiMaxTreeDepth) return nil;
+    if (_tag == tag) return self;
+    NSArray *subSnap = KUI_COPY(_subviews);
+    UIView *found = nil;
+    for (UIView *sv in subSnap) {
+        found = [sv kuiViewWithTag:tag depth:depth + 1u];
+        if (found) break;
+    }
+    KUI_RELEASE(subSnap);
+    return found;
+}
+
 - (UIView *)viewWithTag:(NSInteger)tag
 {
-    if (_tag == tag) return self;
-    for (UIView *sv in _subviews) {
-        UIView *found = [sv viewWithTag:tag];
-        if (found) return found;
-    }
-    return nil;
+    return [self kuiViewWithTag:tag depth:0u];
 }
 
 - (void)willMoveToSuperview:(UIView *)newSuperview { (void)newSuperview; }
@@ -1173,10 +1308,12 @@
 {
     _needsLayout = YES;
     [_layer setNeedsLayout];
+    [self kidoMarkWindowDirty];
 }
 
-- (void)layoutIfNeeded
+- (void)kuiLayoutIfNeededDepth:(uint32_t)depth
 {
+    if (depth >= kUiMaxTreeDepth) return;
     if (_needsLayout) {
         _needsLayout = NO;
         if (_viewController)
@@ -1187,8 +1324,13 @@
     }
     NSArray *snap = KUI_COPY(_subviews);
     for (UIView *sv in snap)
-        [sv layoutIfNeeded];
+        [sv kuiLayoutIfNeededDepth:depth + 1u];
     KUI_RELEASE(snap);
+}
+
+- (void)layoutIfNeeded
+{
+    [self kuiLayoutIfNeededDepth:0u];
 }
 
 - (void)layoutSubviews {}
@@ -1196,6 +1338,7 @@
 - (void)setNeedsDisplay
 {
     [_layer setNeedsDisplay];
+    [self kidoMarkWindowDirty];
 }
 
 - (void)setNeedsDisplayInRect:(CGRect)rect
@@ -1222,12 +1365,14 @@
 {
     CGPoint pt = KUI_POINT_ZERO;
     UIView *cur = self;
-    while (cur && ![cur isKindOfClass:[UIWindow class]]) {
+    uint32_t depth = 0u;
+    while (cur && ![cur isKindOfClass:[UIWindow class]] && depth < kUiMaxTreeDepth) {
         CGRect f = cur.frame;
         CGRect b = cur.bounds;
         pt.x += f.origin.x - b.origin.x;
         pt.y += f.origin.y - b.origin.y;
         cur = cur->_superview;
+        depth++;
     }
     return pt;
 }
@@ -1244,8 +1389,10 @@
 
 - (CGPoint)convertPoint:(CGPoint)point fromView:(UIView *)view
 {
-    if (!view)
-        return [self convertPoint:point fromView:_window];
+    if (!view) {
+        CGPoint o = [self kuiOriginInWindow];
+        return CGPointMake(point.x - o.x, point.y - o.y);
+    }
     return [view convertPoint:point toView:self];
 }
 
@@ -1269,20 +1416,32 @@
             point.y >= b.origin.y && point.y <= b.origin.y + b.size.height);
 }
 
-- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
+- (UIView *)kuiHitTest:(CGPoint)point withEvent:(UIEvent *)event depth:(uint32_t)depth
 {
+    if (depth >= kUiMaxTreeDepth)
+        return nil;
     if (self.isHidden || !self.isUserInteractionEnabled || self.alpha < 0.01)
         return nil;
     if (![self pointInside:point withEvent:event])
         return nil;
-    for (NSInteger i = (NSInteger)_subviews.count - 1; i >= 0; i--) {
-        UIView *sv = _subviews[(NSUInteger)i];
+    NSArray *subSnap = KUI_COPY(_subviews);
+    UIView *result = self;
+    for (NSInteger i = (NSInteger)subSnap.count - 1; i >= 0; i--) {
+        UIView *sv = subSnap[(NSUInteger)i];
         CGPoint subPt = [self convertPoint:point toView:sv];
-        UIView *hit = [sv hitTest:subPt withEvent:event];
-        if (hit)
-            return hit;
+        UIView *hit = [sv kuiHitTest:subPt withEvent:event depth:depth + 1u];
+        if (hit) {
+            result = hit;
+            break;
+        }
     }
-    return self;
+    KUI_RELEASE(subSnap);
+    return result;
+}
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
+{
+    return [self kuiHitTest:point withEvent:event depth:0u];
 }
 
 - (NSArray *)gestureRecognizers
@@ -1293,11 +1452,15 @@
 
 - (void)setGestureRecognizers:(NSArray *)gestureRecognizers
 {
-    for (UIGestureRecognizer *gr in _gestureRecognizers)
+    NSArray *oldSnap = KUI_COPY(_gestureRecognizers);
+    for (UIGestureRecognizer *gr in oldSnap)
         [gr kidoSetView:nil];
+    KUI_RELEASE(oldSnap);
     [_gestureRecognizers removeAllObjects];
-    for (UIGestureRecognizer *gr in gestureRecognizers)
+    NSArray *inSnap = KUI_COPY(gestureRecognizers);
+    for (UIGestureRecognizer *gr in inSnap)
         [self addGestureRecognizer:gr];
+    KUI_RELEASE(inSnap);
 }
 
 - (void)addGestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
@@ -1305,6 +1468,9 @@
     if (!gestureRecognizer) return;
     if ([_gestureRecognizers indexOfObjectIdenticalTo:gestureRecognizer] != NSNotFound)
         return;
+    UIView *prevView = gestureRecognizer.view;
+    if (prevView && prevView != self)
+        [prevView removeGestureRecognizer:gestureRecognizer];
     [_gestureRecognizers addObject:gestureRecognizer];
     [gestureRecognizer kidoSetView:self];
 }
@@ -1347,11 +1513,11 @@
     if (!interaction) return;
     if ([_interactions indexOfObjectIdenticalTo:interaction] == NSNotFound)
         return;
-    KUI_HOLD(interaction);
+    KUI_HOLD_LOCAL(holdInter, interaction);
     [interaction willMoveToView:nil];
     [_interactions removeObjectIdenticalTo:interaction];
     [interaction didMoveToView:nil];
-    KUI_RELEASE(interaction);
+    KUI_DROP_LOCAL(holdInter);
 }
 
 - (NSArray *)preferredFocusEnvironments { return [NSArray array]; }
@@ -1379,21 +1545,30 @@
     if (actionsWithoutAnimation) actionsWithoutAnimation();
 }
 
-- (CAIOSurfaceLayer *)kidoFindIOSurfaceLayer
+- (CAIOSurfaceLayer *)kidoFindIOSurfaceLayerDepth:(uint32_t)depth
 {
-    if (self.isHidden) return nil;
-    for (NSInteger i = (NSInteger)_subviews.count - 1; i >= 0; i--) {
-        CAIOSurfaceLayer *found = [_subviews[(NSUInteger)i] kidoFindIOSurfaceLayer];
-        if (found) return found;
+    if (depth >= kUiMaxTreeDepth || self.isHidden) return nil;
+    NSArray *subSnap = KUI_COPY(_subviews);
+    CAIOSurfaceLayer *found = nil;
+    for (NSInteger i = (NSInteger)subSnap.count - 1; i >= 0; i--) {
+        found = [subSnap[(NSUInteger)i] kidoFindIOSurfaceLayerDepth:depth + 1u];
+        if (found) break;
     }
+    KUI_RELEASE(subSnap);
+    if (found) return found;
     if ([_layer isKindOfClass:[CAIOSurfaceLayer class]])
         return (CAIOSurfaceLayer *)_layer;
     return nil;
 }
 
-- (void)kidoRenderIntoCGContext:(CGContextRef)ctx
+- (CAIOSurfaceLayer *)kidoFindIOSurfaceLayer
 {
-    if (!ctx || self.isHidden || self.alpha < 0.01) return;
+    return [self kidoFindIOSurfaceLayerDepth:0u];
+}
+
+- (void)kidoRenderIntoCGContext:(CGContextRef)ctx depth:(uint32_t)depth
+{
+    if (!ctx || depth >= kUiMaxTreeDepth || self.isHidden || self.alpha < 0.01) return;
     const kido_ui_cg_vtable_t *cg = kui_cg();
     if (cg->ctxSaveGState) cg->ctxSaveGState(ctx);
     CGRect b = self.bounds;
@@ -1406,16 +1581,26 @@
         }
     }
     UIGraphicsPushContext(ctx);
-    [self drawRect:b];
-    UIGraphicsPopContext();
-    for (UIView *sv in _subviews) {
+    @try {
+        [self drawRect:b];
+    } @finally {
+        UIGraphicsPopContext();
+    }
+    NSArray *subSnap = KUI_COPY(_subviews);
+    for (UIView *sv in subSnap) {
         if (cg->ctxSaveGState) cg->ctxSaveGState(ctx);
         CGRect f = sv.frame;
         if (cg->ctxTranslateCTM) cg->ctxTranslateCTM(ctx, f.origin.x, f.origin.y);
-        [sv kidoRenderIntoCGContext:ctx];
+        [sv kidoRenderIntoCGContext:ctx depth:depth + 1u];
         if (cg->ctxRestoreGState) cg->ctxRestoreGState(ctx);
     }
+    KUI_RELEASE(subSnap);
     if (cg->ctxRestoreGState) cg->ctxRestoreGState(ctx);
+}
+
+- (void)kidoRenderIntoCGContext:(CGContextRef)ctx
+{
+    [self kidoRenderIntoCGContext:ctx depth:0u];
 }
 
 @end
@@ -1588,24 +1773,51 @@
     [_actions addObject:a];
 }
 
-- (void)sendActionsForControlEvents:(UIControlEvents)controlEvents
+static NSUInteger kui_sel_arg_count(SEL sel)
+{
+    const char *name = sel ? sel_getName(sel) : NULL;
+    if (!name) return 0u;
+    NSUInteger n = 0u;
+    for (const char *p = name; *p != '\0'; p++) {
+        if (*p == ':') n++;
+    }
+    return n;
+}
+
+- (void)kidoSendActionsForControlEvents:(UIControlEvents)controlEvents withEvent:(UIEvent *)event
 {
     if (!_enabled) return;
+    KUI_HOLD_LOCAL(holdSelf, self);
     NSArray *snap = KUI_COPY(_actions);
     for (KidoUIButtonAction *a in snap) {
         if ((a.events & controlEvents) != 0u && a.action) {
             id tgt = a.target ?: [self targetForAction:a.action withSender:self];
-            if (tgt && [tgt respondsToSelector:a.action])
-                ((void (*)(id, SEL, id))objc_msgSend)(tgt, a.action, self);
+            if (tgt && [tgt respondsToSelector:a.action]) {
+                NSUInteger argc = kui_sel_arg_count(a.action);
+                if (argc >= 2u) {
+                    ((void (*)(id, SEL, id, id))objc_msgSend)(tgt, a.action, self, event);
+                } else if (argc == 1u) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(tgt, a.action, self);
+                } else {
+                    ((void (*)(id, SEL))objc_msgSend)(tgt, a.action);
+                }
+            }
         }
     }
     KUI_RELEASE(snap);
+    KUI_DROP_LOCAL(holdSelf);
+}
+
+- (void)sendActionsForControlEvents:(UIControlEvents)controlEvents
+{
+    [self kidoSendActionsForControlEvents:controlEvents withEvent:nil];
 }
 
 - (void)touchesEnded:(NSSet *)touches withEvent:(UIEvent *)event
 {
-    (void)touches; (void)event;
-    [self sendActionsForControlEvents:(UIControlEventTouchUpInside | UIControlEventPrimaryActionTriggered)];
+    (void)touches;
+    [self kidoSendActionsForControlEvents:(UIControlEventTouchUpInside | UIControlEventPrimaryActionTriggered)
+                                 withEvent:event];
 }
 
 @end
@@ -1793,11 +2005,16 @@
 
 - (void)dealloc
 {
-    for (UIViewController *child in _childViewControllers)
-        child->_parentViewController = nil;
-    if (_presentedViewController)
+    NSArray *childSnap = KUI_COPY(_childViewControllers);
+    for (UIViewController *child in childSnap) {
+        if (child->_parentViewController == self)
+            child->_parentViewController = nil;
+    }
+    KUI_RELEASE(childSnap);
+    if (_presentedViewController && _presentedViewController->_presentingViewController == self)
         _presentedViewController->_presentingViewController = nil;
-    [_view kidoSetNextResponderController:nil];
+    if (_view && [_view kidoNextResponderController] == self)
+        [_view kidoSetNextResponderController:nil];
     KUI_RELEASE(_view);
     KUI_RELEASE(_title);
     KUI_RELEASE(_childViewControllers);
@@ -1843,7 +2060,8 @@
 - (void)setView:(UIView *)view
 {
     if (_view == view) return;
-    [_view kidoSetNextResponderController:nil];
+    if (_view && [_view kidoNextResponderController] == self)
+        [_view kidoSetNextResponderController:nil];
     UIView *old = _view;
     _view = KUI_RETAIN(view);
     [_view kidoSetNextResponderController:self];
@@ -1869,23 +2087,55 @@
     return KUI_AUTORELEASE(snap);
 }
 
+- (BOOL)kuiHasAncestorController:(UIViewController *)candidate
+{
+    UIViewController *cur = self;
+    uint32_t depth = 0u;
+    while (cur && depth < kUiMaxTreeDepth) {
+        if (cur == candidate) return YES;
+        cur = cur->_parentViewController;
+        depth++;
+    }
+    return NO;
+}
+
+- (BOOL)kuiHasPresentingAncestor:(UIViewController *)candidate
+{
+    UIViewController *cur = self;
+    uint32_t depth = 0u;
+    while (cur && depth < kUiMaxTreeDepth) {
+        if (cur == candidate) return YES;
+        cur = cur->_presentingViewController;
+        depth++;
+    }
+    return NO;
+}
+
 - (void)addChildViewController:(UIViewController *)childController
 {
     if (!childController || childController == self) return;
+    if ([_childViewControllers indexOfObjectIdenticalTo:childController] != NSNotFound)
+        return;
+    if ([self kuiHasAncestorController:childController])
+        return;
+    KUI_HOLD_LOCAL(holdChild, childController);
+    if (childController->_parentViewController)
+        [childController removeFromParentViewController];
     [childController willMoveToParentViewController:self];
     [_childViewControllers addObject:childController];
     childController->_parentViewController = self;
+    KUI_DROP_LOCAL(holdChild);
 }
 
 - (void)removeFromParentViewController
 {
     UIViewController *parent = _parentViewController;
     if (!parent) return;
-    KUI_HOLD(self);
+    KUI_HOLD_LOCAL(holdSelf, self);
     [parent->_childViewControllers removeObjectIdenticalTo:self];
     _parentViewController = nil;
     [self didMoveToParentViewController:nil];
-    KUI_RELEASE(self);
+    KUI_DROP_LOCAL(holdSelf);
 }
 
 - (void)willMoveToParentViewController:(UIViewController *)parent { (void)parent; }
@@ -1896,9 +2146,13 @@
                    completion:(void (^)(void))completion
 {
     if (!viewControllerToPresent || viewControllerToPresent == self) return;
+    if (viewControllerToPresent->_presentingViewController != nil) return;
+    if ([self kuiHasPresentingAncestor:viewControllerToPresent]) return;
     if (_presentedViewController)
         [self dismissViewControllerAnimated:NO completion:nil];
+    UIViewController *old = _presentedViewController;
     _presentedViewController = KUI_RETAIN(viewControllerToPresent);
+    KUI_RELEASE(old);
     viewControllerToPresent->_presentingViewController = self;
     UIView *pv = viewControllerToPresent.view;
     [viewControllerToPresent viewWillAppear:flag];
@@ -1921,15 +2175,15 @@
         if (completion) completion();
         return;
     }
-    KUI_HOLD(presented);
+    KUI_HOLD_LOCAL(holdPres, presented);
     [presented viewWillDisappear:flag];
     if (presented.isViewLoaded)
         [presented.view removeFromSuperview];
     presented->_presentingViewController = nil;
-    KUI_RELEASE(_presentedViewController);
     _presentedViewController = nil;
-    [presented viewDidDisappear:flag];
     KUI_RELEASE(presented);
+    [presented viewDidDisappear:flag];
+    KUI_DROP_LOCAL(holdPres);
     if (completion) completion();
 }
 

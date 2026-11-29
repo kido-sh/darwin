@@ -51,10 +51,14 @@ private final class _JustSubscription<S: Subscriber>: Subscription where S.Failu
   }
 
   func cancel() {
-    _lock.withLock {
+    let dropped: (S?, S.Input?) = _lock.withLock {
+      let ds = _downstream
+      let val = _value
       _downstream = nil
       _value = nil
+      return (ds, val)
     }
+    _ = dropped
   }
 }
 
@@ -102,49 +106,148 @@ public struct Fail<Output, Failure: Error>: Publisher {
   }
 }
 
+private final class _FutureConduit<Output, Failure: Error>: Subscription {
+  let combineIdentifier = CombineIdentifier()
+  private let _lock = _CombineLock()
+  private var _downstream: AnySubscriber<Output, Failure>?
+  private var _demand: Subscribers.Demand = .none
+  private var _pendingResult: Result<Output, Failure>?
+  private var _onCancel: ((CombineIdentifier) -> Void)?
+
+  init<S: Subscriber>(
+    downstream: S,
+    onCancel: @escaping (CombineIdentifier) -> Void
+  ) where S.Input == Output, S.Failure == Failure {
+    self._downstream = AnySubscriber(downstream)
+    self._onCancel = onCancel
+  }
+
+  func request(_ demand: Subscribers.Demand) {
+    guard demand > 0 else { return }
+    let toDeliver: (AnySubscriber<Output, Failure>, Result<Output, Failure>, ((CombineIdentifier) -> Void)?)? = _lock.withLock {
+      guard let ds = _downstream else { return nil }
+      _demand += demand
+      if let res = _pendingResult {
+        _downstream = nil
+        _pendingResult = nil
+        let cb = _onCancel
+        _onCancel = nil
+        return (ds, res, cb)
+      }
+      return nil
+    }
+    if let (ds, res, cb) = toDeliver {
+      _ = cb
+      switch res {
+      case .success(let val):
+        _ = ds.receive(val)
+        ds.receive(completion: .finished)
+      case .failure(let err):
+        ds.receive(completion: .failure(err))
+      }
+    }
+  }
+
+  func fulfill(_ result: Result<Output, Failure>) {
+    let toDeliver: (AnySubscriber<Output, Failure>, Result<Output, Failure>, ((CombineIdentifier) -> Void)?)? = _lock.withLock {
+      guard let ds = _downstream else { return nil }
+      switch result {
+      case .failure:
+        _downstream = nil
+        _pendingResult = nil
+        let cb = _onCancel
+        _onCancel = nil
+        return (ds, result, cb)
+      case .success:
+        if _demand > 0 {
+          _downstream = nil
+          _pendingResult = nil
+          let cb = _onCancel
+          _onCancel = nil
+          return (ds, result, cb)
+        }
+        _pendingResult = result
+        return nil
+      }
+    }
+    if let (ds, res, cb) = toDeliver {
+      _ = cb
+      switch res {
+      case .success(let val):
+        _ = ds.receive(val)
+        ds.receive(completion: .finished)
+      case .failure(let err):
+        ds.receive(completion: .failure(err))
+      }
+    }
+  }
+
+  func cancel() {
+    let dropped: (AnySubscriber<Output, Failure>?, Result<Output, Failure>?, ((CombineIdentifier) -> Void)?) = _lock.withLock {
+      let ds = _downstream
+      let res = _pendingResult
+      let cb = _onCancel
+      _downstream = nil
+      _pendingResult = nil
+      _onCancel = nil
+      return (ds, res, cb)
+    }
+    _ = dropped.0
+    _ = dropped.1
+    dropped.2?(combineIdentifier)
+  }
+}
+
 public final class Future<Output, Failure: Error>: Publisher {
   public typealias Promise = (Result<Output, Failure>) -> Void
 
   private let _lock = _CombineLock()
   private var _result: Result<Output, Failure>?
-  private var _conduits: [CombineIdentifier: _SubjectConduit<Output, Failure>] = [:]
+  private var _conduits: [CombineIdentifier: _FutureConduit<Output, Failure>] = [:]
 
   public init(_ attemptToFulfill: @escaping (@escaping Promise) -> Void) {
-    attemptToFulfill { [weak self] result in
-      self?._fulfill(result)
+    /* Retain Future until the promise is fulfilled once (matches Apple Combine). */
+    var retained: Future<Output, Failure>? = self
+    let guardLock = _CombineLock()
+    attemptToFulfill { result in
+      let target: Future<Output, Failure>? = guardLock.withLock {
+        let cur = retained
+        retained = nil
+        return cur
+      }
+      target?._fulfill(result)
     }
   }
 
   private func _fulfill(_ result: Result<Output, Failure>) {
-    let conduits: [_SubjectConduit<Output, Failure>] = _lock.withLock {
+    let conduits: [_FutureConduit<Output, Failure>] = _lock.withLock {
       if _result != nil { return [] }
       _result = result
       let list = Array(_conduits.values)
       _conduits.removeAll()
       return list
     }
-    switch result {
-    case .success(let val):
-      for c in conduits {
-        c.deliver(val)
-        c.deliver(completion: .finished)
-      }
-    case .failure(let err):
-      for c in conduits {
-        c.deliver(completion: .failure(err))
-      }
+    for c in conduits {
+      c.fulfill(result)
     }
+  }
+
+  private func _removeConduit(_ cid: CombineIdentifier) {
+    let removed = _lock.withLock {
+      _conduits.removeValue(forKey: cid)
+    }
+    _ = removed
   }
 
   public func receive<S: Subscriber>(subscriber: S)
     where S.Input == Output, S.Failure == Failure
   {
-    let (ready, conduit): (Result<Output, Failure>?, _SubjectConduit<Output, Failure>?) = _lock.withLock {
+    let (ready, conduit): (Result<Output, Failure>?, _FutureConduit<Output, Failure>?) = _lock.withLock {
       if let res = _result {
         return (res, nil)
       }
-      let c = _SubjectConduit(downstream: subscriber) { [weak self] cid in
-        self?._lock.withLock { _ = self?._conduits.removeValue(forKey: cid) }
+      let c = _FutureConduit(downstream: subscriber) { [weak self] cid in
+        self?._removeConduit(cid)
       }
       _conduits[c.combineIdentifier] = c
       return (nil, c)
@@ -190,10 +293,14 @@ private final class _FutureSuccessSub<S: Subscriber>: Subscription {
   }
 
   func cancel() {
-    _lock.withLock {
+    let dropped: (S?, S.Input?) = _lock.withLock {
+      let ds = _downstream
+      let val = _value
       _downstream = nil
       _value = nil
+      return (ds, val)
     }
+    _ = dropped
   }
 }
 
@@ -293,9 +400,12 @@ private final class _SequenceSubscription<Elements: Swift.Sequence, S: Subscribe
   }
 
   func cancel() {
-    _lock.withLock {
+    let dropped: S? = _lock.withLock {
+      let d = _downstream
       _downstream = nil
+      return d
     }
+    _ = dropped
   }
 }
 
@@ -547,6 +657,7 @@ private final class _DropSubscriber<Downstream: Subscriber>: Subscriber, Subscri
   private var _downstream: Downstream?
   private var _upstream: Subscription?
   private var _remaining: Int
+  private var _dropRequested = false
 
   init(downstream: Downstream, count: Int) {
     self._downstream = downstream
@@ -567,10 +678,14 @@ private final class _DropSubscriber<Downstream: Subscriber>: Subscriber, Subscri
   }
 
   func request(_ demand: Subscribers.Demand) {
+    guard demand > 0 else { return }
     let (up, extra): (Subscription?, Int) = _lock.withLock {
       guard let u = _upstream else { return (nil, 0) }
-      let dropAmt = _remaining
-      return (u, dropAmt)
+      if !_dropRequested {
+        _dropRequested = true
+        return (u, _remaining)
+      }
+      return (u, 0)
     }
     if let u = up {
       if demand == .unlimited {
@@ -594,23 +709,27 @@ private final class _DropSubscriber<Downstream: Subscriber>: Subscriber, Subscri
   }
 
   func receive(completion: Subscribers.Completion<Failure>) {
-    let ds: Downstream? = _lock.withLock {
+    let dropped: (Downstream?, Subscription?) = _lock.withLock {
       let d = _downstream
+      let u = _upstream
       _downstream = nil
       _upstream = nil
-      return d
+      return (d, u)
     }
-    ds?.receive(completion: completion)
+    _ = dropped.1
+    dropped.0?.receive(completion: completion)
   }
 
   func cancel() {
-    let up: Subscription? = _lock.withLock {
+    let dropped: (Subscription?, Downstream?) = _lock.withLock {
       let u = _upstream
+      let d = _downstream
       _upstream = nil
       _downstream = nil
-      return u
+      return (u, d)
     }
-    up?.cancel()
+    dropped.0?.cancel()
+    _ = dropped.1
   }
 }
 
@@ -671,7 +790,12 @@ private final class _RemoveDuplicatesSubscriber<Downstream: Subscriber>: Subscri
     if let p = prev, _predicate(p, input) {
       return .max(1)
     }
-    _lock.withLock { _last = input }
+    let oldLast: Input? = _lock.withLock {
+      let old = _last
+      _last = input
+      return old
+    }
+    _ = oldLast
     return _downstream.receive(input)
   }
 
@@ -794,25 +918,31 @@ private final class _ConcatenateInner<Suffix: Publisher, Downstream: Subscriber>
   private func _receiveComp(_ completion: Subscribers.Completion<Downstream.Failure>, isSuffix: Bool) {
     switch completion {
     case .failure:
-      let ds: Downstream? = _lock.withLock {
-        if _cancelled { return nil }
+      let dropped: (Downstream?, Subscription?, Suffix?) = _lock.withLock {
+        if _cancelled { return (nil, nil, nil) }
         _cancelled = true
         let d = _downstream
+        let a = _activeSub
+        let s = _suffix
         _downstream = nil
         _activeSub = nil
         _suffix = nil
-        return d
+        return (d, a, s)
       }
-      ds?.receive(completion: completion)
+      _ = dropped.1
+      _ = dropped.2
+      dropped.0?.receive(completion: completion)
     case .finished:
       if !isSuffix {
-        let suf: Suffix? = _lock.withLock {
-          if _cancelled { return nil }
+        let (suf, oldActive): (Suffix?, Subscription?) = _lock.withLock {
+          if _cancelled { return (nil, nil) }
+          let a = _activeSub
           _activeSub = nil
           let s = _suffix
           _suffix = nil
-          return s
+          return (s, a)
         }
+        _ = oldActive
         if let s = suf {
           let sub = AnySubscriber<Downstream.Input, Downstream.Failure>(
             receiveSubscription: { [weak self] sub in self?._receiveSub(sub, isSuffix: true) },
@@ -823,15 +953,17 @@ private final class _ConcatenateInner<Suffix: Publisher, Downstream: Subscriber>
           return
         }
       }
-      let ds: Downstream? = _lock.withLock {
-        if _cancelled { return nil }
+      let dropped: (Downstream?, Subscription?) = _lock.withLock {
+        if _cancelled { return (nil, nil) }
         _cancelled = true
         let d = _downstream
+        let a = _activeSub
         _downstream = nil
         _activeSub = nil
-        return d
+        return (d, a)
       }
-      ds?.receive(completion: .finished)
+      _ = dropped.1
+      dropped.0?.receive(completion: .finished)
     }
   }
 
@@ -846,15 +978,19 @@ private final class _ConcatenateInner<Suffix: Publisher, Downstream: Subscriber>
   }
 
   func cancel() {
-    let sub: Subscription? = _lock.withLock {
+    let dropped: (Subscription?, Downstream?, Suffix?) = _lock.withLock {
       _cancelled = true
       let s = _activeSub
+      let d = _downstream
+      let suf = _suffix
       _activeSub = nil
       _downstream = nil
       _suffix = nil
-      return s
+      return (s, d, suf)
     }
-    sub?.cancel()
+    dropped.0?.cancel()
+    _ = dropped.1
+    _ = dropped.2
   }
 }
 
@@ -965,32 +1101,34 @@ private final class _MergeCoordinator<Output, Failure: Error, Downstream: Subscr
   private func _receiveComp(_ completion: Subscribers.Completion<Failure>, index: Int) {
     switch completion {
     case .failure(let err):
-      let (ds, subs): (Downstream?, [Subscription]) = _lock.withLock {
-        if _cancelled { return (nil, []) }
+      let dropped: (Downstream?, [Subscription], Subscription?) = _lock.withLock {
+        if _cancelled { return (nil, [], nil) }
         _cancelled = true
         let d = _downstream
         _downstream = nil
-        _subscriptions.removeValue(forKey: index)
+        let cur = _subscriptions.removeValue(forKey: index)
         let list = Array(_subscriptions.values)
         _subscriptions.removeAll()
-        return (d, list)
+        return (d, list, cur)
       }
-      for s in subs { s.cancel() }
-      ds?.receive(completion: .failure(err))
+      _ = dropped.2
+      for s in dropped.1 { s.cancel() }
+      dropped.0?.receive(completion: .failure(err))
     case .finished:
-      let ds: Downstream? = _lock.withLock {
-        if _cancelled { return nil }
-        _subscriptions.removeValue(forKey: index)
+      let dropped: (Downstream?, Subscription?) = _lock.withLock {
+        if _cancelled { return (nil, nil) }
+        let cur = _subscriptions.removeValue(forKey: index)
         _remaining -= 1
         if _remaining <= 0 {
           _cancelled = true
           let d = _downstream
           _downstream = nil
-          return d
+          return (d, cur)
         }
-        return nil
+        return (nil, cur)
       }
-      ds?.receive(completion: .finished)
+      _ = dropped.1
+      dropped.0?.receive(completion: .finished)
     }
   }
 
@@ -1007,16 +1145,18 @@ private final class _MergeCoordinator<Output, Failure: Error, Downstream: Subscr
   }
 
   func cancel() {
-    let subs: [Subscription] = _lock.withLock {
+    let dropped: ([Subscription], Downstream?) = _lock.withLock {
       _cancelled = true
+      let d = _downstream
       _downstream = nil
       let list = Array(_subscriptions.values)
       _subscriptions.removeAll()
-      return list
+      return (list, d)
     }
-    for s in subs {
+    for s in dropped.0 {
       s.cancel()
     }
+    _ = dropped.1
   }
 }
 
@@ -1299,6 +1439,7 @@ private final class _CombineLatest2Inner<A, B, Failure: Error, Downstream: Subsc
   private var _finishedA = false
   private var _finishedB = false
   private var _demand: Subscribers.Demand = .none
+  private var _pendingEmit = false
   private var _cancelled = false
 
   init(downstream: Downstream) {
@@ -1334,13 +1475,21 @@ private final class _CombineLatest2Inner<A, B, Failure: Error, Downstream: Subsc
   }
 
   private func _recvA(_ v: A) -> Subscribers.Demand {
+    var oldA: A?
     let out: (Downstream, A, B)? = _lock.withLock {
       guard !_cancelled, let ds = _downstream else { return nil }
+      oldA = _valA
       _valA = v
-      guard let b = _valB, _demand > 0 else { return nil }
-      _demand -= 1
-      return (ds, v, b)
+      guard let b = _valB else { return nil }
+      if _demand > 0 {
+        _demand -= 1
+        _pendingEmit = false
+        return (ds, v, b)
+      }
+      _pendingEmit = true
+      return nil
     }
+    _ = oldA
     if let (ds, a, b) = out {
       let more = ds.receive((a, b))
       if more > 0 { _lock.withLock { if !_cancelled { _demand += more } } }
@@ -1349,13 +1498,21 @@ private final class _CombineLatest2Inner<A, B, Failure: Error, Downstream: Subsc
   }
 
   private func _recvB(_ v: B) -> Subscribers.Demand {
+    var oldB: B?
     let out: (Downstream, A, B)? = _lock.withLock {
       guard !_cancelled, let ds = _downstream else { return nil }
+      oldB = _valB
       _valB = v
-      guard let a = _valA, _demand > 0 else { return nil }
-      _demand -= 1
-      return (ds, a, v)
+      guard let a = _valA else { return nil }
+      if _demand > 0 {
+        _demand -= 1
+        _pendingEmit = false
+        return (ds, a, v)
+      }
+      _pendingEmit = true
+      return nil
     }
+    _ = oldB
     if let (ds, a, b) = out {
       let more = ds.receive((a, b))
       if more > 0 { _lock.withLock { if !_cancelled { _demand += more } } }
@@ -1366,56 +1523,90 @@ private final class _CombineLatest2Inner<A, B, Failure: Error, Downstream: Subsc
   private func _recvComp(_ comp: Subscribers.Completion<Failure>, isA: Bool) {
     switch comp {
     case .failure(let err):
-      let (ds, subs): (Downstream?, [Subscription]) = _lock.withLock {
-        if _cancelled { return (nil, []) }
+      let dropped: (Downstream?, [Subscription], A?, B?) = _lock.withLock {
+        if _cancelled { return (nil, [], nil, nil) }
         _cancelled = true
+        _pendingEmit = false
         let d = _downstream
+        let va = _valA
+        let vb = _valB
         _downstream = nil
+        _valA = nil
+        _valB = nil
         let list = [_subA, _subB].compactMap { $0 }
         _subA = nil
         _subB = nil
-        return (d, list)
+        return (d, list, va, vb)
       }
-      for s in subs { s.cancel() }
-      ds?.receive(completion: .failure(err))
+      _ = dropped.2
+      _ = dropped.3
+      for s in dropped.1 { s.cancel() }
+      dropped.0?.receive(completion: .failure(err))
     case .finished:
-      let (ds, subs): (Downstream?, [Subscription]) = _lock.withLock {
-        if _cancelled { return (nil, []) }
+      let dropped: (Downstream?, [Subscription], A?, B?) = _lock.withLock {
+        if _cancelled { return (nil, [], nil, nil) }
         if isA { _finishedA = true } else { _finishedB = true }
         let impossible = (isA && _valA == nil) || (!isA && _valB == nil)
         if (_finishedA && _finishedB) || impossible {
           _cancelled = true
+          _pendingEmit = false
           let d = _downstream
+          let va = _valA
+          let vb = _valB
           _downstream = nil
+          _valA = nil
+          _valB = nil
           let list = [_subA, _subB].compactMap { $0 }
           _subA = nil
           _subB = nil
-          return (d, list)
+          return (d, list, va, vb)
         }
-        return (nil, [])
+        return (nil, [], nil, nil)
       }
-      for s in subs { s.cancel() }
-      ds?.receive(completion: .finished)
+      _ = dropped.2
+      _ = dropped.3
+      for s in dropped.1 { s.cancel() }
+      dropped.0?.receive(completion: .finished)
     }
   }
 
   func request(_ demand: Subscribers.Demand) {
     guard demand > 0 else { return }
-    _lock.withLock {
-      if !_cancelled { _demand += demand }
+    let emit: (Downstream, A, B)? = _lock.withLock {
+      guard !_cancelled else { return nil }
+      _demand += demand
+      if _pendingEmit, let ds = _downstream, let a = _valA, let b = _valB, _demand > 0 {
+        _demand -= 1
+        _pendingEmit = false
+        return (ds, a, b)
+      }
+      return nil
+    }
+    if let (ds, a, b) = emit {
+      let more = ds.receive((a, b))
+      if more > 0 { _lock.withLock { if !_cancelled { _demand += more } } }
     }
   }
 
   func cancel() {
-    let subs: [Subscription] = _lock.withLock {
+    let dropped: ([Subscription], Downstream?, A?, B?) = _lock.withLock {
       _cancelled = true
+      _pendingEmit = false
+      let d = _downstream
+      let va = _valA
+      let vb = _valB
       _downstream = nil
+      _valA = nil
+      _valB = nil
       let list = [_subA, _subB].compactMap { $0 }
       _subA = nil
       _subB = nil
-      return list
+      return (list, d, va, vb)
     }
-    for s in subs { s.cancel() }
+    for s in dropped.0 { s.cancel() }
+    _ = dropped.1
+    _ = dropped.2
+    _ = dropped.3
   }
 }
 
@@ -1431,6 +1622,7 @@ private final class _CombineLatest3Inner<A, B, C, Failure: Error, Downstream: Su
   private var _valC: C?
   private var _finished: [Bool] = [false, false, false]
   private var _demand: Subscribers.Demand = .none
+  private var _pendingEmit = false
   private var _cancelled = false
 
   init(downstream: Downstream) {
@@ -1469,18 +1661,27 @@ private final class _CombineLatest3Inner<A, B, C, Failure: Error, Downstream: Su
   }
 
   private func _tryEmitLocked() -> (Downstream, A, B, C)? {
-    guard !_cancelled, let ds = _downstream, let a = _valA, let b = _valB, let c = _valC, _demand > 0 else {
+    guard !_cancelled, let ds = _downstream, let a = _valA, let b = _valB, let c = _valC else {
       return nil
     }
-    _demand -= 1
-    return (ds, a, b, c)
+    if _demand > 0 {
+      _demand -= 1
+      _pendingEmit = false
+      return (ds, a, b, c)
+    }
+    _pendingEmit = true
+    return nil
   }
 
   private func _recv(a: A) -> Subscribers.Demand {
+    var oldA: A?
     let out = _lock.withLock { () -> (Downstream, A, B, C)? in
+      guard !_cancelled else { return nil }
+      oldA = _valA
       _valA = a
       return _tryEmitLocked()
     }
+    _ = oldA
     if let (ds, va, vb, vc) = out {
       let more = ds.receive((va, vb, vc))
       if more > 0 { _lock.withLock { if !_cancelled { _demand += more } } }
@@ -1489,10 +1690,14 @@ private final class _CombineLatest3Inner<A, B, C, Failure: Error, Downstream: Su
   }
 
   private func _recv(b: B) -> Subscribers.Demand {
+    var oldB: B?
     let out = _lock.withLock { () -> (Downstream, A, B, C)? in
+      guard !_cancelled else { return nil }
+      oldB = _valB
       _valB = b
       return _tryEmitLocked()
     }
+    _ = oldB
     if let (ds, va, vb, vc) = out {
       let more = ds.receive((va, vb, vc))
       if more > 0 { _lock.withLock { if !_cancelled { _demand += more } } }
@@ -1501,10 +1706,14 @@ private final class _CombineLatest3Inner<A, B, C, Failure: Error, Downstream: Su
   }
 
   private func _recv(c: C) -> Subscribers.Demand {
+    var oldC: C?
     let out = _lock.withLock { () -> (Downstream, A, B, C)? in
+      guard !_cancelled else { return nil }
+      oldC = _valC
       _valC = c
       return _tryEmitLocked()
     }
+    _ = oldC
     if let (ds, va, vb, vc) = out {
       let more = ds.receive((va, vb, vc))
       if more > 0 { _lock.withLock { if !_cancelled { _demand += more } } }
@@ -1515,51 +1724,74 @@ private final class _CombineLatest3Inner<A, B, C, Failure: Error, Downstream: Su
   private func _recvComp(_ comp: Subscribers.Completion<Failure>, idx: Int) {
     switch comp {
     case .failure(let err):
-      let (ds, list): (Downstream?, [Subscription]) = _lock.withLock {
-        if _cancelled { return (nil, []) }
+      let dropped: (Downstream?, [Subscription], A?, B?, C?) = _lock.withLock {
+        if _cancelled { return (nil, [], nil, nil, nil) }
         _cancelled = true
+        _pendingEmit = false
         let d = _downstream
-        _downstream = nil
+        let va = _valA; let vb = _valB; let vc = _valC
+        _downstream = nil; _valA = nil; _valB = nil; _valC = nil
         let l = _subs.compactMap { $0 }
         _subs = [nil, nil, nil]
-        return (d, l)
+        return (d, l, va, vb, vc)
       }
-      for s in list { s.cancel() }
-      ds?.receive(completion: .failure(err))
+      _ = dropped.2; _ = dropped.3; _ = dropped.4
+      for s in dropped.1 { s.cancel() }
+      dropped.0?.receive(completion: .failure(err))
     case .finished:
-      let (ds, list): (Downstream?, [Subscription]) = _lock.withLock {
-        if _cancelled { return (nil, []) }
+      let dropped: (Downstream?, [Subscription], A?, B?, C?) = _lock.withLock {
+        if _cancelled { return (nil, [], nil, nil, nil) }
         _finished[idx] = true
         let missing = (idx == 0 && _valA == nil) || (idx == 1 && _valB == nil) || (idx == 2 && _valC == nil)
         if (_finished[0] && _finished[1] && _finished[2]) || missing {
           _cancelled = true
+          _pendingEmit = false
           let d = _downstream
-          _downstream = nil
+          let va = _valA; let vb = _valB; let vc = _valC
+          _downstream = nil; _valA = nil; _valB = nil; _valC = nil
           let l = _subs.compactMap { $0 }
           _subs = [nil, nil, nil]
-          return (d, l)
+          return (d, l, va, vb, vc)
         }
-        return (nil, [])
+        return (nil, [], nil, nil, nil)
       }
-      for s in list { s.cancel() }
-      ds?.receive(completion: .finished)
+      _ = dropped.2; _ = dropped.3; _ = dropped.4
+      for s in dropped.1 { s.cancel() }
+      dropped.0?.receive(completion: .finished)
     }
   }
 
   func request(_ demand: Subscribers.Demand) {
     guard demand > 0 else { return }
-    _lock.withLock { if !_cancelled { _demand += demand } }
+    let emit: (Downstream, A, B, C)? = _lock.withLock {
+      guard !_cancelled else { return nil }
+      _demand += demand
+      if _pendingEmit, let ds = _downstream, let a = _valA, let b = _valB, let c = _valC, _demand > 0 {
+        _demand -= 1
+        _pendingEmit = false
+        return (ds, a, b, c)
+      }
+      return nil
+    }
+    if let (ds, va, vb, vc) = emit {
+      let more = ds.receive((va, vb, vc))
+      if more > 0 { _lock.withLock { if !_cancelled { _demand += more } } }
+    }
   }
 
   func cancel() {
-    let list: [Subscription] = _lock.withLock {
+    let dropped: ([Subscription], Downstream?, A?, B?, C?) = _lock.withLock {
       _cancelled = true
-      _downstream = nil
+      _pendingEmit = false
+      let d = _downstream
+      let va = _valA; let vb = _valB; let vc = _valC
+      _downstream = nil; _valA = nil; _valB = nil; _valC = nil
       let l = _subs.compactMap { $0 }
       _subs = [nil, nil, nil]
-      return l
+      return (l, d, va, vb, vc)
     }
-    for s in list { s.cancel() }
+    for s in dropped.0 { s.cancel() }
+    _ = dropped.1; _ = dropped.2; _ = dropped.3; _ = dropped.4
   }
 }
 
@@ -1740,6 +1972,11 @@ extension Publishers {
   }
 }
 
+private enum _RxOnEvent<Input, Failure: Error> {
+  case value(Input)
+  case completion(Subscribers.Completion<Failure>)
+}
+
 private final class _ReceiveOnInner<Downstream: Subscriber, Context: Scheduler>: Subscriber, Subscription {
   typealias Input = Downstream.Input
   typealias Failure = Downstream.Failure
@@ -1749,6 +1986,9 @@ private final class _ReceiveOnInner<Downstream: Subscriber, Context: Scheduler>:
   private var _upstream: Subscription?
   private let _scheduler: Context
   private let _options: Context.SchedulerOptions?
+  private var _events: [_RxOnEvent<Input, Failure>?] = []
+  private var _head: Int = 0
+  private var _draining = false
   private var _cancelled = false
 
   init(downstream: Downstream, scheduler: Context, options: Context.SchedulerOptions?) {
@@ -1775,46 +2015,101 @@ private final class _ReceiveOnInner<Downstream: Subscriber, Context: Scheduler>:
     up?.request(demand)
   }
 
-  func receive(_ input: Input) -> Subscribers.Demand {
-    _scheduler.schedule(options: _options) { [weak self] in
-      guard let self = self else { return }
-      let ds: Downstream? = self._lock.withLock {
-        return self._cancelled ? nil : self._downstream
-      }
-      guard let d = ds else { return }
-      let more = d.receive(input)
-      if more > 0 {
-        let up = self._lock.withLock { self._upstream }
-        up?.request(more)
+  private func _enqueue(_ ev: _RxOnEvent<Input, Failure>) {
+    let shouldSchedule: Bool = _lock.withLock {
+      if _cancelled { return false }
+      _events.append(ev)
+      if _draining { return false }
+      _draining = true
+      return true
+    }
+    if shouldSchedule {
+      _scheduler.schedule(options: _options) { [weak self] in
+        self?._drainLoop()
       }
     }
+  }
+
+  private func _drainLoop() {
+    while true {
+      let step: (Downstream?, _RxOnEvent<Input, Failure>?, Subscription?, [_RxOnEvent<Input, Failure>?]) = _lock.withLock {
+        if _cancelled || _head >= _events.count {
+          _draining = false
+          if _head >= _events.count && !_events.isEmpty {
+            let old = _events
+            _events = []
+            _head = 0
+            return (nil, nil, nil, old)
+          }
+          return (nil, nil, nil, [])
+        }
+        let ev = _events[_head]
+        _events[_head] = nil
+        _head += 1
+        if _head >= _events.count {
+          _events.removeAll(keepingCapacity: true)
+          _head = 0
+        }
+        guard let item = ev else { return (nil, nil, nil, []) }
+        switch item {
+        case .value:
+          return (_downstream, item, nil, [])
+        case .completion:
+          _cancelled = true
+          _draining = false
+          let d = _downstream
+          let u = _upstream
+          let rest = _events
+          _downstream = nil
+          _upstream = nil
+          _events = []
+          _head = 0
+          return (d, item, u, rest)
+        }
+      }
+      _ = step.2
+      _ = step.3
+      guard let ev = step.1 else { return }
+      switch ev {
+      case .value(let input):
+        if let d = step.0 {
+          let more = d.receive(input)
+          if more > 0 {
+            let up = _lock.withLock { _upstream }
+            up?.request(more)
+          }
+        }
+      case .completion(let comp):
+        step.0?.receive(completion: comp)
+        return
+      }
+    }
+  }
+
+  func receive(_ input: Input) -> Subscribers.Demand {
+    _enqueue(.value(input))
     return .none
   }
 
   func receive(completion: Subscribers.Completion<Failure>) {
-    _scheduler.schedule(options: _options) { [weak self] in
-      guard let self = self else { return }
-      let ds: Downstream? = self._lock.withLock {
-        if self._cancelled { return nil }
-        self._cancelled = true
-        let d = self._downstream
-        self._downstream = nil
-        self._upstream = nil
-        return d
-      }
-      ds?.receive(completion: completion)
-    }
+    _enqueue(.completion(completion))
   }
 
   func cancel() {
-    let up: Subscription? = _lock.withLock {
+    let dropped: (Subscription?, Downstream?, [_RxOnEvent<Input, Failure>?]) = _lock.withLock {
       _cancelled = true
       let u = _upstream
+      let d = _downstream
+      let evs = _events
       _upstream = nil
       _downstream = nil
-      return u
+      _events = []
+      _head = 0
+      return (u, d, evs)
     }
-    up?.cancel()
+    dropped.0?.cancel()
+    _ = dropped.1
+    _ = dropped.2
   }
 }
 
@@ -1874,15 +2169,20 @@ private final class _SubscribeOnInner<Upstream: Publisher, Downstream: Subscribe
   }
 
   private func _onComp(_ c: Subscribers.Completion<Upstream.Failure>) {
-    let ds: Downstream? = _lock.withLock {
-      if _cancelled { return nil }
+    let dropped: (Downstream?, Subscription?, Upstream?) = _lock.withLock {
+      if _cancelled { return (nil, nil, nil) }
       _cancelled = true
       let d = _downstream
+      let u = _upstreamSub
+      let p = _upstreamPub
       _downstream = nil
       _upstreamSub = nil
-      return d
+      _upstreamPub = nil
+      return (d, u, p)
     }
-    ds?.receive(completion: c)
+    _ = dropped.1
+    _ = dropped.2
+    dropped.0?.receive(completion: c)
   }
 
   func request(_ demand: Subscribers.Demand) {
@@ -1900,17 +2200,22 @@ private final class _SubscribeOnInner<Upstream: Publisher, Downstream: Subscribe
   }
 
   func cancel() {
-    _scheduler.schedule(options: _options) { [weak self] in
-      guard let self = self else { return }
-      let sub: Subscription? = self._lock.withLock {
-        self._cancelled = true
-        self._downstream = nil
-        self._upstreamPub = nil
-        let u = self._upstreamSub
-        self._upstreamSub = nil
-        return u
+    let dropped: (Subscription?, Downstream?, Upstream?) = _lock.withLock {
+      _cancelled = true
+      let u = _upstreamSub
+      let d = _downstream
+      let p = _upstreamPub
+      _upstreamSub = nil
+      _downstream = nil
+      _upstreamPub = nil
+      return (u, d, p)
+    }
+    _ = dropped.1
+    _ = dropped.2
+    if let sub = dropped.0 {
+      _scheduler.schedule(options: _options) {
+        sub.cancel()
       }
-      sub?.cancel()
     }
   }
 }
@@ -1964,13 +2269,16 @@ private final class _DebounceInner<Downstream: Subscriber, Context: Scheduler>: 
   }
 
   func receive(_ input: Input) -> Subscribers.Demand {
+    var oldPending: Input?
     let gen: UInt64 = _lock.withLock {
       if _cancelled { return 0 }
       _generation &+= 1
       if _generation == 0 { _generation = 1 }
+      oldPending = _pending
       _pending = input
       return _generation
     }
+    _ = oldPending
     guard gen != 0 else { return .none }
     let due = _scheduler.now.advanced(by: _dueTime)
     _scheduler.schedule(after: due, tolerance: _scheduler.minimumTolerance, options: _options) { [weak self] in
@@ -2002,29 +2310,37 @@ private final class _DebounceInner<Downstream: Subscriber, Context: Scheduler>: 
   func receive(completion: Subscribers.Completion<Failure>) {
     _scheduler.schedule(options: _options) { [weak self] in
       guard let self = self else { return }
-      let ds: Downstream? = self._lock.withLock {
-        if self._cancelled { return nil }
+      let dropped: (Downstream?, Subscription?, Input?) = self._lock.withLock {
+        if self._cancelled { return (nil, nil, nil) }
         self._cancelled = true
-        self._pending = nil
+        let p = self._pending
         let d = self._downstream
+        let u = self._upstream
+        self._pending = nil
         self._downstream = nil
         self._upstream = nil
-        return d
+        return (d, u, p)
       }
-      ds?.receive(completion: completion)
+      _ = dropped.1
+      _ = dropped.2
+      dropped.0?.receive(completion: completion)
     }
   }
 
   func cancel() {
-    let up: Subscription? = _lock.withLock {
+    let dropped: (Subscription?, Downstream?, Input?) = _lock.withLock {
       _cancelled = true
-      _pending = nil
+      let p = _pending
       let u = _upstream
+      let d = _downstream
+      _pending = nil
       _upstream = nil
       _downstream = nil
-      return u
+      return (u, d, p)
     }
-    up?.cancel()
+    dropped.0?.cancel()
+    _ = dropped.1
+    _ = dropped.2
   }
 }
 
@@ -2071,26 +2387,47 @@ private final class _ThrottleInner<Downstream: Subscriber, Context: Scheduler>: 
 
   func request(_ demand: Subscribers.Demand) {
     guard demand > 0 else { return }
-    _lock.withLock { if !_cancelled { _demand += demand } }
+    let emit: (Downstream, Input)? = _lock.withLock {
+      guard !_cancelled else { return nil }
+      _demand += demand
+      if !_windowActive, let val = _pending, let ds = _downstream, _demand > 0 {
+        _windowActive = true
+        _pending = nil
+        _demand -= 1
+        return (ds, val)
+      }
+      return nil
+    }
+    if let (ds, val) = emit {
+      _scheduleWindowEnd()
+      let more = ds.receive(val)
+      if more > 0 { _lock.withLock { if !_cancelled { _demand += more } } }
+    }
   }
 
   func receive(_ input: Input) -> Subscribers.Demand {
+    var oldPending: Input?
     let emitNow: (Downstream, Input)? = _lock.withLock {
       guard !_cancelled, let ds = _downstream else { return nil }
       if !_windowActive {
-        _windowActive = true
         if _demand > 0 {
+          _windowActive = true
           _demand -= 1
           return (ds, input)
         }
-        _pending = input
+        if _latest || _pending == nil {
+          oldPending = _pending
+          _pending = input
+        }
         return nil
       }
       if _latest || _pending == nil {
+        oldPending = _pending
         _pending = input
       }
       return nil
     }
+    _ = oldPending
 
     if let (ds, val) = emitNow {
       _scheduleWindowEnd()
@@ -2123,28 +2460,39 @@ private final class _ThrottleInner<Downstream: Subscriber, Context: Scheduler>: 
   }
 
   func receive(completion: Subscribers.Completion<Failure>) {
-    let ds: Downstream? = _lock.withLock {
-      if _cancelled { return nil }
-      _cancelled = true
-      _pending = nil
-      let d = _downstream
-      _downstream = nil
-      _upstream = nil
-      return d
+    _scheduler.schedule(options: nil) { [weak self] in
+      guard let self = self else { return }
+      let dropped: (Downstream?, Subscription?, Input?) = self._lock.withLock {
+        if self._cancelled { return (nil, nil, nil) }
+        self._cancelled = true
+        let p = self._pending
+        let d = self._downstream
+        let u = self._upstream
+        self._pending = nil
+        self._downstream = nil
+        self._upstream = nil
+        return (d, u, p)
+      }
+      _ = dropped.1
+      _ = dropped.2
+      dropped.0?.receive(completion: completion)
     }
-    ds?.receive(completion: completion)
   }
 
   func cancel() {
-    let up: Subscription? = _lock.withLock {
+    let dropped: (Subscription?, Downstream?, Input?) = _lock.withLock {
       _cancelled = true
-      _pending = nil
+      let p = _pending
       let u = _upstream
+      let d = _downstream
+      _pending = nil
       _upstream = nil
       _downstream = nil
-      return u
+      return (u, d, p)
     }
-    up?.cancel()
+    dropped.0?.cancel()
+    _ = dropped.1
+    _ = dropped.2
   }
 }
 
@@ -2208,27 +2556,31 @@ private final class _DelayInner<Downstream: Subscriber, Context: Scheduler>: Sub
     let fireAt = _scheduler.now.advanced(by: _interval)
     _scheduler.schedule(after: fireAt, tolerance: _tolerance, options: _options) { [weak self] in
       guard let self = self else { return }
-      let ds: Downstream? = self._lock.withLock {
-        if self._cancelled { return nil }
+      let dropped: (Downstream?, Subscription?) = self._lock.withLock {
+        if self._cancelled { return (nil, nil) }
         self._cancelled = true
         let d = self._downstream
+        let u = self._upstream
         self._downstream = nil
         self._upstream = nil
-        return d
+        return (d, u)
       }
-      ds?.receive(completion: completion)
+      _ = dropped.1
+      dropped.0?.receive(completion: completion)
     }
   }
 
   func cancel() {
-    let up: Subscription? = _lock.withLock {
+    let dropped: (Subscription?, Downstream?) = _lock.withLock {
       _cancelled = true
       let u = _upstream
+      let d = _downstream
       _upstream = nil
       _downstream = nil
-      return u
+      return (u, d)
     }
-    up?.cancel()
+    dropped.0?.cancel()
+    _ = dropped.1
   }
 }
 
@@ -2282,7 +2634,7 @@ extension Publisher {
 /* --- Publishers.Autoconnect, Multicast, Share, HandleEvents, Print --- */
 
 extension Publishers {
-  public final class Autoconnect<Upstream: ConnectablePublisher>: Publisher {
+  public class Autoconnect<Upstream: ConnectablePublisher>: Publisher {
     public typealias Output = Upstream.Output
     public typealias Failure = Upstream.Failure
 
@@ -2290,6 +2642,8 @@ extension Publishers {
     private let _lock = _CombineLock()
     private var _refCount: Int = 0
     private var _connection: Cancellable?
+    private var _connecting: Bool = false
+    private var _connGen: UInt64 = 0
 
     public init(upstream: Upstream) {
       self.upstream = upstream
@@ -2299,15 +2653,21 @@ extension Publishers {
       where S.Input == Output, S.Failure == Failure
     {
       let inner = _AutoconnectSub(parent: self, downstream: subscriber)
-      upstream.receive(subscriber: inner)
-      let shouldConnect: Bool = _lock.withLock {
+      _lock.withLock {
         _refCount += 1
-        return _refCount == 1
       }
-      if shouldConnect {
+      upstream.receive(subscriber: inner)
+      let connectGen: UInt64? = _lock.withLock {
+        guard _refCount > 0, _connection == nil, !_connecting else { return nil }
+        _connecting = true
+        _connGen &+= 1
+        return _connGen
+      }
+      if let myGen = connectGen {
         let conn = upstream.connect()
         let cancelExtra: Cancellable? = _lock.withLock {
-          if _refCount == 0 {
+          _connecting = false
+          if _refCount == 0 || _connGen != myGen || _connection != nil {
             return conn
           }
           _connection = conn
@@ -2322,6 +2682,7 @@ extension Publishers {
         guard _refCount > 0 else { return nil }
         _refCount -= 1
         if _refCount == 0 {
+          _connGen &+= 1
           let c = _connection
           _connection = nil
           return c
@@ -2365,6 +2726,27 @@ extension Publishers {
 
     public func connect() -> Cancellable {
       return upstream.subscribe(_getSubject())
+    }
+  }
+
+  public struct MakeConnectable<Upstream: Publisher>: ConnectablePublisher {
+    public typealias Output = Upstream.Output
+    public typealias Failure = Upstream.Failure
+
+    private let _inner: Publishers.Multicast<Upstream, PassthroughSubject<Output, Failure>>
+
+    public init(upstream: Upstream) {
+      self._inner = Publishers.Multicast(upstream: upstream) { PassthroughSubject<Output, Failure>() }
+    }
+
+    public func receive<S: Subscriber>(subscriber: S)
+      where S.Input == Output, S.Failure == Failure
+    {
+      _inner.receive(subscriber: subscriber)
+    }
+
+    public func connect() -> Cancellable {
+      return _inner.connect()
     }
   }
 
@@ -2464,7 +2846,7 @@ private final class _AutoconnectSub<Upstream: ConnectablePublisher, Downstream: 
 {
   let combineIdentifier = CombineIdentifier()
   private let _lock = _CombineLock()
-  private weak var _parent: Publishers.Autoconnect<Upstream>?
+  private var _parent: Publishers.Autoconnect<Upstream>?
   private var _downstream: Downstream?
   private var _upstream: Subscription?
   private var _finished = false
@@ -2494,33 +2876,37 @@ private final class _AutoconnectSub<Upstream: ConnectablePublisher, Downstream: 
   }
 
   func receive(completion: Subscribers.Completion<Downstream.Failure>) {
-    let (ds, parent): (Downstream?, Publishers.Autoconnect<Upstream>?) = _lock.withLock {
-      if _finished { return (nil, nil) }
+    let dropped: (Downstream?, Subscription?, Publishers.Autoconnect<Upstream>?) = _lock.withLock {
+      if _finished { return (nil, nil, nil) }
       _finished = true
       let d = _downstream
+      let u = _upstream
       let p = _parent
       _downstream = nil
       _upstream = nil
       _parent = nil
-      return (d, p)
+      return (d, u, p)
     }
-    ds?.receive(completion: completion)
-    parent?._decrement()
+    _ = dropped.1
+    dropped.0?.receive(completion: completion)
+    dropped.2?._decrement()
   }
 
   func cancel() {
-    let (up, parent): (Subscription?, Publishers.Autoconnect<Upstream>?) = _lock.withLock {
-      if _finished { return (nil, nil) }
+    let dropped: (Subscription?, Downstream?, Publishers.Autoconnect<Upstream>?) = _lock.withLock {
+      if _finished { return (nil, nil, nil) }
       _finished = true
       let u = _upstream
+      let d = _downstream
       let p = _parent
       _upstream = nil
       _downstream = nil
       _parent = nil
-      return (u, p)
+      return (u, d, p)
     }
-    up?.cancel()
-    parent?._decrement()
+    dropped.0?.cancel()
+    _ = dropped.1
+    dropped.2?._decrement()
   }
 }
 
@@ -2577,24 +2963,28 @@ private final class _HandleEventsInner<Downstream: Subscriber>: Subscriber, Subs
 
   func receive(completion: Subscribers.Completion<Failure>) {
     _onComp?(completion)
-    let ds: Downstream? = _lock.withLock {
+    let dropped: (Downstream?, Subscription?) = _lock.withLock {
       let d = _downstream
+      let u = _upstream
       _downstream = nil
       _upstream = nil
-      return d
+      return (d, u)
     }
-    ds?.receive(completion: completion)
+    _ = dropped.1
+    dropped.0?.receive(completion: completion)
   }
 
   func cancel() {
-    let up: Subscription? = _lock.withLock {
+    let dropped: (Subscription?, Downstream?) = _lock.withLock {
       let u = _upstream
+      let d = _downstream
       _upstream = nil
       _downstream = nil
-      return u
+      return (u, d)
     }
     _onCancel?()
-    up?.cancel()
+    dropped.0?.cancel()
+    _ = dropped.1
   }
 }
 
@@ -2621,6 +3011,10 @@ extension Publisher {
 
   public func share() -> Publishers.Share<Self> {
     return Publishers.Share(upstream: self)
+  }
+
+  public func makeConnectable() -> Publishers.MakeConnectable<Self> {
+    return Publishers.MakeConnectable(upstream: self)
   }
 
   public func handleEvents(
@@ -2796,6 +3190,7 @@ private final class _FlatMapInner<Input, NewPublisher: Publisher, Downstream: Su
   private let _maxPublishers: Subscribers.Demand
   private let _transform: (Input) -> NewPublisher
   private var _innerSubs: [CombineIdentifier: Subscription] = [:]
+  private var _pendingInnerCount: Int = 0
   private var _demand: Subscribers.Demand = .none
   private var _outerFinished = false
   private var _cancelled = false
@@ -2835,7 +3230,11 @@ private final class _FlatMapInner<Input, NewPublisher: Publisher, Downstream: Su
   }
 
   func receive(_ input: Input) -> Subscribers.Demand {
-    let active = _lock.withLock { !_cancelled }
+    let active: Bool = _lock.withLock {
+      if _cancelled { return false }
+      _pendingInnerCount += 1
+      return true
+    }
     guard active else { return .none }
     let child = _transform(input)
     let id = CombineIdentifier()
@@ -2872,36 +3271,42 @@ private final class _FlatMapInner<Input, NewPublisher: Publisher, Downstream: Su
   private func _innerComp(_ comp: Subscribers.Completion<Failure>, id: CombineIdentifier) {
     switch comp {
     case .failure(let err):
-      let (ds, subs): (Downstream?, [Subscription]) = _lock.withLock {
-        if _cancelled { return (nil, []) }
+      let dropped: (Downstream?, [Subscription], Subscription?) = _lock.withLock {
+        if _cancelled { return (nil, [], nil) }
         _cancelled = true
         let d = _downstream
         _downstream = nil
-        _innerSubs.removeValue(forKey: id)
+        let finishedSub = _innerSubs.removeValue(forKey: id)
         var list = Array(_innerSubs.values)
         _innerSubs.removeAll()
+        _pendingInnerCount = 0
         if let u = _upstream { list.append(u); _upstream = nil }
-        return (d, list)
+        return (d, list, finishedSub)
       }
-      for s in subs { s.cancel() }
-      ds?.receive(completion: .failure(err))
+      _ = dropped.2
+      for s in dropped.1 { s.cancel() }
+      dropped.0?.receive(completion: .failure(err))
     case .finished:
-      let (ds, up): (Downstream?, Subscription?) = _lock.withLock {
-        if _cancelled { return (nil, nil) }
-        _innerSubs.removeValue(forKey: id)
-        if _outerFinished && _innerSubs.isEmpty {
+      let dropped: (Downstream?, Subscription?, Subscription?) = _lock.withLock {
+        if _cancelled { return (nil, nil, nil) }
+        let removed = _innerSubs.removeValue(forKey: id)
+        if _pendingInnerCount > 0 { _pendingInnerCount -= 1 }
+        if _outerFinished && _pendingInnerCount == 0 && _innerSubs.isEmpty {
           _cancelled = true
           let d = _downstream
+          let u = _upstream
           _downstream = nil
           _upstream = nil
-          return (d, nil)
+          return (d, u, removed)
         }
-        return (nil, _upstream)
+        return (nil, _upstream, removed)
       }
-      if let d = ds {
+      _ = dropped.2
+      if let d = dropped.0 {
+        _ = dropped.1
         d.receive(completion: .finished)
       } else if _maxPublishers != .unlimited {
-        up?.request(.max(1))
+        dropped.1?.request(.max(1))
       }
     }
   }
@@ -2909,45 +3314,53 @@ private final class _FlatMapInner<Input, NewPublisher: Publisher, Downstream: Su
   func receive(completion: Subscribers.Completion<Failure>) {
     switch completion {
     case .failure(let err):
-      let (ds, subs): (Downstream?, [Subscription]) = _lock.withLock {
-        if _cancelled { return (nil, []) }
+      let dropped: (Downstream?, [Subscription], Subscription?) = _lock.withLock {
+        if _cancelled { return (nil, [], nil) }
         _cancelled = true
         let d = _downstream
+        let u = _upstream
         _downstream = nil
         _upstream = nil
         let list = Array(_innerSubs.values)
         _innerSubs.removeAll()
-        return (d, list)
+        _pendingInnerCount = 0
+        return (d, list, u)
       }
-      for s in subs { s.cancel() }
-      ds?.receive(completion: .failure(err))
+      _ = dropped.2
+      for s in dropped.1 { s.cancel() }
+      dropped.0?.receive(completion: .failure(err))
     case .finished:
-      let ds: Downstream? = _lock.withLock {
-        if _cancelled { return nil }
+      let dropped: (Downstream?, Subscription?) = _lock.withLock {
+        if _cancelled { return (nil, nil) }
         _outerFinished = true
+        let u = _upstream
         _upstream = nil
-        if _innerSubs.isEmpty {
+        if _pendingInnerCount == 0 && _innerSubs.isEmpty {
           _cancelled = true
           let d = _downstream
           _downstream = nil
-          return d
+          return (d, u)
         }
-        return nil
+        return (nil, u)
       }
-      ds?.receive(completion: .finished)
+      _ = dropped.1
+      dropped.0?.receive(completion: .finished)
     }
   }
 
   func cancel() {
-    let subs: [Subscription] = _lock.withLock {
+    let dropped: ([Subscription], Downstream?) = _lock.withLock {
       _cancelled = true
+      let d = _downstream
       _downstream = nil
       var list = Array(_innerSubs.values)
       _innerSubs.removeAll()
+      _pendingInnerCount = 0
       if let u = _upstream { list.append(u); _upstream = nil }
-      return list
+      return (list, d)
     }
-    for s in subs { s.cancel() }
+    for s in dropped.0 { s.cancel() }
+    _ = dropped.1
   }
 }
 
@@ -2962,6 +3375,7 @@ private final class _SwitchToLatestInner<P: Publisher, Downstream: Subscriber>: 
   private var _upstream: Subscription?
   private var _currentInner: Subscription?
   private var _currentToken: UInt64 = 0
+  private var _hasActiveInner = false
   private var _demand: Subscribers.Demand = .none
   private var _outerFinished = false
   private var _cancelled = false
@@ -3001,6 +3415,7 @@ private final class _SwitchToLatestInner<P: Publisher, Downstream: Subscriber>: 
       if _currentToken == 0 { _currentToken = 1 }
       let prev = _currentInner
       _currentInner = nil
+      _hasActiveInner = true
       return (prev, _currentToken)
     }
     guard token != 0 else { return .none }
@@ -3038,78 +3453,92 @@ private final class _SwitchToLatestInner<P: Publisher, Downstream: Subscriber>: 
   private func _innerComp(_ comp: Subscribers.Completion<Failure>, token: UInt64) {
     switch comp {
     case .failure(let err):
-      let (ds, up): (Downstream?, Subscription?) = _lock.withLock {
-        if _cancelled || _currentToken != token { return (nil, nil) }
+      let dropped: (Downstream?, Subscription?, Subscription?) = _lock.withLock {
+        if _cancelled || _currentToken != token { return (nil, nil, nil) }
         _cancelled = true
+        _hasActiveInner = false
         let d = _downstream
         let u = _upstream
+        let c = _currentInner
         _downstream = nil
         _upstream = nil
         _currentInner = nil
-        return (d, u)
+        return (d, u, c)
       }
-      up?.cancel()
-      ds?.receive(completion: .failure(err))
+      _ = dropped.2
+      dropped.1?.cancel()
+      dropped.0?.receive(completion: .failure(err))
     case .finished:
-      let ds: Downstream? = _lock.withLock {
-        if _cancelled || _currentToken != token { return nil }
+      let dropped: (Downstream?, Subscription?) = _lock.withLock {
+        if _cancelled || _currentToken != token { return (nil, nil) }
+        let c = _currentInner
         _currentInner = nil
+        _hasActiveInner = false
         if _outerFinished {
           _cancelled = true
           let d = _downstream
           _downstream = nil
-          return d
+          return (d, c)
         }
-        return nil
+        return (nil, c)
       }
-      ds?.receive(completion: .finished)
+      _ = dropped.1
+      dropped.0?.receive(completion: .finished)
     }
   }
 
   func receive(completion: Subscribers.Completion<Failure>) {
     switch completion {
     case .failure(let err):
-      let (ds, cur): (Downstream?, Subscription?) = _lock.withLock {
-        if _cancelled { return (nil, nil) }
+      let dropped: (Downstream?, Subscription?, Subscription?) = _lock.withLock {
+        if _cancelled { return (nil, nil, nil) }
         _cancelled = true
+        _hasActiveInner = false
         let d = _downstream
         let c = _currentInner
+        let u = _upstream
         _downstream = nil
         _upstream = nil
         _currentInner = nil
-        return (d, c)
+        return (d, c, u)
       }
-      cur?.cancel()
-      ds?.receive(completion: .failure(err))
+      _ = dropped.2
+      dropped.1?.cancel()
+      dropped.0?.receive(completion: .failure(err))
     case .finished:
-      let ds: Downstream? = _lock.withLock {
-        if _cancelled { return nil }
+      let dropped: (Downstream?, Subscription?) = _lock.withLock {
+        if _cancelled { return (nil, nil) }
         _outerFinished = true
+        let u = _upstream
         _upstream = nil
-        if _currentInner == nil {
+        if !_hasActiveInner && _currentInner == nil {
           _cancelled = true
           let d = _downstream
           _downstream = nil
-          return d
+          return (d, u)
         }
-        return nil
+        return (nil, u)
       }
-      ds?.receive(completion: .finished)
+      _ = dropped.1
+      dropped.0?.receive(completion: .finished)
     }
   }
 
   func cancel() {
-    let (up, cur): (Subscription?, Subscription?) = _lock.withLock {
+    let dropped: (Subscription?, Subscription?, Downstream?) = _lock.withLock {
       _cancelled = true
-      _downstream = nil
+      _hasActiveInner = false
+      let d = _downstream
       let u = _upstream
       let c = _currentInner
+      _downstream = nil
       _upstream = nil
       _currentInner = nil
-      return (u, c)
+      return (u, c, d)
     }
-    up?.cancel()
-    cur?.cancel()
+    dropped.0?.cancel()
+    dropped.1?.cancel()
+    _ = dropped.2
   }
 }
 
@@ -3146,94 +3575,110 @@ extension Publisher where Failure == Never {
 
 /* --- AsyncPublisher (Swift Concurrency Bridge for Failure == Never) --- */
 
+private let kAsyncRingCap = 64
+
 private final class _AsyncPubBuffer<Element>: @unchecked Sendable {
   private let _lock = _CombineLock()
   private var _subscription: Subscription?
-  private var _queue: [Element] = []
+  private var _ring: [Element?] = Array(repeating: nil, count: kAsyncRingCap)
   private var _head: Int = 0
+  private var _count: Int = 0
   private var _waiter: CheckedContinuation<Element?, Never>?
   private var _finished = false
 
   func onSubscription(_ sub: Subscription) {
     let shouldCancel: Bool = _lock.withLock {
-      if _finished { return true }
+      if _finished || _subscription != nil { return true }
       _subscription = sub
       return false
     }
     if shouldCancel {
       sub.cancel()
     } else {
-      sub.request(.unlimited)
+      sub.request(.max(kAsyncRingCap))
     }
   }
 
   func onValue(_ val: Element) -> Subscribers.Demand {
-    let waiter: CheckedContinuation<Element?, Never>? = _lock.withLock {
-      if _finished { return nil }
+    var dropped: Element?
+    let (waiter, replenish): (CheckedContinuation<Element?, Never>?, Bool) = _lock.withLock {
+      if _finished { return (nil, false) }
       if let cont = _waiter {
         _waiter = nil
-        return cont
+        return (cont, true)
       }
-      _queue.append(val)
-      return nil
+      if _count < kAsyncRingCap {
+        let tail = (_head + _count) % kAsyncRingCap
+        _ring[tail] = val
+        _count += 1
+        return (nil, false)
+      }
+      /* Upstream ignored backpressure: drop oldest element to stay strictly bounded. */
+      dropped = _ring[_head]
+      _ring[_head] = val
+      _head = (_head + 1) % kAsyncRingCap
+      return (nil, false)
     }
+    _ = dropped
     if let cont = waiter {
       cont.resume(returning: val)
     }
-    return .none
+    return replenish ? .max(1) : .none
   }
 
   func onFinish() {
-    let waiter: CheckedContinuation<Element?, Never>? = _lock.withLock {
-      if _finished { return nil }
+    let dropped: (Subscription?, CheckedContinuation<Element?, Never>?) = _lock.withLock {
+      if _finished { return (nil, nil) }
       _finished = true
+      let sub = _subscription
       _subscription = nil
       let cont = _waiter
       _waiter = nil
-      return cont
+      return (sub, cont)
     }
-    waiter?.resume(returning: nil)
+    _ = dropped.0
+    dropped.1?.resume(returning: nil)
   }
 
   func cancel() {
-    let (sub, waiter): (Subscription?, CheckedContinuation<Element?, Never>?) = _lock.withLock {
-      if _finished { return (nil, nil) }
+    let dropped: (Subscription?, CheckedContinuation<Element?, Never>?, [Element?]) = _lock.withLock {
+      if _finished && _subscription == nil && _waiter == nil && _count == 0 {
+        return (nil, nil, [])
+      }
       _finished = true
       let s = _subscription
       _subscription = nil
       let w = _waiter
       _waiter = nil
-      _queue.removeAll()
+      let oldRing = _ring
+      _ring = Array(repeating: nil, count: kAsyncRingCap)
       _head = 0
-      return (s, w)
+      _count = 0
+      return (s, w, oldRing)
     }
-    sub?.cancel()
-    waiter?.resume(returning: nil)
-  }
-
-  deinit {
-    cancel()
+    dropped.0?.cancel()
+    dropped.1?.resume(returning: nil)
+    _ = dropped.2
   }
 
   func next() async -> Element? {
     return await withTaskCancellationHandler {
       await withCheckedContinuation { (cont: CheckedContinuation<Element?, Never>) in
-        let (resumeNow, elem): (Bool, Element?) = _lock.withLock {
-          if _head < _queue.count {
-            let item = _queue[_head]
-            _head += 1
-            if _head >= _queue.count {
-              _queue.removeAll(keepingCapacity: true)
-              _head = 0
-            }
-            return (true, item)
+        let (resumeNow, elem, requestSub): (Bool, Element?, Subscription?) = _lock.withLock {
+          if _count > 0 {
+            let item = _ring[_head]
+            _ring[_head] = nil
+            _head = (_head + 1) % kAsyncRingCap
+            _count -= 1
+            return (true, item, _subscription)
           }
-          if _finished {
-            return (true, nil)
+          if _finished || _waiter != nil {
+            return (true, nil, nil)
           }
           _waiter = cont
-          return (false, nil)
+          return (false, nil, nil)
         }
+        requestSub?.request(.max(1))
         if resumeNow {
           cont.resume(returning: elem)
         }
@@ -3241,6 +3686,18 @@ private final class _AsyncPubBuffer<Element>: @unchecked Sendable {
     } onCancel: { [weak self] in
       self?.cancel()
     }
+  }
+}
+
+private final class _AsyncIterOwner<Element>: @unchecked Sendable {
+  let buffer: _AsyncPubBuffer<Element>
+
+  init(buffer: _AsyncPubBuffer<Element>) {
+    self.buffer = buffer
+  }
+
+  deinit {
+    buffer.cancel()
   }
 }
 
@@ -3254,21 +3711,23 @@ public struct AsyncPublisher<P: Publisher>: AsyncSequence where P.Failure == Nev
   }
 
   public struct Iterator: AsyncIteratorProtocol {
-    private let _buffer: _AsyncPubBuffer<P.Output>
+    private let _owner: _AsyncIterOwner<P.Output>
 
     fileprivate init(publisher: P) {
       let buf = _AsyncPubBuffer<P.Output>()
-      self._buffer = buf
+      self._owner = _AsyncIterOwner(buffer: buf)
       let sub = AnySubscriber<P.Output, Never>(
-        receiveSubscription: { buf.onSubscription($0) },
-        receiveValue: { buf.onValue($0) },
-        receiveCompletion: { _ in buf.onFinish() }
+        receiveSubscription: { [weak buf] s in
+          if let b = buf { b.onSubscription(s) } else { s.cancel() }
+        },
+        receiveValue: { [weak buf] v in buf?.onValue(v) ?? .none },
+        receiveCompletion: { [weak buf] _ in buf?.onFinish() }
       )
       publisher.receive(subscriber: sub)
     }
 
     public mutating func next() async -> P.Output? {
-      return await _buffer.next()
+      return await _owner.buffer.next()
     }
   }
 

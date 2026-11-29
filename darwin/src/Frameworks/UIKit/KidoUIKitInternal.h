@@ -14,6 +14,7 @@
 #include "../Yozora/yozora_proto.h"
 #include "../Suisei/suisei_ir.h"
 
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <math.h>
 #include <pthread.h>
@@ -22,21 +23,23 @@
 #include <string.h>
 
 #if __has_feature(objc_arc)
-#define KUI_RETAIN(x)         (x)
-#define KUI_HOLD(x)           do { (void)(x); } while (0)
-#define KUI_RELEASE(x)        do { (void)(x); } while (0)
-#define KUI_AUTORELEASE(x)    (x)
-#define KUI_COPY(x)           [(x) copy]
-#define KUI_SUPER_DEALLOC()   do {} while (0)
-#define KUI_BRIDGE_CAST(T, x) ((__bridge T)(x))
+#define KUI_RETAIN(x)           (x)
+#define KUI_HOLD_LOCAL(n, x)    __attribute__((objc_precise_lifetime)) id n = (x)
+#define KUI_DROP_LOCAL(n)       do { (void)(n); } while (0)
+#define KUI_RELEASE(x)          do { (void)(x); } while (0)
+#define KUI_AUTORELEASE(x)      (x)
+#define KUI_COPY(x)             [(x) copy]
+#define KUI_SUPER_DEALLOC()     do {} while (0)
+#define KUI_BRIDGE_CAST(T, x)   ((__bridge T)(x))
 #else
-#define KUI_RETAIN(x)         ([(x) retain])
-#define KUI_HOLD(x)           do { [(x) retain]; } while (0)
-#define KUI_RELEASE(x)        do { [(x) release]; } while (0)
-#define KUI_AUTORELEASE(x)    ([(x) autorelease])
-#define KUI_COPY(x)           ([(x) copy])
-#define KUI_SUPER_DEALLOC()   ([super dealloc])
-#define KUI_BRIDGE_CAST(T, x) ((T)(x))
+#define KUI_RETAIN(x)           ([(x) retain])
+#define KUI_HOLD_LOCAL(n, x)    id n = [(x) retain]
+#define KUI_DROP_LOCAL(n)       do { [(n) release]; } while (0)
+#define KUI_RELEASE(x)          do { [(x) release]; } while (0)
+#define KUI_AUTORELEASE(x)      ([(x) autorelease])
+#define KUI_COPY(x)             ([(x) copy])
+#define KUI_SUPER_DEALLOC()     ([super dealloc])
+#define KUI_BRIDGE_CAST(T, x)   ((T)(x))
 #endif
 
 /* Inline geometry literals avoid hard symbol dependencies on weak-linked CoreGraphics. */
@@ -60,6 +63,7 @@ typedef struct kido_ui_cg_vtable {
     const CGFloat *(*colorGetComponents)(CGColorRef);
     size_t (*colorGetNumComponents)(CGColorRef);
     CGContextRef (*createBitmapCtx)(void *, size_t, size_t, size_t, size_t, CGColorSpaceRef, uint32_t);
+    CGContextRef (*retainContext)(CGContextRef);
     void (*releaseContext)(CGContextRef);
     CGImageRef (*bitmapCreateImage)(CGContextRef);
     void *(*bitmapGetData)(CGContextRef);
@@ -104,9 +108,31 @@ typedef struct kido_ui_cg_vtable {
 } kido_ui_cg_vtable_t;
 #pragma clang diagnostic pop
 
+enum {
+    kUiMaxTreeDepth = 128u,
+};
+
+static inline double kui_clamp_d(double v, double lo, double hi, double fallback)
+{
+    if (!isfinite(v))
+        return fallback;
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static inline int32_t kui_clamp_i32(double v, double fallback)
+{
+    double c = kui_clamp_d(v, -2147483000.0, 2147483000.0, fallback);
+    return (int32_t)llround(c);
+}
+
 NS_ASSUME_NONNULL_BEGIN
 
 const kido_ui_cg_vtable_t *kui_cg(void);
+
+/* Map KMTL/Yozora wire modifier bits to Apple UIKeyModifierFlags bits. */
+UIKeyModifierFlags kui_map_modifiers(uint32_t rawMods);
 
 /* Yozora clipboard bridge hook provided by KidoUIWindowApp.m */
 void kui_yozora_offer_clipboard(NSString *uti, NSData *payload);
@@ -161,17 +187,32 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload);
 - (void)kidoInvokeTargets;
 @end
 
+@interface UIFocusSystem (KidoInternal)
++ (void)kidoClearFocusedItemIfMatches:(id)item;
+@end
+
 @interface UIView (KidoInternal)
 - (void)kidoSetWindow:(nullable UIWindow *)window;
 - (void)kidoSetNextResponderController:(nullable UIViewController *)vc;
+- (nullable UIViewController *)kidoNextResponderController;
 - (void)kidoSetSafeAreaInsets:(UIEdgeInsets)insets;
 - (void)kidoSetTraitCollection:(UITraitCollection *)tc;
+- (void)kidoMarkWindowDirty;
 - (nullable CAIOSurfaceLayer *)kidoFindIOSurfaceLayer;
+- (nullable CAIOSurfaceLayer *)kidoFindIOSurfaceLayerDepth:(uint32_t)depth;
 - (void)kidoRenderIntoCGContext:(CGContextRef)ctx;
+- (void)kidoRenderIntoCGContext:(CGContextRef)ctx depth:(uint32_t)depth;
 @end
 
 @interface UIWindow (KidoInternal)
 - (void)kidoSetFirstResponder:(nullable UIResponder *)responder;
+- (void)kidoClearFirstResponderIfMatches:(UIResponder *)responder;
+- (void)kidoViewWillDetach:(UIView *)view;
+- (void)kidoClearWindowScene:(UIWindowScene *)scene;
+- (void)kidoMarkNeedsComposite;
+- (BOOL)kidoNeedsComposite;
+- (NSUInteger)kidoSoftwareRenderCount;
+- (void)kidoCompositeWithClient:(id)cli surfaceID:(uint32_t)surfID;
 - (uint32_t)kidoYozoraWindowID;
 - (void)kidoHandleYozoraInputEvent:(yz_input_ev_t)ev;
 - (void)kidoHandleYozoraWindowConfig:(yz_win_config_t)cfg;
@@ -187,6 +228,12 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload);
                           idToElem:(NSMutableDictionary *)idMap
                           parentID:(uint32_t)parentID
                             nextID:(uint32_t *)nextID;
+- (void)kidoFlattenIntoYozoraItems:(NSMutableData *)itemsBuf
+                            titles:(NSMutableArray *)titles
+                          idToElem:(NSMutableDictionary *)idMap
+                          parentID:(uint32_t)parentID
+                            nextID:(uint32_t *)nextID
+                             depth:(uint32_t)depth;
 @end
 
 @interface UIMenuSystem (KidoInternal)
@@ -213,6 +260,7 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload);
 - (void)kidoRegisterWindow:(UIWindow *)window;
 - (void)kidoUnregisterWindow:(UIWindow *)window;
 - (void)kidoSetKeyWindow:(nullable UIWindow *)window;
+- (void)kidoClearResponderIfMatches:(UIResponder *)responder;
 - (void)kidoRegisterScene:(UIScene *)scene;
 - (nullable id)kidoYozoraClient;
 - (void)kidoEnsureYozoraConnected;

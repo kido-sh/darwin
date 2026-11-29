@@ -68,6 +68,28 @@ func runDispatchSafetyTests() {
   precondition(sNegInf == DispatchQueue.SchedulerTimeType.Stride(.nanoseconds(Int.min)))
   let sIntMin = DispatchQueue.SchedulerTimeType.Stride(integerLiteral: Int.min)
   precondition(sIntMin == DispatchQueue.SchedulerTimeType.Stride(.nanoseconds(Int.min)))
+
+  /* @frozen DispatchTimeoutResult ABI layout == 1 byte. */
+  precondition(MemoryLayout<DispatchTimeoutResult>.size == 1)
+
+  /* DispatchQueue.SchedulerTimeType.Stride saturating arithmetic & Int.min magnitude. */
+  let sMax = DispatchQueue.SchedulerTimeType.Stride.nanoseconds(Int.max)
+  let sMin = DispatchQueue.SchedulerTimeType.Stride.nanoseconds(Int.min)
+  precondition((sMax + .nanoseconds(1)) == sMax, "Stride + overflow must saturate")
+  precondition((sMin - .nanoseconds(1)) == sMin, "Stride - underflow must saturate")
+  precondition((sMax * .nanoseconds(2)) == sMax, "Stride * overflow must saturate")
+  precondition((sMin * .nanoseconds(2)) == sMin, "Stride * negative overflow must saturate")
+  precondition((sMin * .nanoseconds(-1)) == sMax, "Int.min * -1 must saturate to Int.max")
+  precondition(sMin.magnitude == Int.max, "Int.min magnitude must not trap")
+
+  /* Non-positive interval in DispatchQueue.schedule clamps safely (no 1ns spin). */
+  let cZero = DispatchQueue.global().schedule(
+    after: DispatchQueue.SchedulerTimeType(.now() + .seconds(60)),
+    interval: .nanoseconds(0),
+    tolerance: .nanoseconds(0),
+    options: nil
+  ) {}
+  cZero.cancel()
 }
 
 @main

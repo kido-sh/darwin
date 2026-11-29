@@ -19,7 +19,40 @@ enum {
     kUiMaxDrainIters  = 32,
     kUiBackBufCount   = 2u,
     kUiFourccBGRA     = 0x42475241u,
+    kUiIoSurfLockRO   = 0x00000001u,
 };
+
+typedef struct kui_iosurf_vtable {
+    int32_t (*lockFn)(void *, uint32_t, uint32_t *);
+    int32_t (*unlockFn)(void *, uint32_t, uint32_t *);
+    void *(*getBaseFn)(void *);
+} kui_iosurf_vtable_t;
+
+static const kui_iosurf_vtable_t *kui_iosurf(void)
+{
+    static kui_iosurf_vtable_t vt;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *pLock = dlsym(RTLD_DEFAULT, "KidoIOSurfaceLock");
+        void *pUnlock = dlsym(RTLD_DEFAULT, "KidoIOSurfaceUnlock");
+        void *pBase = dlsym(RTLD_DEFAULT, "KidoIOSurfaceGetBaseAddress");
+        memcpy(&vt.lockFn, &pLock, sizeof(pLock));
+        memcpy(&vt.unlockFn, &pUnlock, sizeof(pUnlock));
+        memcpy(&vt.getBaseFn, &pBase, sizeof(pBase));
+    });
+    return &vt;
+}
+
+UIKeyModifierFlags kui_map_modifiers(uint32_t rawMods)
+{
+    UIKeyModifierFlags out = 0;
+    if (rawMods & KMTL_INPUT_MOD_CAPS)  out |= UIKeyModifierAlphaShift;
+    if (rawMods & KMTL_INPUT_MOD_SHIFT) out |= UIKeyModifierShift;
+    if (rawMods & KMTL_INPUT_MOD_CTRL)  out |= UIKeyModifierControl;
+    if (rawMods & KMTL_INPUT_MOD_ALT)   out |= UIKeyModifierAlternate;
+    if (rawMods & KMTL_INPUT_MOD_META)  out |= UIKeyModifierCommand;
+    return out;
+}
 
 static volatile sig_atomic_t gUiSigStop = 0;
 
@@ -296,6 +329,13 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
 
 - (void)dealloc
 {
+    NSArray *refs = KUI_COPY(_windowRefs);
+    for (NSValue *v in refs) {
+        UIWindow *w = KUI_BRIDGE_CAST(UIWindow *, [v pointerValue]);
+        if (w)
+            [w kidoClearWindowScene:self];
+    }
+    KUI_RELEASE(refs);
     KUI_RELEASE(_screen);
     KUI_RELEASE(_windowRefs);
     KUI_RELEASE(_traitCollection);
@@ -353,7 +393,12 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
     uint32_t _physH;
     uint32_t _scale120;
     uint64_t _lastPresentedIOSurfGen;
+    BOOL _needsComposite;
+    uint32_t _lastSwW;
+    uint32_t _lastSwH;
+    NSUInteger _swRenderCount;
     yz_shm_surf_writer_t _shmWriter[kUiBackBufCount];
+    uint32_t _shmFmt[kUiBackBufCount];
     uint32_t _shmSlot;
     id _suiseiDoc;
     uint64_t _lastPushedRev;
@@ -372,6 +417,7 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
     if (self) {
         _screen = KUI_RETAIN([UIScreen mainScreen]);
         _scale120 = YZ_SCALE_2X;
+        _needsComposite = YES;
         _semToView = [[NSMutableDictionary alloc] init];
         self.backgroundColor = [UIColor systemBackgroundColor];
         [[UIApplication sharedApplication] kidoRegisterWindow:self];
@@ -386,8 +432,10 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
     if (self) {
         self.windowScene = windowScene;
         if (windowScene.screen) {
-            KUI_RELEASE(_screen);
-            _screen = KUI_RETAIN(windowScene.screen);
+            UIScreen *nextScreen = KUI_RETAIN(windowScene.screen);
+            UIScreen *oldScreen = _screen;
+            _screen = nextScreen;
+            KUI_RELEASE(oldScreen);
         }
     }
     return self;
@@ -397,15 +445,26 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
 {
     [[UIApplication sharedApplication] kidoUnregisterWindow:self];
     [_windowScene kidoUnregisterWindow:self];
+    _windowScene = nil;
+    _touchTarget = nil;
+    _firstResponder = nil;
     [self kuiTeardownYozoraSurface];
     for (uint32_t i = 0u; i < kUiBackBufCount; i++)
         yz_shm_writer_destroy(&_shmWriter[i]);
     if (_rootViewController && _rootViewController.isViewLoaded && _rootViewController.view.superview == self)
         [_rootViewController.view removeFromSuperview];
-    KUI_RELEASE(_rootViewController);
-    KUI_RELEASE(_screen);
-    KUI_RELEASE(_suiseiDoc);
-    KUI_RELEASE(_semToView);
+    UIViewController *oldRoot = _rootViewController;
+    UIScreen *oldScreen = _screen;
+    id oldDoc = _suiseiDoc;
+    NSMutableDictionary *oldSem = _semToView;
+    _rootViewController = nil;
+    _screen = nil;
+    _suiseiDoc = nil;
+    _semToView = nil;
+    KUI_RELEASE(oldRoot);
+    KUI_RELEASE(oldScreen);
+    KUI_RELEASE(oldDoc);
+    KUI_RELEASE(oldSem);
     KUI_SUPER_DEALLOC();
 }
 
@@ -454,6 +513,45 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
     [self kidoSyncMenusToYozora];
 }
 
+- (void)kidoClearFirstResponderIfMatches:(UIResponder *)responder
+{
+    if (_firstResponder == responder)
+        _firstResponder = nil;
+}
+
+- (void)kidoViewWillDetach:(UIView *)view
+{
+    if (!view) return;
+    if (_touchTarget == view) {
+        _touchTarget = nil;
+        _pointerDown = NO;
+    }
+    if (_firstResponder == view)
+        _firstResponder = nil;
+    if (_semToView.count > 0u) {
+        NSMutableArray *dead = [NSMutableArray array];
+        const void *vp = KUI_BRIDGE_CAST(const void *, view);
+        for (id key in _semToView) {
+            NSValue *entry = _semToView[key];
+            if ([entry isKindOfClass:[NSValue class]] && [entry pointerValue] == vp)
+                [dead addObject:key];
+        }
+        for (id key in dead)
+            [_semToView removeObjectForKey:key];
+    }
+    _needsComposite = YES;
+}
+
+- (void)kidoClearWindowScene:(UIWindowScene *)scene
+{
+    if (_windowScene == scene)
+        _windowScene = nil;
+}
+
+- (void)kidoMarkNeedsComposite { _needsComposite = YES; }
+- (BOOL)kidoNeedsComposite { return _needsComposite; }
+- (NSUInteger)kidoSoftwareRenderCount { return _swRenderCount; }
+
 - (uint32_t)kidoYozoraWindowID { return _yzWinID; }
 
 - (void)kuiEnsureYozoraWindow
@@ -473,10 +571,10 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
     if (_yzSurfID == 0u) return;
 
     CGRect f = self.frame;
-    double rw = isfinite((double)f.size.width) ? fmax(64.0, fmin(f.size.width, (double)YZ_SHM_MAX_DIM)) : 960.0;
-    double rh = isfinite((double)f.size.height) ? fmax(64.0, fmin(f.size.height, (double)YZ_SHM_MAX_DIM)) : 640.0;
-    CGFloat sc = self.contentScaleFactor > 0.0 ? self.contentScaleFactor : 2.0;
-    _scale120 = (uint32_t)llround((double)sc * (double)YZ_SCALE_BASE);
+    double rw = kui_clamp_d((double)f.size.width, 64.0, (double)YZ_SHM_MAX_DIM, 960.0);
+    double rh = kui_clamp_d((double)f.size.height, 64.0, (double)YZ_SHM_MAX_DIM, 640.0);
+    double sc = kui_clamp_d((double)self.contentScaleFactor, 0.25, 8.0, 2.0);
+    _scale120 = (uint32_t)llround(sc * (double)YZ_SCALE_BASE);
     if (_scale120 == 0u) _scale120 = YZ_SCALE_2X;
 
     yz_win_config_t cfg;
@@ -484,8 +582,8 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
     cfg.role = YZ_WIN_NORMAL;
     cfg.style_mask = YZ_STYLE_TITLED | YZ_STYLE_CLOSABLE | YZ_STYLE_MINIATURIZE | YZ_STYLE_RESIZABLE;
     cfg.surface_id = _yzSurfID;
-    cfg.logical_bounds.x = (int32_t)llround(isfinite((double)f.origin.x) ? f.origin.x : 64.0);
-    cfg.logical_bounds.y = (int32_t)llround(isfinite((double)f.origin.y) ? f.origin.y : 64.0);
+    cfg.logical_bounds.x = kui_clamp_i32((double)f.origin.x, 64.0);
+    cfg.logical_bounds.y = kui_clamp_i32((double)f.origin.y, 64.0);
     cfg.logical_bounds.w = (int32_t)rw;
     cfg.logical_bounds.h = (int32_t)rh;
     cfg.scale_120 = _scale120;
@@ -499,6 +597,11 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
         if ([cli respondsToSelector:titleSel])
             ((BOOL (*)(id, SEL, NSString *, uint32_t))objc_msgSend)(cli, titleSel, title, _yzWinID);
         [self kidoSyncMenusToYozora];
+    } else {
+        SEL destroySurf = @selector(destroySurface:);
+        if ([cli respondsToSelector:destroySurf])
+            ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, destroySurf, _yzSurfID);
+        _yzSurfID = 0u;
     }
 }
 
@@ -562,7 +665,7 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
 
     [_semToView removeAllObjects];
     CGRect wb = self.bounds;
-    suisei_rect_t wr = { 0, 0, (int32_t)wb.size.width, (int32_t)wb.size.height };
+    suisei_rect_t wr = { 0, 0, kui_clamp_i32((double)wb.size.width, 0.0), kui_clamp_i32((double)wb.size.height, 0.0) };
     NSString *title = _windowScene.title ?: _rootViewController.title ?: @"Window";
     uint64_t rootSem = [(SuiseiDocument *)_suiseiDoc upsertNodeWithParent:0ULL
                                                                      role:SUISEI_ROLE_WINDOW
@@ -573,7 +676,7 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
                                                                    states:SUISEI_ST_READY
                                                                   actions:SUISEI_ACT_FOCUS
                                                                    bounds:wr];
-    [self kuiExportView:self parentSem:rootSem];
+    [self kuiExportView:self parentSem:rootSem depth:0u];
     SuiseiDiff *diff = [(SuiseiDocument *)_suiseiDoc commitRevision];
     if (diff && diff.ops.count > 0u) {
         SuiseiDiff *sendDiff = [(SuiseiDocument *)_suiseiDoc diffSinceRev:_lastPushedRev];
@@ -585,8 +688,9 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
     }
 }
 
-- (void)kuiExportView:(UIView *)view parentSem:(uint64_t)parentSem
+- (void)kuiExportView:(UIView *)view parentSem:(uint64_t)parentSem depth:(uint32_t)depth
 {
+    if (!view || depth >= kUiMaxTreeDepth) return;
     for (UIView *sv in view.subviews) {
         if (sv.isHidden) continue;
         suisei_role_t role = SUISEI_ROLE_UNKNOWN;
@@ -613,8 +717,10 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
         uint64_t nextParent = parentSem;
         if (role != SUISEI_ROLE_UNKNOWN) {
             CGRect r = [sv convertRect:sv.bounds toView:self];
-            suisei_rect_t sr = { (int32_t)r.origin.x, (int32_t)r.origin.y,
-                                 (int32_t)r.size.width, (int32_t)r.size.height };
+            suisei_rect_t sr = { kui_clamp_i32((double)r.origin.x, 0.0),
+                                 kui_clamp_i32((double)r.origin.y, 0.0),
+                                 kui_clamp_i32((double)r.size.width, 0.0),
+                                 kui_clamp_i32((double)r.size.height, 0.0) };
             uint32_t st = SUISEI_ST_READY;
             if (_firstResponder == sv) st |= SUISEI_ST_FOCUSED;
             nextParent = [(SuiseiDocument *)_suiseiDoc upsertNodeWithParent:parentSem
@@ -626,17 +732,16 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
                                                                      states:st
                                                                     actions:acts
                                                                      bounds:sr];
-            _semToView[@(nextParent)] = sv;
+            _semToView[@(nextParent)] = [NSValue valueWithPointer:KUI_BRIDGE_CAST(const void *, sv)];
         }
-        [self kuiExportView:sv parentSem:nextParent];
+        [self kuiExportView:sv parentSem:nextParent depth:depth + 1u];
     }
 }
 
-- (void)kidoCompositeIfNeeded
+- (void)kidoCompositeWithClient:(id)cli surfaceID:(uint32_t)surfID
 {
     [self layoutIfNeeded];
-    id cli = [[UIApplication sharedApplication] kidoYozoraClient];
-    if (!cli || _yzWinID == 0u || _yzSurfID == 0u) return;
+    if (!cli || surfID == 0u) return;
 
     SEL attachSel = @selector(attachSurface:token:width:height:pixelFormat:bytesPerRow:scale120:acquireEvent:acquireValue:releaseEvent:releaseValue:);
     SEL commitSel = @selector(commitSurface:);
@@ -649,62 +754,98 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
         memset(&st, 0, sizeof(st));
         [surfLayer kidoCopyIOSurfaceState:&st];
         if (st.surface && st.width > 0u && st.height > 0u) {
-            if (st.hasToken && st.surfaceGen != _lastPresentedIOSurfGen) {
-                _lastPresentedIOSurfGen = st.surfaceGen;
-                uint32_t bpr = st.bytesPerRow ? st.bytesPerRow : st.width * 4u;
-                uint32_t fmt = st.pixelFormat ? st.pixelFormat : kUiFourccBGRA;
-                ((BOOL (*)(id, SEL, uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(
-                    cli, attachSel, _yzSurfID, st.token, st.width, st.height, fmt, bpr,
-                    _scale120, 0ULL, 0ULL, 0ULL, 0ULL);
-                ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, _yzSurfID);
+            uint32_t fmt = st.pixelFormat ? st.pixelFormat : kUiFourccBGRA;
+            uint32_t bpr = st.bytesPerRow ? st.bytesPerRow : st.width * 4u;
+            if (st.hasToken) {
+                if (st.surfaceGen != _lastPresentedIOSurfGen && bpr >= st.width * 4u) {
+                    _lastPresentedIOSurfGen = st.surfaceGen;
+                    ((BOOL (*)(id, SEL, uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(
+                        cli, attachSel, surfID, st.token, st.width, st.height, fmt, bpr,
+                        _scale120, 0ULL, 0ULL, 0ULL, 0ULL);
+                    ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, surfID);
+                    [self kuiSyncSuiseiTreeToClient:cli];
+                }
+                _needsComposite = NO;
                 KidoCAIOSurfaceStateRelease(&st);
-                [self kuiSyncSuiseiTreeToClient:cli];
                 return;
             }
-            /* Hardened SHM fallback when KMTL_FEAT_IOSURFACE == 0: publish IOSurface CPU pixels. */
-            void *(*getBaseFn)(void *) = (void *(*)(void *))dlsym(RTLD_DEFAULT, "KidoIOSurfaceGetBaseAddress");
-            if (!st.hasToken && getBaseFn && st.surfaceGen != _lastPresentedIOSurfGen) {
-                void *base = getBaseFn(st.surface);
-                uint32_t bpr = st.bytesPerRow ? st.bytesPerRow : st.width * 4u;
-                if (base && st.width <= YZ_SHM_MAX_DIM && st.height <= YZ_SHM_MAX_DIM) {
+            /* Hardened SHM fallback when KMTL_FEAT_IOSURFACE == 0: lock, publish, unlock. */
+            const kui_iosurf_vtable_t *ios = kui_iosurf();
+            if (ios->getBaseFn && st.surfaceGen != _lastPresentedIOSurfGen &&
+                st.width <= YZ_SHM_MAX_DIM && st.height <= YZ_SHM_MAX_DIM &&
+                bpr >= st.width * 4u) {
+                int32_t lockRc = ios->lockFn ? ios->lockFn(st.surface, kUiIoSurfLockRO, NULL) : 0;
+                if (lockRc == 0) {
+                    void *base = ios->getBaseFn(st.surface);
                     uint32_t slot = _shmSlot % kUiBackBufCount;
-                    _shmSlot++;
-                    if (!_shmWriter[slot].active || _shmWriter[slot].width != st.width || _shmWriter[slot].height != st.height) {
-                        yz_shm_writer_destroy(&_shmWriter[slot]);
-                        (void)yz_shm_writer_create(&_shmWriter[slot], st.width, st.height, bpr, kUiFourccBGRA);
+                    BOOL published = NO;
+                    if (base) {
+                        _shmSlot++;
+                        if (!_shmWriter[slot].active ||
+                            _shmWriter[slot].width != st.width ||
+                            _shmWriter[slot].height != st.height ||
+                            _shmWriter[slot].bytes_per_row != bpr ||
+                            _shmFmt[slot] != fmt) {
+                            yz_shm_writer_destroy(&_shmWriter[slot]);
+                            _shmFmt[slot] = 0u;
+                            if (yz_shm_writer_create(&_shmWriter[slot], st.width, st.height, bpr, fmt))
+                                _shmFmt[slot] = fmt;
+                        }
+                        if (_shmWriter[slot].active) {
+                            yz_shm_writer_publish(&_shmWriter[slot], base, bpr);
+                            published = YES;
+                        }
                     }
-                    if (_shmWriter[slot].active) {
-                        yz_shm_writer_publish(&_shmWriter[slot], base, bpr);
+                    if (ios->unlockFn)
+                        ios->unlockFn(st.surface, kUiIoSurfLockRO, NULL);
+                    if (published) {
                         _lastPresentedIOSurfGen = st.surfaceGen;
                         ((BOOL (*)(id, SEL, uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(
-                            cli, attachSel, _yzSurfID, _shmWriter[slot].token, st.width, st.height,
-                            kUiFourccBGRA, bpr, _scale120, 0ULL, 0ULL, 0ULL, 0ULL);
-                        ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, _yzSurfID);
-                        KidoCAIOSurfaceStateRelease(&st);
+                            cli, attachSel, surfID, _shmWriter[slot].token, st.width, st.height,
+                            fmt, _shmWriter[slot].bytes_per_row, _scale120, 0ULL, 0ULL, 0ULL, 0ULL);
+                        ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, surfID);
                         [self kuiSyncSuiseiTreeToClient:cli];
-                        return;
                     }
                 }
             }
+            /* Never fall through to Path 2 software rendering while a valid GPU IOSurface is active. */
+            _needsComposite = NO;
+            KidoCAIOSurfaceStateRelease(&st);
+            return;
         }
         KidoCAIOSurfaceStateRelease(&st);
     }
 
-    /* Path 2: Software/CoreGraphics UIView hierarchy composited into hardened SHM writer. */
+    /* Path 2: Software/CoreGraphics UIView hierarchy composited into hardened SHM writer (dirty-tracked). */
     const kido_ui_cg_vtable_t *cg = kui_cg();
     if (cg->createDeviceRGB && cg->createBitmapCtx && cg->bitmapGetData && cg->releaseContext && cg->releaseColorSpace) {
         CGRect b = self.bounds;
-        uint32_t pw = yz_scale_phys((uint32_t)fmax(1.0, fmin(b.size.width, (double)YZ_SHM_MAX_DIM)), _scale120);
-        uint32_t ph = yz_scale_phys((uint32_t)fmax(1.0, fmin(b.size.height, (double)YZ_SHM_MAX_DIM)), _scale120);
+        double lw = kui_clamp_d((double)b.size.width, 1.0, (double)YZ_SHM_MAX_DIM, 1.0);
+        double lh = kui_clamp_d((double)b.size.height, 1.0, (double)YZ_SHM_MAX_DIM, 1.0);
+        uint32_t pw = yz_scale_phys((uint32_t)lw, _scale120);
+        uint32_t ph = yz_scale_phys((uint32_t)lh, _scale120);
+        if (pw == 0u) pw = 1u;
+        if (ph == 0u) ph = 1u;
         if (pw > YZ_SHM_MAX_DIM) pw = YZ_SHM_MAX_DIM;
         if (ph > YZ_SHM_MAX_DIM) ph = YZ_SHM_MAX_DIM;
+        if (!_needsComposite && pw == _lastSwW && ph == _lastSwH)
+            return;
+        _needsComposite = NO;
+        _lastSwW = pw;
+        _lastSwH = ph;
         uint32_t bpr = pw * 4u;
         if ((uint64_t)bpr * (uint64_t)ph <= (uint64_t)(YZ_SHM_MAX_BYTES - sizeof(yz_shm_surf_hdr_t))) {
             uint32_t slot = _shmSlot % kUiBackBufCount;
             _shmSlot++;
-            if (!_shmWriter[slot].active || _shmWriter[slot].width != pw || _shmWriter[slot].height != ph) {
+            if (!_shmWriter[slot].active ||
+                _shmWriter[slot].width != pw ||
+                _shmWriter[slot].height != ph ||
+                _shmWriter[slot].bytes_per_row != bpr ||
+                _shmFmt[slot] != kUiFourccBGRA) {
                 yz_shm_writer_destroy(&_shmWriter[slot]);
-                (void)yz_shm_writer_create(&_shmWriter[slot], pw, ph, bpr, kUiFourccBGRA);
+                _shmFmt[slot] = 0u;
+                if (yz_shm_writer_create(&_shmWriter[slot], pw, ph, bpr, kUiFourccBGRA))
+                    _shmFmt[slot] = kUiFourccBGRA;
             }
             if (_shmWriter[slot].active) {
                 CGColorSpaceRef cs = cg->createDeviceRGB();
@@ -713,15 +854,19 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
                 if (cs) cg->releaseColorSpace(cs);
                 if (ctx) {
                     CGFloat sc = (CGFloat)_scale120 / (CGFloat)YZ_SCALE_BASE;
-                    if (cg->ctxScaleCTM && sc > 0.0) cg->ctxScaleCTM(ctx, sc, sc);
+                    if (sc > 0.0 && cg->ctxTranslateCTM && cg->ctxScaleCTM) {
+                        cg->ctxTranslateCTM(ctx, 0.0, (CGFloat)ph);
+                        cg->ctxScaleCTM(ctx, sc, -sc);
+                    }
                     [self kidoRenderIntoCGContext:ctx];
                     void *px = cg->bitmapGetData(ctx);
                     if (px) {
                         yz_shm_writer_publish(&_shmWriter[slot], px, bpr);
+                        _swRenderCount++;
                         ((BOOL (*)(id, SEL, uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(
-                            cli, attachSel, _yzSurfID, _shmWriter[slot].token, pw, ph,
-                            kUiFourccBGRA, bpr, _scale120, 0ULL, 0ULL, 0ULL, 0ULL);
-                        ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, _yzSurfID);
+                            cli, attachSel, surfID, _shmWriter[slot].token, pw, ph,
+                            kUiFourccBGRA, _shmWriter[slot].bytes_per_row, _scale120, 0ULL, 0ULL, 0ULL, 0ULL);
+                        ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, surfID);
                     }
                     cg->releaseContext(ctx);
                 }
@@ -729,6 +874,13 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
         }
     }
     [self kuiSyncSuiseiTreeToClient:cli];
+}
+
+- (void)kidoCompositeIfNeeded
+{
+    id cli = [[UIApplication sharedApplication] kidoYozoraClient];
+    if (!cli || _yzWinID == 0u || _yzSurfID == 0u) return;
+    [self kidoCompositeWithClient:cli surfaceID:_yzSurfID];
 }
 
 - (void)sendEvent:(UIEvent *)event
@@ -765,7 +917,8 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
 {
     if (input.length == 0u) return NO;
     UIResponder *cur = _firstResponder ?: self;
-    while (cur) {
+    uint32_t depth = 0u;
+    while (cur && depth < kUiMaxTreeDepth) {
         NSArray *cmds = cur.keyCommands;
         for (UIKeyCommand *kc in cmds) {
             if ([kc isKindOfClass:[UIKeyCommand class]] &&
@@ -780,6 +933,7 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
             }
         }
         cur = cur.nextResponder;
+        depth++;
     }
     return NO;
 }
@@ -788,7 +942,7 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
 {
     NSTimeInterval ts = (double)ev.timestamp_ns * 1e-9;
     CGPoint pt = CGPointMake((CGFloat)ev.x_q16 / 65536.0, (CGFloat)ev.y_q16 / 65536.0);
-    UIKeyModifierFlags mods = (UIKeyModifierFlags)(ev.flags & 0xFFFF0000u);
+    UIKeyModifierFlags mods = kui_map_modifiers(ev.flags);
     UIEventButtonMask btnMask = UIEventButtonMaskForButtonNumber((NSInteger)ev.code + 1);
 
     switch ((enum kmtl_input_ev_type)ev.type) {
@@ -958,9 +1112,10 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
 
 - (void)kidoHandleSuiseiAction:(yz_sem_action_t)act value:(NSString *)value
 {
-    UIView *v = _semToView[@(act.sem_id)];
+    NSValue *entry = _semToView[@(act.sem_id)];
+    UIView *v = [entry isKindOfClass:[NSValue class]] ? KUI_BRIDGE_CAST(UIView *, [entry pointerValue]) : nil;
     int32_t st = SUISEI_ERR_NOENT;
-    if (v) {
+    if (v && (v == self || [v isDescendantOfView:self])) {
         st = SUISEI_OK;
         if (act.action == SUISEI_ACT_PRESS && [v isKindOfClass:[UIButton class]]) {
             [(UIButton *)v sendActionsForControlEvents:UIControlEventTouchUpInside];
@@ -1004,13 +1159,14 @@ static UIApplication *gUiSharedApp = nil;
 }
 
 @synthesize delegate = _delegate;
-@synthesize keyWindow = _keyWindow;
 @synthesize applicationState = _applicationState;
 
 + (UIApplication *)sharedApplication
 {
-    if (!gUiSharedApp)
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         gUiSharedApp = [[self alloc] init];
+    });
     return gUiSharedApp;
 }
 
@@ -1030,12 +1186,38 @@ static UIApplication *gUiSharedApp = nil;
 
 - (void)dealloc
 {
+    id cli = _yozoraClient;
+    _yozoraClient = nil;
+    if (cli) {
+        if ([cli respondsToSelector:@selector(setOnInputEvent:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(cli, @selector(setOnInputEvent:), nil);
+        if ([cli respondsToSelector:@selector(setOnWindowConfig:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(cli, @selector(setOnWindowConfig:), nil);
+        if ([cli respondsToSelector:@selector(setOnIMECommit:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(cli, @selector(setOnIMECommit:), nil);
+        if ([cli respondsToSelector:@selector(setOnMenuInvoke:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(cli, @selector(setOnMenuInvoke:), nil);
+        if ([cli respondsToSelector:@selector(setOnSemanticAction:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(cli, @selector(setOnSemanticAction:), nil);
+        if ([cli respondsToSelector:@selector(setOnAppearance:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(cli, @selector(setOnAppearance:), nil);
+        if ([cli respondsToSelector:@selector(disconnect)])
+            ((void (*)(id, SEL))objc_msgSend)(cli, @selector(disconnect));
+        KUI_RELEASE(cli);
+    }
     KUI_RELEASE(_windowRefs);
     KUI_RELEASE(_connectedScenes);
     KUI_RELEASE(_openSessions);
-    KUI_RELEASE(_yozoraClient);
     pthread_mutex_destroy(&_lock);
     KUI_SUPER_DEALLOC();
+}
+
+- (UIWindow *)keyWindow
+{
+    pthread_mutex_lock(&_lock);
+    UIWindow *w = _keyWindow;
+    pthread_mutex_unlock(&_lock);
+    return w;
 }
 
 - (BOOL)supportsMultipleScenes { return YES; }
@@ -1059,13 +1241,17 @@ static UIApplication *gUiSharedApp = nil;
 
 - (NSSet *)connectedScenes
 {
+    pthread_mutex_lock(&_lock);
     NSSet *snap = KUI_COPY(_connectedScenes);
+    pthread_mutex_unlock(&_lock);
     return KUI_AUTORELEASE(snap);
 }
 
 - (NSSet *)openSessions
 {
+    pthread_mutex_lock(&_lock);
     NSSet *snap = KUI_COPY(_openSessions);
+    pthread_mutex_unlock(&_lock);
     return KUI_AUTORELEASE(snap);
 }
 
@@ -1091,18 +1277,33 @@ static UIApplication *gUiSharedApp = nil;
 
 - (void)kidoSetKeyWindow:(UIWindow *)window
 {
-    if (_keyWindow == window) return;
+    pthread_mutex_lock(&_lock);
+    if (_keyWindow == window) {
+        pthread_mutex_unlock(&_lock);
+        return;
+    }
     UIWindow *prev = _keyWindow;
     _keyWindow = window;
+    pthread_mutex_unlock(&_lock);
     [prev resignKeyWindow];
+}
+
+- (void)kidoClearResponderIfMatches:(UIResponder *)responder
+{
+    if (!responder) return;
+    NSArray *wins = [self windows];
+    for (UIWindow *w in wins)
+        [w kidoClearFirstResponderIfMatches:responder];
 }
 
 - (void)kidoRegisterScene:(UIScene *)scene
 {
     if (!scene) return;
+    pthread_mutex_lock(&_lock);
     [_connectedScenes addObject:scene];
     if (scene.session)
         [_openSessions addObject:scene.session];
+    pthread_mutex_unlock(&_lock);
 }
 
 - (UIWindow *)kuiWindowForYozoraID:(uint32_t)winID
@@ -1112,23 +1313,39 @@ static UIApplication *gUiSharedApp = nil;
         if ([w kidoYozoraWindowID] == winID)
             return w;
     }
-    return _keyWindow ?: (wins.count > 0u ? wins[0] : nil);
+    UIWindow *kw = self.keyWindow;
+    return kw ?: (wins.count > 0u ? wins[0] : nil);
 }
 
-- (id)kidoYozoraClient { return _yozoraClient; }
+- (id)kidoYozoraClient
+{
+    pthread_mutex_lock(&_lock);
+    id cli = _yozoraClient ? KUI_RETAIN(_yozoraClient) : nil;
+    pthread_mutex_unlock(&_lock);
+    return KUI_AUTORELEASE(cli);
+}
 
 - (void)kidoEnsureYozoraConnected
 {
-    if (_yozoraTried) return;
+    pthread_mutex_lock(&_lock);
+    if (_yozoraTried) {
+        pthread_mutex_unlock(&_lock);
+        return;
+    }
     _yozoraTried = YES;
+    pthread_mutex_unlock(&_lock);
+
     const char *env = getenv(YZ_ENV_DISPLAY);
     if (!env || env[0] == '\0') return;
 #ifdef __PUREDARWIN__
-    if (!NSClassFromString(@"YozoraClient")) {
-        (void)dlopen("/System/Library/Frameworks/Suisei.framework/Versions/A/Suisei", RTLD_LAZY | RTLD_GLOBAL);
-        (void)dlopen("/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface", RTLD_LAZY | RTLD_GLOBAL);
-        (void)dlopen("/System/Library/Frameworks/Yozora.framework/Versions/A/Yozora", RTLD_LAZY | RTLD_GLOBAL);
-    }
+    static dispatch_once_t dlOnce;
+    dispatch_once(&dlOnce, ^{
+        if (!NSClassFromString(@"YozoraClient")) {
+            (void)dlopen("/System/Library/Frameworks/Suisei.framework/Versions/A/Suisei", RTLD_LAZY | RTLD_GLOBAL);
+            (void)dlopen("/System/Library/Frameworks/IOSurface.framework/Versions/A/IOSurface", RTLD_LAZY | RTLD_GLOBAL);
+            (void)dlopen("/System/Library/Frameworks/Yozora.framework/Versions/A/Yozora", RTLD_LAZY | RTLD_GLOBAL);
+        }
+    });
 #endif
     Class yzCls = NSClassFromString(@"YozoraClient");
     if (!yzCls) return;
@@ -1144,7 +1361,11 @@ static UIApplication *gUiSharedApp = nil;
         KUI_RELEASE(cli);
         return;
     }
+    pthread_mutex_lock(&_lock);
+    id oldCli = _yozoraClient;
     _yozoraClient = cli;
+    pthread_mutex_unlock(&_lock);
+    KUI_RELEASE(oldCli);
 
     __unsafe_unretained UIApplication *weakApp = self;
     void (^onIn)(yz_input_ev_t) = ^(yz_input_ev_t ev) {
@@ -1197,7 +1418,8 @@ static UIApplication *gUiSharedApp = nil;
     if (!action) return NO;
     id tgt = target;
     if (!tgt) {
-        UIResponder *cur = _keyWindow.kidoFirstResponder ?: (UIResponder *)_keyWindow ?: self;
+        UIWindow *kw = self.keyWindow;
+        UIResponder *cur = kw.kidoFirstResponder ?: (UIResponder *)kw ?: self;
         tgt = [cur targetForAction:action withSender:sender];
     }
     if (tgt && [tgt respondsToSelector:action]) {
@@ -1253,8 +1475,12 @@ static UIApplication *gUiSharedApp = nil;
 {
     (void)options; (void)errorHandler;
     if (sceneSession) {
-        if (sceneSession.scene) [_connectedScenes removeObject:sceneSession.scene];
+        pthread_mutex_lock(&_lock);
+        UIScene *sc = sceneSession.scene ? KUI_RETAIN(sceneSession.scene) : nil;
+        if (sc) [_connectedScenes removeObject:sc];
         [_openSessions removeObject:sceneSession];
+        pthread_mutex_unlock(&_lock);
+        KUI_RELEASE(sc);
     }
 }
 
@@ -1272,8 +1498,9 @@ static UIApplication *gUiSharedApp = nil;
     SEL pollSel = @selector(pollEventsTimeoutMs:);
     while (_running && !gUiSigStop) {
         @autoreleasepool {
-            if (_yozoraClient && [_yozoraClient respondsToSelector:pollSel]) {
-                ((NSUInteger (*)(id, SEL, int))objc_msgSend)(_yozoraClient, pollSel, kUiPollSliceMs);
+            id cli = [self kidoYozoraClient];
+            if (cli && [cli respondsToSelector:pollSel]) {
+                ((NSUInteger (*)(id, SEL, int))objc_msgSend)(cli, pollSel, kUiPollSliceMs);
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, true);
             } else {
                 CFRunLoopRunInMode(kCFRunLoopDefaultMode, (double)kUiPollSliceMs * 0.001, true);
@@ -1356,6 +1583,7 @@ int UIApplicationMain(int argc, char *argv[],
             [w kidoSyncMenusToYozora];
 
         [app kidoRunMainLoop];
+        app.delegate = nil;
         KUI_RELEASE(delegate);
     }
     return 0;

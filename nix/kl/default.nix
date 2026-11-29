@@ -216,7 +216,9 @@ let
             libpam
             python3
             swiftRuntime
+            combine
             swiftOverlays
+            libswiftUIKit
             accelerate
             darwinSdk
             standard

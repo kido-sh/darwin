@@ -2458,6 +2458,19 @@ extension NSRunLoop {
   }
 }
 
+private let kMaxSafeFireSec: NSTimeInterval = 63_113_904_000.0
+
+private func _kidoSafeFireDate(_ refSec: NSTimeInterval) -> NSDate {
+  if refSec.isNaN {
+    return NSDate()
+  }
+  if !refSec.isFinite {
+    return refSec > 0.0 ? NSDate(timeIntervalSinceReferenceDate: kMaxSafeFireSec) : NSDate()
+  }
+  let clamped = Swift.min(Swift.max(refSec, -kMaxSafeFireSec), kMaxSafeFireSec)
+  return NSDate(timeIntervalSinceReferenceDate: clamped)
+}
+
 extension NSRunLoop: Combine.Scheduler {
   public var now: SchedulerTimeType {
     return SchedulerTimeType(Date())
@@ -2482,7 +2495,7 @@ extension NSRunLoop: Combine.Scheduler {
     _ action: @escaping () -> Void
   ) {
     _ = options
-    let fire = NSDate(timeIntervalSinceReferenceDate: date.date.timeIntervalSinceReferenceDate)
+    let fire = _kidoSafeFireDate(date.date.timeIntervalSinceReferenceDate)
     let timer = NSTimer(fire: fire, interval: 0.0, repeats: false) { _ in
       action()
     }
@@ -2500,7 +2513,7 @@ extension NSRunLoop: Combine.Scheduler {
     _ action: @escaping () -> Void
   ) -> Cancellable {
     _ = options
-    let fire = NSDate(timeIntervalSinceReferenceDate: date.date.timeIntervalSinceReferenceDate)
+    let fire = _kidoSafeFireDate(date.date.timeIntervalSinceReferenceDate)
     let step = (interval.timeInterval.isFinite && interval.timeInterval > 0.0)
       ? interval.timeInterval : 0.001
     let timer = NSTimer(fire: fire, interval: step, repeats: true) { _ in
@@ -2585,10 +2598,12 @@ private final class _FndNotificationSub<S: Subscriber>: Subscription
     _cancelled = true
     let center = _center
     let tok = _token
+    let ds = _downstream
     _center = nil
     _token = nil
     _downstream = nil
     kido_fnd_mutex_unlock(_mutex)
+    _ = ds
     if let c = center, let t = tok {
       c.removeObserver(t)
     }
@@ -2680,10 +2695,12 @@ private final class _FndTimerSub: Subscription {
 
   func cancel() {
     kido_fnd_mutex_lock(_mutex)
+    let ds = _downstream
     _downstream = nil
     let cb = _onCancel
     _onCancel = nil
     kido_fnd_mutex_unlock(_mutex)
+    _ = ds
     cb?(combineIdentifier)
   }
 }
@@ -2721,9 +2738,11 @@ extension NSTimer {
     deinit {
       kido_fnd_mutex_lock(_mutex)
       let t = _timer
+      let oldSubs = _subs
       _timer = nil
-      _subs.removeAll()
+      _subs = [:]
       kido_fnd_mutex_unlock(_mutex)
+      _ = oldSubs
       t?.invalidate()
       kido_fnd_mutex_destroy(_mutex)
     }
@@ -2734,8 +2753,9 @@ extension NSTimer {
       let sub = _FndTimerSub(downstream: subscriber) { [weak self] cid in
         guard let self = self else { return }
         kido_fnd_mutex_lock(self._mutex)
-        self._subs.removeValue(forKey: cid)
+        let removed = self._subs.removeValue(forKey: cid)
         kido_fnd_mutex_unlock(self._mutex)
+        _ = removed
       }
       kido_fnd_mutex_lock(_mutex)
       _subs[sub.combineIdentifier] = sub
@@ -2745,7 +2765,7 @@ extension NSTimer {
 
     public func connect() -> Cancellable {
       let step = (interval.isFinite && interval > 0.0) ? interval : 0.001
-      let fireDate = NSDate(timeIntervalSinceReferenceDate: Date().timeIntervalSinceReferenceDate + step)
+      let fireDate = _kidoSafeFireDate(Date().timeIntervalSinceReferenceDate + step)
       let timer = NSTimer(fire: fireDate, interval: step, repeats: true) { [weak self] _ in
         self?._fire()
       }
@@ -2762,10 +2782,13 @@ extension NSTimer {
         timer?.invalidate()
         guard let self = self else { return }
         kido_fnd_mutex_lock(self._mutex)
+        var droppedTimer: NSTimer?
         if self._timer === timer {
+          droppedTimer = self._timer
           self._timer = nil
         }
         kido_fnd_mutex_unlock(self._mutex)
+        _ = droppedTimer
       }
     }
 
@@ -2812,16 +2835,20 @@ private final class _KidoSessionTaskBox: @unchecked Sendable {
 
   func setTask(_ task: NSURLSessionDataTask) -> Bool {
     kido_fnd_mutex_lock(_mutex)
+    let prev = _task
     _task = task
     let wasCancelled = _cancelled
     kido_fnd_mutex_unlock(_mutex)
+    _ = prev
     return wasCancelled
   }
 
   func clearTask() {
     kido_fnd_mutex_lock(_mutex)
+    let prev = _task
     _task = nil
     kido_fnd_mutex_unlock(_mutex)
+    _ = prev
   }
 
   func cancel() {
@@ -2939,9 +2966,11 @@ private final class _FndDataTaskSub<S: Subscriber>: Subscription
       }
       self._cancelled = true
       let ds = self._downstream
+      let oldTask = self._task
       self._downstream = nil
       self._task = nil
       kido_fnd_mutex_unlock(self._mutex)
+      _ = oldTask
 
       guard let d = ds else { return }
       if let err = nsErr {
@@ -2973,9 +3002,11 @@ private final class _FndDataTaskSub<S: Subscriber>: Subscription
     kido_fnd_mutex_lock(_mutex)
     _cancelled = true
     let t = _task
+    let ds = _downstream
     _task = nil
     _downstream = nil
     kido_fnd_mutex_unlock(_mutex)
+    _ = ds
     t?.cancel()
   }
 }

@@ -110,6 +110,7 @@ public func - (time: DispatchTime, seconds: Double) -> DispatchTime {
   return time + (-seconds)
 }
 
+@frozen
 public enum DispatchTimeoutResult: Equatable {
   case success
   case timedOut
@@ -441,7 +442,7 @@ extension DispatchQueue {
       ExpressibleByFloatLiteral
     {
       public var magnitude: Int {
-        return abs(_nanoseconds)
+        return _nanoseconds == Int.min ? Int.max : abs(_nanoseconds)
       }
       internal var _nanoseconds: Int
 
@@ -499,15 +500,28 @@ extension DispatchQueue {
       }
 
       public static func + (lhs: Stride, rhs: Stride) -> Stride {
-        return Stride(.nanoseconds(lhs._nanoseconds + rhs._nanoseconds))
+        let (res, overflow) = lhs._nanoseconds.addingReportingOverflow(rhs._nanoseconds)
+        if overflow {
+          return Stride(.nanoseconds(rhs._nanoseconds >= 0 ? Int.max : Int.min))
+        }
+        return Stride(.nanoseconds(res))
       }
 
       public static func - (lhs: Stride, rhs: Stride) -> Stride {
-        return Stride(.nanoseconds(lhs._nanoseconds - rhs._nanoseconds))
+        let (res, overflow) = lhs._nanoseconds.subtractingReportingOverflow(rhs._nanoseconds)
+        if overflow {
+          return Stride(.nanoseconds(rhs._nanoseconds < 0 ? Int.max : Int.min))
+        }
+        return Stride(.nanoseconds(res))
       }
 
       public static func * (lhs: Stride, rhs: Stride) -> Stride {
-        return Stride(.nanoseconds(lhs._nanoseconds * rhs._nanoseconds))
+        let (res, overflow) = lhs._nanoseconds.multipliedReportingOverflow(by: rhs._nanoseconds)
+        if overflow {
+          let neg = (lhs._nanoseconds < 0) != (rhs._nanoseconds < 0)
+          return Stride(.nanoseconds(neg ? Int.min : Int.max))
+        }
+        return Stride(.nanoseconds(res))
       }
 
       public static func *= (lhs: inout Stride, rhs: Stride) {
@@ -903,7 +917,8 @@ extension DispatchQueue: Combine.Scheduler {
     _ action: @escaping () -> Void
   ) -> Cancellable {
     let timer = DispatchSource.makeTimerSource(queue: self)
-    let repNs = max(1, interval._nanoseconds)
+    /* Clamp non-positive intervals to 1 ms to prevent a 1 ns busy-spin timer storm. */
+    let repNs = interval._nanoseconds > 0 ? interval._nanoseconds : 1_000_000
     let leewayNs = max(0, tolerance._nanoseconds)
     timer.schedule(
       deadline: date.dispatchTime,

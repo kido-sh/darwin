@@ -71,7 +71,7 @@ stdenv.mkDerivation {
     "${clang21}/bin/clang" \
       -target "${arch}-apple-macosx14.0" \
       ${clangCpuFlags} \
-      -Os -fPIC -Wall -Wextra -Werror \
+      -Os -fPIC -fvisibility=hidden -Wall -Wextra -Werror \
       -isysroot "${sdkBase}" \
       -isystem "${libSystem}/usr/include" \
       -c combine_helpers.c \

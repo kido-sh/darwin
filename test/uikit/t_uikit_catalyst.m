@@ -288,12 +288,12 @@ static void testResponderKeyCommandsTextAndGestures(void)
         CHECK([kv becomeFirstResponder] && kv.isFirstResponder && win.kidoFirstResponder == kv,
               "UIResponder becomeFirstResponder updates window firstResponder");
 
-        /* Simulate Cmd+K via Yozora input event (keycode 40 = 'k') */
+        /* Simulate Cmd+K via Yozora input event (keycode 40 = 'k', KMTL_INPUT_MOD_META) */
         yz_input_ev_t ev;
         memset(&ev, 0, sizeof(ev));
         ev.type = KMTL_IN_EV_KEY_DOWN;
         ev.code = 40;
-        ev.flags = (uint32_t)UIKeyModifierCommand;
+        ev.flags = KMTL_INPUT_MOD_META;
         [win kidoHandleYozoraInputEvent:ev];
         CHECK(kv.cmdHits == 1, "UIKeyCommand dispatches Cmd+K on responder chain");
 
@@ -481,12 +481,404 @@ static void testMenusPasteboardDrawingAndTraits(void)
     }
 }
 
+/* --- Surface, Responder, Modifier, and Text Input Edge-Case Tests --- */
+
+@interface MockYozoraClient : NSObject {
+    int _attachCount;
+    int _commitCount;
+    uint32_t _lastBPR;
+    uint32_t _lastFmt;
+}
+@property (nonatomic, readonly) int attachCount;
+@property (nonatomic, readonly) int commitCount;
+@property (nonatomic, readonly) uint32_t lastBPR;
+@property (nonatomic, readonly) uint32_t lastFmt;
+@end
+
+@implementation MockYozoraClient
+@synthesize attachCount = _attachCount;
+@synthesize commitCount = _commitCount;
+@synthesize lastBPR = _lastBPR;
+@synthesize lastFmt = _lastFmt;
+
+- (BOOL)attachSurface:(uint32_t)surfID
+                token:(const uint8_t *)tok
+                width:(uint32_t)w
+               height:(uint32_t)h
+          pixelFormat:(uint32_t)fmt
+          bytesPerRow:(uint32_t)bpr
+             scale120:(uint32_t)sc
+         acquireEvent:(uint64_t)ae
+         acquireValue:(uint64_t)av
+         releaseEvent:(uint64_t)re
+         releaseValue:(uint64_t)rv
+{
+    (void)surfID; (void)tok; (void)w; (void)h; (void)sc;
+    (void)ae; (void)av; (void)re; (void)rv;
+    _attachCount++;
+    _lastFmt = fmt;
+    _lastBPR = bpr;
+    return YES;
+}
+
+- (BOOL)commitSurface:(uint32_t)surfID
+{
+    (void)surfID;
+    _commitCount++;
+    return YES;
+}
+@end
+
+@interface MockTokenSurfaceLayer : CAIOSurfaceLayer {
+    uint64_t _mockGen;
+}
+@property (nonatomic) uint64_t mockGen;
+@end
+
+@implementation MockTokenSurfaceLayer
+@synthesize mockGen = _mockGen;
+
+- (void)kidoCopyIOSurfaceState:(KidoCAIOSurfaceState *)outState
+{
+    if (!outState) return;
+    memset(outState, 0, sizeof(*outState));
+    outState->surface = (void *)CFRetain((CFTypeRef)@"mock-iosurf");
+    outState->width = 64u;
+    outState->height = 64u;
+    outState->pixelFormat = 0x42475241u;
+    outState->bytesPerRow = 256u;
+    outState->hasToken = 1u;
+    outState->token[0] = 0xABu;
+    outState->surfaceGen = _mockGen;
+}
+@end
+
+@interface MockTokenSurfaceView : UIView
+@end
+
+@implementation MockTokenSurfaceView
++ (Class)layerClass { return [MockTokenSurfaceLayer class]; }
+@end
+
+@interface ModVerifyView : UIView {
+    UIKeyModifierFlags _lastMods;
+    NSString *_lastChars;
+    int _cmdTHits;
+    int _twoArgHits;
+    BOOL _twoArgGotSender;
+}
+@property (nonatomic, readonly) UIKeyModifierFlags lastMods;
+@property (nonatomic, readonly, retain) NSString *lastChars;
+@property (nonatomic, readonly) int cmdTHits;
+@property (nonatomic, readonly) int twoArgHits;
+@property (nonatomic, readonly) BOOL twoArgGotSender;
+@end
+
+@implementation ModVerifyView
+@synthesize lastMods = _lastMods;
+@synthesize lastChars = _lastChars;
+@synthesize cmdTHits = _cmdTHits;
+@synthesize twoArgHits = _twoArgHits;
+@synthesize twoArgGotSender = _twoArgGotSender;
+
+- (void)dealloc
+{
+    KUI_RELEASE(_lastChars);
+    KUI_SUPER_DEALLOC();
+}
+
+- (BOOL)canBecomeFirstResponder { return YES; }
+
+- (NSArray *)keyCommands
+{
+    return @[ [UIKeyCommand keyCommandWithInput:@"t"
+                                  modifierFlags:UIKeyModifierCommand
+                                         action:@selector(onCmdT:)] ];
+}
+
+- (void)onCmdT:(id)sender { (void)sender; _cmdTHits++; }
+
+- (void)onTwoArgBtn:(id)sender withEvent:(UIEvent *)ev
+{
+    (void)ev;
+    _twoArgHits++;
+    if (sender != nil) _twoArgGotSender = YES;
+}
+
+- (void)pressesBegan:(NSSet *)presses withEvent:(UIEvent *)event
+{
+    UIPress *p = [presses anyObject];
+    _lastMods = event ? event.modifierFlags : 0;
+    NSString *next = p && p.key ? KUI_COPY(p.key.characters) : nil;
+    NSString *old = _lastChars;
+    _lastChars = next;
+    KUI_RELEASE(old);
+}
+@end
+
+static void *traitThreadWorker(void *arg)
+{
+    (void)arg;
+    @autoreleasepool {
+        UITraitCollection *tc = [UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleLight];
+        [UITraitCollection setCurrentTraitCollection:tc];
+        UITraitCollection *cur = [UITraitCollection currentTraitCollection];
+        if (cur.userInterfaceStyle != UIUserInterfaceStyleLight)
+            return (void *)(uintptr_t)0;
+        /* Leave set on exit so pthread_key destructor cleans it up without leak or UAF! */
+    }
+    return (void *)(uintptr_t)1;
+}
+
+static void testSurfaceResponderModifierAndTextEdges(void)
+{
+    @autoreleasepool {
+        /* CAIOSurfaceLayer with unchanged surfaceGen NEVER falls through to Path 2! */
+        UIWindow *gpuWin = KUI_AUTORELEASE([[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 128, 128)]);
+        MockTokenSurfaceView *tsv = KUI_AUTORELEASE([[MockTokenSurfaceView alloc] initWithFrame:CGRectMake(0, 0, 128, 128)]);
+        ((MockTokenSurfaceLayer *)tsv.layer).mockGen = 1ULL;
+        [gpuWin addSubview:tsv];
+        MockYozoraClient *cli = KUI_AUTORELEASE([[MockYozoraClient alloc] init]);
+        [gpuWin kidoCompositeWithClient:cli surfaceID:1u];
+        [gpuWin kidoCompositeWithClient:cli surfaceID:1u];
+        [gpuWin kidoCompositeWithClient:cli surfaceID:1u];
+        CHECK(cli.attachCount == 1 && cli.commitCount == 1 && gpuWin.kidoSoftwareRenderCount == 0u,
+              "CAIOSurfaceLayer unchanged surfaceGen does not fall through to Path 2 software render");
+        ((MockTokenSurfaceLayer *)tsv.layer).mockGen = 2ULL;
+        [gpuWin kidoCompositeWithClient:cli surfaceID:1u];
+        CHECK(cli.attachCount == 2 && gpuWin.kidoSoftwareRenderCount == 0u,
+              "CAIOSurfaceLayer new surfaceGen attaches GPU token cleanly");
+
+        /* Path 2 software window skips idle frames until marked dirty. */
+        UIWindow *swWin = KUI_AUTORELEASE([[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 64, 64)]);
+        UIView *swChild = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(4, 4, 20, 20)]);
+        swChild.backgroundColor = [UIColor blueColor];
+        [swWin addSubview:swChild];
+        MockYozoraClient *swCli = KUI_AUTORELEASE([[MockYozoraClient alloc] init]);
+        [swWin kidoCompositeWithClient:swCli surfaceID:2u];
+        [swWin kidoCompositeWithClient:swCli surfaceID:2u];
+        CHECK(swWin.kidoSoftwareRenderCount == 1u,
+              "Path 2 software compositing skips clean idle frames");
+        [swChild setNeedsDisplay];
+        [swWin kidoCompositeWithClient:swCli surfaceID:2u];
+        CHECK(swWin.kidoSoftwareRenderCount == 2u,
+              "Path 2 re-renders after subview setNeedsDisplay");
+
+        /* convertPoint:fromView:nil on detached UIView and UIWindow (no stack overflow!). */
+        UIView *detached = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(15, 25, 100, 100)]);
+        CGPoint pDet = [detached convertPoint:CGPointMake(35, 55) fromView:nil];
+        CHECK(fabs(pDet.x - 20.0) < 0.01 && fabs(pDet.y - 30.0) < 0.01,
+              "convertPoint:fromView:nil works on detached UIView without stack overflow");
+        CGPoint pWin = [swWin convertPoint:CGPointMake(12, 34) fromView:nil];
+        CHECK(fabs(pWin.x - 12.0) < 0.01 && fabs(pWin.y - 34.0) < 0.01,
+              "convertPoint:fromView:nil works on UIWindow without stack overflow");
+
+        /* Dangling touch target / firstResponder / focusedItem / UIWindowScene / UIAction self-drop. */
+        UIWindow *uafWin = KUI_AUTORELEASE([[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 200, 200)]);
+        [uafWin makeKeyWindow];
+        @autoreleasepool {
+            TestKeyView *ephem = [[TestKeyView alloc] initWithFrame:CGRectMake(0, 0, 200, 200)];
+            [uafWin addSubview:ephem];
+            yz_input_ev_t downEv;
+            memset(&downEv, 0, sizeof(downEv));
+            downEv.type = KMTL_IN_EV_BTN_DOWN;
+            downEv.x_q16 = 50 << 16;
+            downEv.y_q16 = 50 << 16;
+            [uafWin kidoHandleYozoraInputEvent:downEv];
+            [[UIFocusSystem focusSystemForEnvironment:uafWin] requestFocusUpdateToEnvironment:ephem];
+            CHECK(uafWin.kidoFirstResponder == ephem, "ephem became first responder");
+            [ephem removeFromSuperview];
+            KUI_RELEASE(ephem);
+        }
+        CHECK(uafWin.kidoFirstResponder == nil, "deallocated first responder cleared from window");
+        CHECK([UIFocusSystem focusSystemForEnvironment:uafWin].focusedItem == nil,
+              "deallocated focusedItem cleared from UIFocusSystem");
+        yz_input_ev_t upEv;
+        memset(&upEv, 0, sizeof(upEv));
+        upEv.type = KMTL_IN_EV_BTN_UP;
+        upEv.x_q16 = 50 << 16;
+        upEv.y_q16 = 50 << 16;
+        [uafWin kidoHandleYozoraInputEvent:upEv];
+        CHECK(YES, "BTN_UP after touch target dealloc completed with zero UAF");
+
+        /* UIWindowScene dealloc clears w.windowScene */
+        UIWindow *sceneWin = KUI_AUTORELEASE([[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 100, 100)]);
+        @autoreleasepool {
+            UISceneConfiguration *scfg = [UISceneConfiguration configurationWithName:@"t"
+                                                                         sessionRole:@"UIWindowSceneSessionRoleApplication"];
+            UISceneSession *ss = KUI_AUTORELEASE([[UISceneSession alloc] initWithKidoRole:scfg.role configuration:scfg]);
+            UIWindowScene *ws = [[UIWindowScene alloc] initWithSession:ss connectionOptions:nil];
+            sceneWin.windowScene = ws;
+            CHECK(sceneWin.windowScene == ws, "windowScene attached");
+            KUI_RELEASE(ws);
+        }
+        CHECK(sceneWin.windowScene == nil, "UIWindowScene dealloc cleared windowScene pointer");
+
+        /* UIAction handler clearing last external ref to action */
+        __block UIAction *selfDropAct = nil;
+        __block BOOL actRan = NO;
+        selfDropAct = KUI_RETAIN([UIAction actionWithTitle:@"Drop"
+                                                     image:nil
+                                                identifier:@"drop"
+                                                   handler:^(UIAction *a) {
+            (void)a;
+            actRan = YES;
+            UIAction *tmp = selfDropAct;
+            selfDropAct = nil;
+            KUI_RELEASE(tmp);
+            (void)tmp;
+        }]);
+        [selfDropAct performWithSender:nil target:nil];
+        CHECK(actRan && selfDropAct == nil, "UIAction survives self-release inside handler");
+
+        /* UITraitCollection TLS across pthread exit (destructor cleanup in both MRC & ARC). */
+        pthread_t tid;
+        void *ret = NULL;
+        CHECK(pthread_create(&tid, NULL, traitThreadWorker, NULL) == 0, "pthread_create succeeded");
+        pthread_join(tid, &ret);
+        CHECK(ret == (void *)(uintptr_t)1, "UITraitCollection TLS works and cleans up on thread exit");
+
+        /* Non-NSCopying identifier in UIEditMenuConfiguration & UIContextMenuConfiguration. */
+        NSObject *nonCopy = KUI_AUTORELEASE([[NSObject alloc] init]);
+        UIEditMenuConfiguration *ncEdit = [UIEditMenuConfiguration configurationWithIdentifier:nonCopy sourcePoint:CGPointMake(1, 2)];
+        UIContextMenuConfiguration *ncCtx = [UIContextMenuConfiguration configurationWithIdentifier:nonCopy previewProvider:nil actionProvider:nil];
+        CHECK(ncEdit.identifier == nonCopy && ncCtx.identifier == nonCopy,
+              "non-NSCopying identifier safely retained without crash");
+
+        /* UIDeferredMenuElement double/async completion guard. */
+        __block void (^stashedComp)(NSArray *) = nil;
+        void (^noopAct)(UIAction *) = ^(UIAction *a) { (void)a; };
+        UIDeferredMenuElement *dblDef = [UIDeferredMenuElement elementWithProvider:^(void (^comp)(NSArray *)) {
+            UIAction *a1 = [UIAction actionWithTitle:@"First" image:nil identifier:@"f1" handler:noopAct];
+            UIAction *a2 = [UIAction actionWithTitle:@"Second" image:nil identifier:@"f2" handler:noopAct];
+            comp(@[ a1 ]);
+            comp(@[ a2 ]);
+            stashedComp = KUI_COPY(comp);
+        }];
+        NSArray *resDef = [dblDef kidoResolveElements];
+        if (stashedComp) {
+            UIAction *a3 = [UIAction actionWithTitle:@"Late" image:nil identifier:@"f3" handler:noopAct];
+            stashedComp(@[ a3 ]);
+            KUI_RELEASE(stashedComp);
+            stashedComp = nil;
+        }
+        CHECK(resDef.count == 1u && [((UIMenuElement *)resDef[0]).title isEqualToString:@"First"],
+              "UIDeferredMenuElement ignores duplicate and late async completion calls");
+
+        /* Exact KMTL_INPUT_MOD_* -> UIKeyModifier* bitmask mapping (Cmd+T & Shift+A). */
+        CHECK(kui_map_modifiers(KMTL_INPUT_MOD_CAPS)  == UIKeyModifierAlphaShift, "CAPS -> AlphaShift");
+        CHECK(kui_map_modifiers(KMTL_INPUT_MOD_SHIFT) == UIKeyModifierShift,      "SHIFT -> Shift");
+        CHECK(kui_map_modifiers(KMTL_INPUT_MOD_CTRL)  == UIKeyModifierControl,    "CTRL -> Control");
+        CHECK(kui_map_modifiers(KMTL_INPUT_MOD_ALT)   == UIKeyModifierAlternate,  "ALT -> Alternate");
+        CHECK(kui_map_modifiers(KMTL_INPUT_MOD_META)  == UIKeyModifierCommand,    "META -> Command");
+
+        UIWindow *modWin = KUI_AUTORELEASE([[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 200, 200)]);
+        ModVerifyView *mv = KUI_AUTORELEASE([[ModVerifyView alloc] initWithFrame:CGRectMake(0, 0, 200, 200)]);
+        [modWin addSubview:mv];
+        [modWin makeKeyWindow];
+        [mv becomeFirstResponder];
+        yz_input_ev_t kev;
+        memset(&kev, 0, sizeof(kev));
+        kev.type = KMTL_IN_EV_KEY_DOWN;
+        kev.code = 17; /* 't' */
+        kev.flags = KMTL_INPUT_MOD_META;
+        [modWin kidoHandleYozoraInputEvent:kev];
+        CHECK(mv.cmdTHits == 1, "Cmd+T (KMTL_INPUT_MOD_META) dispatches UIKeyCommand");
+        kev.code = 0; /* 'a' */
+        kev.flags = KMTL_INPUT_MOD_SHIFT;
+        [modWin kidoHandleYozoraInputEvent:kev];
+        CHECK(mv.lastMods == UIKeyModifierShift && [mv.lastChars isEqualToString:@"A"],
+              "Shift+A (KMTL_INPUT_MOD_SHIFT) produces UIKeyModifierShift and 'A'");
+
+        /* UIGraphicsImageRenderer pixel budget cap & exception-safe @try/@finally cleanup. */
+        UIGraphicsImageRenderer *hugeRen = KUI_AUTORELEASE([[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(16384, 16384)]);
+        CHECK([hugeRen imageWithActions:^(UIGraphicsImageRendererContext *c) { (void)c; }] == nil,
+              "UIGraphicsImageRenderer rejects > 64 MiB pixel budget safely");
+        UIGraphicsImageRenderer *excRen = KUI_AUTORELEASE([[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(8, 8)]);
+        BOOL caught = NO;
+        @try {
+            (void)[excRen imageWithActions:^(UIGraphicsImageRendererContext *c) {
+                (void)c;
+                @throw [NSException exceptionWithName:@"KidoTestExc" reason:@"boom" userInfo:nil];
+            }];
+        } @catch (NSException *ex) {
+            (void)ex;
+            caught = YES;
+        }
+        CHECK(caught && UIGraphicsGetCurrentContext() == NULL,
+              "UIGraphicsImageRenderer pops context and cleans up on thrown exception");
+
+        /* VC cycle rejection, NaN frame guard, pan setTranslation:, 2-arg UIButton, gesture detach. */
+        TestVC *vcA = KUI_AUTORELEASE([[TestVC alloc] init]);
+        TestVC *vcB = KUI_AUTORELEASE([[TestVC alloc] init]);
+        [vcA addChildViewController:vcB];
+        [vcB addChildViewController:vcA];
+        CHECK(vcA.parentViewController == nil && vcB.parentViewController == vcA,
+              "addChildViewController rejects ancestor cycle");
+        [vcA presentViewController:vcB animated:NO completion:nil];
+        [vcB presentViewController:vcA animated:NO completion:nil];
+        CHECK(vcB.presentedViewController == nil && vcA.presentedViewController == vcB,
+              "presentViewController rejects presenting cycle");
+        [vcA dismissViewControllerAnimated:NO completion:nil];
+
+        UIView *nanV = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(10, 20, 30, 40)]);
+        nanV.frame = CGRectMake(NAN, 0, 50, 50);
+        CHECK(fabs(nanV.frame.origin.x - 10.0) < 0.01 && fabs(nanV.frame.size.width - 30.0) < 0.01,
+              "UIView setFrame ignores NaN rects");
+
+        UIView *g1 = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(0, 0, 100, 100)]);
+        UIView *g2 = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(0, 0, 100, 100)]);
+        UIPanGestureRecognizer *pan2 = KUI_AUTORELEASE([[UIPanGestureRecognizer alloc] initWithTarget:nil action:NULL]);
+        [g1 addGestureRecognizer:pan2];
+        [g2 addGestureRecognizer:pan2];
+        CHECK(g1.gestureRecognizers.count == 0u && g2.gestureRecognizers.count == 1u && pan2.view == g2,
+              "addGestureRecognizer detaches from previous view");
+
+        [pan2 kidoSetLocation:CGPointMake(50, 60)];
+        [pan2 setTranslation:KUI_POINT_ZERO inView:g2];
+        [pan2 kidoSetLocation:CGPointMake(55, 68)];
+        UIEvent *moveEv = KUI_AUTORELEASE([[UIEvent alloc] initWithKidoType:UIEventTypeTouches
+                                                                  timestamp:0.0
+                                                              modifierFlags:0
+                                                                 buttonMask:UIEventButtonMaskPrimary
+                                                                    touches:nil]);
+        [pan2 touchesMoved:[NSSet set] withEvent:moveEv];
+        CGPoint dtr = [pan2 translationInView:g2];
+        CHECK(fabs(dtr.x - 5.0) < 0.01 && fabs(dtr.y - 8.0) < 0.01,
+              "UIPanGestureRecognizer setTranslation updates start point for subsequent deltas");
+
+        UIButton *btn2 = [UIButton buttonWithType:UIButtonTypeSystem];
+        [btn2 addTarget:mv action:@selector(onTwoArgBtn:withEvent:) forControlEvents:UIControlEventTouchUpInside];
+        [btn2 sendActionsForControlEvents:UIControlEventTouchUpInside];
+        CHECK(mv.twoArgHits == 1 && mv.twoArgGotSender, "UIButton dispatches 2-arg (sender, event) actions safely");
+
+        /* UITextField OOB replaceRange, overflow positionFromPosition, and setMarkedText replacement. */
+        UITextField *tf2 = KUI_AUTORELEASE([[UITextField alloc] initWithFrame:CGRectMake(0, 0, 100, 30)]);
+        tf2.text = @"hi";
+        UITextRange *oob = [UITextRange kidoRangeWithStart:[UITextPosition kidoPositionWithOffset:999]
+                                                       end:[UITextPosition kidoPositionWithOffset:1005]];
+        [tf2 replaceRange:oob withText:@"!"];
+        CHECK([tf2.text isEqualToString:@"hi!"], "UITextField replaceRange clamps OOB start/end safely");
+        UITextPosition *ovf = [tf2 positionFromPosition:[UITextPosition kidoPositionWithOffset:2] offset:NSIntegerMax];
+        CHECK(ovf == nil, "UITextField positionFromPosition rejects signed integer overflow");
+        tf2.text = @"ab";
+        [tf2 setMarkedText:@"ni" selectedRange:NSMakeRange(2, 0)];
+        [tf2 setMarkedText:@"nihao" selectedRange:NSMakeRange(5, 0)];
+        CHECK([tf2.text isEqualToString:@"abnihao"] && tf2.markedTextRange != nil,
+              "UITextField setMarkedText replaces existing markedTextRange instead of duplicating");
+        [tf2 setMarkedText:@"" selectedRange:NSMakeRange(0, 0)];
+        CHECK([tf2.text isEqualToString:@"ab"] && tf2.markedTextRange == nil,
+              "UITextField empty setMarkedText removes existing marked range");
+    }
+}
+
 int main(void)
 {
     testLayerClassAndHierarchy();
     testViewControllerLifecycle();
     testResponderKeyCommandsTextAndGestures();
     testMenusPasteboardDrawingAndTraits();
+    testSurfaceResponderModifierAndTextEdges();
 #if __has_feature(objc_arc)
     const char *mode = "ARC";
 #else

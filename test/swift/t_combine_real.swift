@@ -486,14 +486,266 @@ private func testConcurrentStress() {
   check(modelChanges == threads * (perThread / 5), "4-thread @Published delivered all \(threads * (perThread / 5)) objectWillChange notifications (got \(modelChanges))")
 }
 
+private final class SelfOwnedVM {
+  var prop: Int = 0
+  var bag = Set<AnyCancellable>()
+  let onDeinit: () -> Void
+  init(onDeinit: @escaping () -> Void) { self.onDeinit = onDeinit }
+  deinit { onDeinit() }
+}
+
+private final class ManualDemandSub<T>: Subscriber {
+  typealias Input = T
+  typealias Failure = Never
+  var subscription: Subscription?
+  var values: [T] = []
+  var completions: Int = 0
+
+  func receive(subscription: Subscription) {
+    self.subscription = subscription
+  }
+
+  func receive(_ input: T) -> Subscribers.Demand {
+    values.append(input)
+    return .none
+  }
+
+  func receive(completion: Subscribers.Completion<Never>) {
+    _ = completion
+    completions += 1
+  }
+}
+
+private func testABIFrozenLayout() {
+  /* Exact Apple ARM64 @frozen MemoryLayout & Demand bit-representation assertions. */
+  check(MemoryLayout<Subscribers.Demand>.size == 8 && MemoryLayout<Subscribers.Demand>.stride == 8,
+        "Subscribers.Demand size == 8")
+  let unlimBits = unsafeBitCast(Subscribers.Demand.unlimited, to: UInt64.self)
+  let noneBits = unsafeBitCast(Subscribers.Demand.none, to: UInt64.self)
+  let max42Bits = unsafeBitCast(Subscribers.Demand.max(42), to: UInt64.self)
+  check(unlimBits == 0x8000_0000_0000_0000,
+        "Demand.unlimited raw bits == 0x8000000000000000 (got \(String(unlimBits, radix: 16)))")
+  check(noneBits == 0 && max42Bits == 42, "Demand.none == 0 and Demand.max(42) == 42")
+  check(Subscribers.Demand.unlimited.max == nil && Subscribers.Demand.max(7).max == 7,
+        "Demand.max property matches bit encoding")
+  check((Subscribers.Demand.max(Int.max) + 1) == .unlimited,
+        "Demand addition overflow saturates to .unlimited")
+  check(MemoryLayout<Subscribers.Completion<Never>>.size == 1,
+        "Completion<Never> size == 1")
+  check(MemoryLayout<Subscribers.Completion<TestErr>>.size == 1,
+        "Completion<TestErr> size == 1")
+  check(MemoryLayout<Subscribers.Completion<Error>>.size == 8,
+        "Completion<Error> size == 8")
+  check(MemoryLayout<AnyPublisher<Int, Never>>.size == 8,
+        "AnyPublisher<Int, Never> size == 8")
+  check(MemoryLayout<AnySubscriber<Int, Never>>.size == 64,
+        "AnySubscriber<Int, Never> size == 64 (got \(MemoryLayout<AnySubscriber<Int, Never>>.size))")
+  check(MemoryLayout<CombineIdentifier>.size == 8,
+        "CombineIdentifier size == 8")
+}
+
+private func testDemandLifecycleAndConcurrencyEdges() {
+  /* Self-retaining Assign completing when owner has zero external refs (no mutex self-deadlock). */
+  var vmDeinitCount = 0
+  let assignPub = PassthroughSubject<Int, Never>()
+  var observedProp = 0
+  do {
+    let vm = SelfOwnedVM { vmDeinitCount += 1 }
+    assignPub.assign(to: \.prop, on: vm).store(in: &vm.bag)
+    assignPub.send(42)
+    observedProp = vm.prop
+  }
+  check(observedProp == 42 && vmDeinitCount == 0, "vm stayed alive while Assign held strong ref")
+  assignPub.send(completion: .finished)
+  check(vmDeinitCount == 1, "Assign release outside lock triggered vm deinit with zero self-deadlock")
+
+  /* Sink closure capturing owner whose deinit cancels the sink's AnyCancellable. */
+  var sinkVmDeinit = 0
+  let sinkPub = PassthroughSubject<Int, Never>()
+  do {
+    let vm = SelfOwnedVM { sinkVmDeinit += 1 }
+    sinkPub.sink(
+      receiveCompletion: { _ in _ = vm.prop },
+      receiveValue: { vm.prop = $0 }
+    ).store(in: &vm.bag)
+    sinkPub.send(7)
+  }
+  sinkPub.send(completion: .finished)
+  check(sinkVmDeinit == 1, "Sink closure drop outside lock triggered vm deinit cleanly")
+
+  /* Autoconnect delivers without external ref to Autoconnect object + sync-cancel/reconnect. */
+  let acSubj = PassthroughSubject<Int, Never>()
+  var acVals: [Int] = []
+  let acCanc = acSubj.makeConnectable().autoconnect().sink { acVals.append($0) }
+  acSubj.send(10)
+  acSubj.send(20)
+  check(acVals == [10, 20], "makeConnectable().autoconnect().sink delivers with no external Autoconnect ref")
+  acCanc.cancel()
+
+  var acConnects = 0
+  var acCancels = 0
+  let acRe = acSubj.handleEvents(
+    receiveSubscription: { _ in acConnects += 1 },
+    receiveCancel: { acCancels += 1 }
+  ).makeConnectable().autoconnect()
+  var firstCanc: AnyCancellable?
+  var syncVals: [Int] = []
+  firstCanc = acRe.sink { v in
+    syncVals.append(v)
+    firstCanc?.cancel()
+  }
+  acSubj.send(1)
+  acSubj.send(2)
+  check(syncVals == [1] && acConnects == 1 && acCancels == 1,
+        "Autoconnect sync cancel drops connection cleanly")
+  var reconnVals: [Int] = []
+  let secondCanc = acRe.sink { reconnVals.append($0) }
+  acSubj.send(3)
+  check(reconnVals == [3] && acConnects == 2,
+        "Autoconnect reconnects cleanly after prior cancellation")
+  secondCanc.cancel()
+
+  /* AsyncPublisher iterator deinit cancels upstream immediately (zero retain cycle) + bounded stream. */
+  var asyncCancelled = false
+  let apSubj = PassthroughSubject<Int, Never>()
+  do {
+    let pub = apSubj.handleEvents(receiveCancel: { asyncCancelled = true })
+    let iter = pub.values.makeAsyncIterator()
+    _ = iter
+  }
+  check(asyncCancelled, "AsyncPublisher iterator deinit cancels upstream subscription (zero retain cycle)")
+
+  let sem500 = DispatchSemaphore(value: 0)
+  var got500 = 0
+  var sum500 = 0
+  Task {
+    for await v in (0..<500).publisher.values {
+      got500 += 1
+      sum500 += v
+    }
+    sem500.signal()
+  }
+  let wait500 = sem500.wait(timeout: .now() + .seconds(5))
+  check(wait500 == .success && got500 == 500 && sum500 == 499 * 500 / 2,
+        "AsyncPublisher bounded demand-driven stream delivers 500 elements intact")
+
+  /* Future async fulfill without external Future ref + zero-demand buffering. */
+  let futSem = DispatchSemaphore(value: 0)
+  var futVal = 0
+  var futFin = false
+  var futBag = Set<AnyCancellable>()
+  Future<Int, Never> { promise in
+    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(15)) {
+      promise(.success(321))
+    }
+  }.sink(
+    receiveCompletion: { _ in
+      futFin = true
+      futSem.signal()
+    },
+    receiveValue: { futVal = $0 }
+  ).store(in: &futBag)
+  check(futSem.wait(timeout: .now() + .seconds(5)) == .success && futVal == 321 && futFin,
+        "Async Future stays retained until promise fulfills")
+
+  let syncFut = Future<Int, Never> { $0(.success(555)) }
+  let manSub = ManualDemandSub<Int>()
+  syncFut.subscribe(manSub)
+  check(manSub.values.isEmpty && manSub.completions == 0,
+        "Future buffers fulfilled value while demand == 0")
+  manSub.subscription?.request(.max(1))
+  check(manSub.values == [555] && manSub.completions == 1,
+        "Future delivers buffered value and completion on demand > 0")
+
+  /* assign(to: &$published) lifecycle, objectWillChange, re-assignment, and deinit cancel. */
+  var p1Canc = 0
+  var p2Canc = 0
+  var wcHits = 0
+  let pSrc1 = PassthroughSubject<Int, Never>()
+  let pSrc2 = PassthroughSubject<Int, Never>()
+  do {
+    let m = TestModel()
+    let wc = m.objectWillChange.sink { wcHits += 1 }
+    pSrc1.handleEvents(receiveCancel: { p1Canc += 1 }).assign(to: &m.$count)
+    pSrc1.send(101)
+    check(m.count == 101 && wcHits == 1, "assign(to: &$published) updates value and fires objectWillChange")
+    pSrc2.handleEvents(receiveCancel: { p2Canc += 1 }).assign(to: &m.$count)
+    check(p1Canc == 1, "re-assigning to &$published cancels previous subscription")
+    pSrc1.send(102)
+    pSrc2.send(202)
+    check(m.count == 202 && wcHits == 2, "new assign(to: &$published) drives property cleanly")
+    wc.cancel()
+  }
+  check(p2Canc == 1, "assign(to: &$published) cancels subscription when owner model deinits")
+
+  /* subscribe(on:) immediate cancel before scheduler runs. */
+  let sched = VirtualScheduler()
+  var subOnVals: [Int] = []
+  let subOnSrc = PassthroughSubject<Int, Never>()
+  let subOnC = subOnSrc.subscribe(on: sched).sink { subOnVals.append($0) }
+  subOnC.cancel()
+  sched.advance(by: .milliseconds(10))
+  subOnSrc.send(99)
+  check(subOnVals.isEmpty, "subscribe(on:) immediate cancel prevents late delivery")
+
+  /* dropFirst multi-request, receive(on:) FIFO ordering, flatMap/switchToLatest async inner, combineLatest zero-demand. */
+  let dropSub = ManualDemandSub<Int>()
+  [1, 2, 3, 4, 5].publisher.dropFirst(2).subscribe(dropSub)
+  dropSub.subscription?.request(.max(1))
+  dropSub.subscription?.request(.max(1))
+  check(dropSub.values == [3, 4], "dropFirst handles incremental max(1) demand without over-dropping")
+
+  var roOrder: [String] = []
+  let roPub = PassthroughSubject<Int, Never>()
+  let roC = roPub.receive(on: sched).sink(
+    receiveCompletion: { _ in roOrder.append("done") },
+    receiveValue: { roOrder.append("v\($0)") }
+  )
+  roPub.send(1)
+  roPub.send(2)
+  roPub.send(completion: .finished)
+  sched.advance(by: .milliseconds(10))
+  check(roOrder == ["v1", "v2", "done"], "receive(on:) preserves FIFO ordering between values and completion")
+  roC.cancel()
+
+  let fmOuter = PassthroughSubject<PassthroughSubject<Int, Never>, Never>()
+  let fmInner = PassthroughSubject<Int, Never>()
+  var fmDone = false
+  var fmVals: [Int] = []
+  let fmC = fmOuter.flatMap { $0 }.sink(
+    receiveCompletion: { _ in fmDone = true },
+    receiveValue: { fmVals.append($0) }
+  )
+  fmOuter.send(fmInner)
+  fmOuter.send(completion: .finished)
+  check(!fmDone, "flatMap does not finish while active inner publisher is still open")
+  fmInner.send(88)
+  fmInner.send(completion: .finished)
+  check(fmVals == [88] && fmDone, "flatMap finishes after active inner completes")
+  fmC.cancel()
+
+  let clA = PassthroughSubject<Int, Never>()
+  let clB = PassthroughSubject<Int, Never>()
+  let clSub = ManualDemandSub<(Int, Int)>()
+  clA.combineLatest(clB).subscribe(clSub)
+  clA.send(1)
+  clB.send(2)
+  check(clSub.values.isEmpty, "combineLatest buffers when downstream demand == 0")
+  clSub.subscription?.request(.max(1))
+  check(clSub.values.count == 1 && clSub.values[0].0 == 1 && clSub.values[0].1 == 2,
+        "combineLatest flushes pending pair on demand > 0")
+}
+
 @main
 struct CombineRealTestMain {
   static func main() {
+    testABIFrozenLayout()
     testSubjectsAndCancel()
     testPublishedAndObservableObject()
     testOperators()
     testSchedulerOperators()
     testAsyncPublisher()
+    testDemandLifecycleAndConcurrencyEdges()
     testConcurrentStress()
     print("Combine real host suite: \(gPassed) passed, \(gFailed) failed")
     if gFailed != 0 {

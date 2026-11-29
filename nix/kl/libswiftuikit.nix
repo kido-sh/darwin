@@ -175,6 +175,23 @@ stdenv.mkDerivation {
       exit 1
     fi
 
+    ${lib.optionalString (arch == "arm64") ''
+    # ARMv8.0-A ISA portability scan (reject LSE/PAC/SVE/SME/FP16 on arm64).
+    "${t}-objdump" -d --no-show-raw-insn "$out/System/iOSSupport/usr/lib/swift/libswiftUIKit.dylib" > "$TMPDIR/disasm.txt"
+    bad_insns=$(LC_ALL=C awk '
+      /^[[:space:]]*[0-9a-f]+:/ {
+        mnem = tolower($2);
+        if (mnem ~ /^(ldadd|stadd|swp|cas|casp|ldclr|stclr|ldset|stset|ldeor|steor|ldsmax|ldsmin|ldumax|ldumin|stsmax|stsmin|stumax|stumin|ldlar|stllr|pac|aut|xpac|braa|brab|blraa|blrab|retaa|retab|ldraa|ldrab|bti|sb$|whilel|whileh|whileg|ptrue|pfalse|ptest|smstart|smstop)/) {
+          print mnem;
+        }
+      }
+    ' "$TMPDIR/disasm.txt" | sort -u)
+    if [ -n "$bad_insns" ]; then
+      echo "ERROR: libswiftUIKit.dylib contains forbidden ARMv8.1+ instructions: $bad_insns" >&2
+      exit 1
+    fi
+    ''}
+
     cp "$TMPDIR/mods/UIKit.swiftmodule" \
        "$dev/lib/swift/macosx/UIKit.swiftmodule/${arch}-apple-macos.swiftmodule"
     ln -s "$out/System/iOSSupport/usr/lib/swift/libswiftUIKit.dylib" \

@@ -456,6 +456,33 @@ let
       where = "/System/Library/Frameworks/GameController.framework";
     }
     {
+      name = "Combine";
+      version = inTreeVersion;
+      spdx = "Apache-2.0";
+      purpose = "FRAMEWORK";
+      downloadLocation = "https://github.com/kido-sh/darwin";
+      supplier = "Organization: The kido authors";
+      where = "/System/Library/Frameworks/Combine.framework";
+    }
+    {
+      name = "UIKit";
+      version = inTreeVersion;
+      spdx = "Apache-2.0";
+      purpose = "FRAMEWORK";
+      downloadLocation = "https://github.com/kido-sh/darwin";
+      supplier = "Organization: The kido authors";
+      where = "/System/iOSSupport/System/Library/Frameworks/UIKit.framework";
+    }
+    {
+      name = "libswiftUIKit";
+      version = inTreeVersion;
+      spdx = "Apache-2.0";
+      purpose = "LIBRARY";
+      downloadLocation = "https://github.com/kido-sh/darwin";
+      supplier = "Organization: The kido authors";
+      where = "/System/iOSSupport/usr/lib/swift/libswiftUIKit.dylib";
+    }
+    {
       name = "compat-stubs";
       version = inTreeVersion;
       spdx = "Apache-2.0";
