@@ -25,6 +25,7 @@
 @property (nonatomic, copy) void (^onIMECommit)(uint32_t winID, NSString *text);
 @property (nonatomic, copy) void (^onAppearance)(yz_appear_t appear);
 @property (nonatomic, copy) void (^onWindowConfig)(uint32_t winID, yz_win_config_t config);
+@property (nonatomic, copy) void (^onMenuInvoke)(uint32_t winID, uint32_t itemID);
 @property (nonatomic, copy) void (^onSemanticAction)(yz_sem_action_t act, NSString *value);
 @property (nonatomic, copy) void (^onSemanticReply)(uint32_t reqID, NSData *payload);
 
@@ -55,6 +56,7 @@
 
 /* Window domain. */
 - (uint32_t)createWindowWithConfig:(yz_win_config_t)config;
+- (BOOL)updateWindowConfig:(yz_win_config_t)config forWindow:(uint32_t)windowID;
 - (BOOL)setWindowTitle:(NSString *)title forWindow:(uint32_t)windowID;
 - (BOOL)destroyWindow:(uint32_t)windowID;
 

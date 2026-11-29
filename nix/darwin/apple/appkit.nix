@@ -35,14 +35,16 @@ stdenv.mkDerivation {
 
     export DARWIN_SDK_ROOT="${appleSdk}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
 
-    mkdir -p cf-headers
+    mkdir -p cf-headers ak-headers
     ln -s ${corefoundation}/include cf-headers/CoreFoundation
+    ln -s "$(pwd)/src/Frameworks/AppKit/Headers" ak-headers/AppKit
 
     CFLAGS="-x objective-c -fno-objc-arc -fblocks -fPIC -O2 -DNDEBUG -D__PUREDARWIN__=1 \
       -Wall -Wextra -Werror \
       -isysroot $DARWIN_SDK_ROOT \
       -Isrc/Frameworks/AppKit \
       -Isrc/Frameworks/AppKit/Headers \
+      -Iak-headers \
       -I${coregraphics}/usr/include \
       -I${coretext}/usr/include \
       -Isrc/Frameworks/SkyLight \
@@ -50,13 +52,14 @@ stdenv.mkDerivation {
       -Isrc/Frameworks/Suisei \
       -Isrc/Frameworks/IOSurface \
       -Isrc/Frameworks/Metal \
-      -I${foundation}/usr/include \
+      -isystem ${../../kl/darwin-sdk} \
+      -isystem ${foundation}/usr/include \
       -isystem cf-headers \
       -I${libobjc}/usr/include \
       -I${libSystem}/usr/include \
       -isystem ${corefoundation}/include"
 
-    for f in KidoAKBase KidoAKMetalHost KidoAKView KidoAKWindow KidoAKApplication; do
+    for f in KidoAKBase KidoAKDrawing KidoAKNib KidoAKControllers KidoAKMetalHost KidoAKView KidoAKControls KidoAKStatusBar KidoAKWindow KidoAKApplication; do
       ${cc} $CFLAGS -c "src/Frameworks/AppKit/$f.m" -o "$f.o"
     done
 
@@ -67,6 +70,7 @@ stdenv.mkDerivation {
       -L${iosurface}/usr/lib -L${suisei}/usr/lib -L${yozora}/usr/lib \
       -L${skylight}/usr/lib -L${coregraphics}/usr/lib -L${coretext}/usr/lib \
       -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib \
+      -Wl,-dylib_file,/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight:${skylight}/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight \
       -Wl,-platform_version,macos,26.5,26.5 \
       -Wl,-compatibility_version,45.0.0 \
       -Wl,-current_version,2775.0.0 \
@@ -74,15 +78,17 @@ stdenv.mkDerivation {
       -Wl,-fixup_chains \
       -lCoreText -lCoreGraphics -lSkyLight -lYozora -lSuisei -lIOSurface \
       -lQuartzCore -lMetal -lobjc -lFoundation -lCoreFoundation -lSystem \
-      -o AppKit KidoAKBase.o KidoAKMetalHost.o KidoAKView.o KidoAKWindow.o KidoAKApplication.o
+      -o AppKit KidoAKBase.o KidoAKDrawing.o KidoAKNib.o KidoAKControllers.o KidoAKMetalHost.o KidoAKView.o KidoAKControls.o KidoAKStatusBar.o KidoAKWindow.o KidoAKApplication.o
 
     # Build unmodified standard macOS AppKit + CoreText + CoreGraphics + Metal demo app.
     ${cc} -x objective-c -fno-objc-arc -fblocks -O2 -DNDEBUG -Wall -Wextra -Werror \
       -isysroot "$DARWIN_SDK_ROOT" \
       -Isrc/Frameworks/AppKit/Headers \
+      -Iak-headers \
       -I${coregraphics}/usr/include \
       -I${coretext}/usr/include \
-      -I${foundation}/usr/include \
+      -isystem ${../../kl/darwin-sdk} \
+      -isystem ${foundation}/usr/include \
       -isystem cf-headers \
       -I${libobjc}/usr/include \
       -I${libSystem}/usr/include \
@@ -95,6 +101,7 @@ stdenv.mkDerivation {
       -L${foundation}/usr/lib -L${metal}/usr/lib -L${quartzcore}/usr/lib \
       -L${coregraphics}/usr/lib -L${coretext}/usr/lib \
       -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib \
+      -Wl,-dylib_file,/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight:${skylight}/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight \
       -Wl,-dylinker_install_name,/usr/lib/dyld \
       -Wl,-platform_version,macos,26.5,26.5 \
       -Wl,-fixup_chains \

@@ -329,6 +329,7 @@ let
     corefoundation = coreFoundationArm64Build;
     foundation = foundationArm64Build;
     metal = metalArm64Build;
+    skylight = skyLightArm64Build;
     coregraphics = coreGraphicsArm64Build;
     harfbuzz = harfbuzzArm64Build;
   };

@@ -5,6 +5,8 @@
  * Clean-room CoreGraphics.framework public umbrella header (Apple ABI compatible).
  */
 #pragma once
+#ifndef KIDO_COREGRAPHICS_H
+#define KIDO_COREGRAPHICS_H
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdbool.h>
@@ -314,6 +316,8 @@ typedef void (*CGPathApplierFunction)(void *info, const CGPathElement *element);
 KCG_EXPORT CGMutablePathRef CGPathCreateMutable(void);
 KCG_EXPORT CGPathRef CGPathCreateCopy(CGPathRef path);
 KCG_EXPORT CGMutablePathRef CGPathCreateMutableCopy(CGPathRef path);
+KCG_EXPORT CGPathRef CGPathCreateCopyByTransformingPath(CGPathRef path, const CGAffineTransform *transform);
+KCG_EXPORT CGMutablePathRef CGPathCreateMutableCopyByTransformingPath(CGPathRef path, const CGAffineTransform *transform);
 KCG_EXPORT CGPathRef CGPathCreateWithRect(CGRect rect, const CGAffineTransform *transform);
 KCG_EXPORT CGPathRef CGPathCreateWithEllipseInRect(CGRect rect, const CGAffineTransform *transform);
 KCG_EXPORT CGPathRef CGPathCreateWithRoundedRect(CGRect rect,
@@ -535,6 +539,11 @@ typedef void (*KidoCGGlyphDrawCallback)(CGContextRef ctx,
                                         size_t count);
 
 KCG_EXPORT void KidoCGRegisterGlyphDrawCallback(KidoCGGlyphDrawCallback cb);
+KCG_EXPORT size_t KidoCGPathGetElementCount(CGPathRef path);
+KCG_EXPORT bool KidoCGPathGetElementAtIndex(CGPathRef path,
+                                            size_t index,
+                                            CGPathElementType *outType,
+                                            CGPoint outPoints[3]);
 KCG_EXPORT void KidoCGContextGetFillRGBA(CGContextRef c, float outRGBA[4]);
 KCG_EXPORT void KidoCGContextGetStrokeRGBA(CGContextRef c, float outRGBA[4]);
 KCG_EXPORT CGFloat KidoCGContextGetAlpha(CGContextRef c);
@@ -573,3 +582,4 @@ KCG_EXPORT id KidoCGContextCreateMTLTexture(CGContextRef c, id mtlDevice);
 #ifdef __cplusplus
 }
 #endif
+#endif /* KIDO_COREGRAPHICS_H */

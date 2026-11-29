@@ -9,16 +9,17 @@
 #import "KidoAppKitInternal.h"
 
 #include <math.h>
+#include <objc/message.h>
 #include <string.h>
 
 /* --- Shared CoreText Label Helper --- */
 
-static void kak_draw_ct_text(CGContextRef ctx,
-                             NSString *text,
-                             NSFont *font,
-                             NSColor *color,
-                             NSRect rect,
-                             NSTextAlignment align)
+void KidoAKDrawCTText(CGContextRef ctx,
+                      NSString *text,
+                      NSFont *font,
+                      NSColor *color,
+                      NSRect rect,
+                      NSTextAlignment align)
 {
     if (!ctx || !text || text.length == 0u) return;
     NSFont *useFont = font ?: [NSFont systemFontOfSize:13.0];
@@ -65,7 +66,11 @@ static void kak_draw_ct_text(CGContextRef ctx,
     __unsafe_unretained NSWindow *_window;
     BOOL _wantsLayer;
     CALayer *_layer;
+    NSShadow *_shadow;
     BOOL _needsDisplay;
+    NSAutoresizingMaskOptions _autoresizingMask;
+    BOOL _translatesAutoresizingMaskIntoConstraints;
+    NSMutableArray *_constraints;
 }
 
 @synthesize hidden = _hidden;
@@ -75,7 +80,10 @@ static void kak_draw_ct_text(CGContextRef ctx,
 @synthesize superview = _superview;
 @synthesize window = _window;
 @synthesize wantsLayer = _wantsLayer;
+@synthesize shadow = _shadow;
 @synthesize needsDisplay = _needsDisplay;
+@synthesize autoresizingMask = _autoresizingMask;
+@synthesize translatesAutoresizingMaskIntoConstraints = _translatesAutoresizingMaskIntoConstraints;
 
 - (instancetype)init { return [self initWithFrame:NSZeroRect]; }
 
@@ -87,7 +95,51 @@ static void kak_draw_ct_text(CGContextRef ctx,
         _bounds = NSMakeRect(0.0, 0.0, frameRect.size.width, frameRect.size.height);
         _alphaValue = 1.0;
         _subviews = [[NSMutableArray alloc] init];
+        _constraints = [[NSMutableArray alloc] init];
+        _translatesAutoresizingMaskIntoConstraints = YES;
         _needsDisplay = YES;
+    }
+    return self;
+}
+
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    NSRect f = NSZeroRect;
+    if (coder) {
+        if ([coder containsValueForKey:@"NSFrame"]) {
+            f = [coder decodeRectForKey:@"NSFrame"];
+        } else if ([coder containsValueForKey:@"NSFrameSize"]) {
+            NSSize sz = [coder decodeSizeForKey:@"NSFrameSize"];
+            f = NSMakeRect(0.0, 0.0, sz.width, sz.height);
+        }
+    }
+    self = [self initWithFrame:f];
+    if (self && coder) {
+        NSInteger vflags = [coder decodeIntegerForKey:@"NSvFlags"];
+        _autoresizingMask = (NSAutoresizingMaskOptions)(vflags & 0x3Fu);
+        if ([coder containsValueForKey:@"NSDoNotTranslateAutoresizingMask"])
+            _translatesAutoresizingMaskIntoConstraints = ![coder decodeBoolForKey:@"NSDoNotTranslateAutoresizingMask"];
+        if ([coder containsValueForKey:@"NSHidden"])
+            _hidden = [coder decodeBoolForKey:@"NSHidden"];
+        if ([coder containsValueForKey:@"NSTag"])
+            _tag = [coder decodeIntegerForKey:@"NSTag"];
+        id ident = [coder decodeObjectForKey:@"NSUserInterfaceItemIdentifier"];
+        if ([ident isKindOfClass:[NSString class]])
+            _identifier = [ident copy];
+        NSArray *subs = [coder decodeObjectForKey:@"NSSubviews"];
+        if ([subs isKindOfClass:[NSArray class]]) {
+            for (id s in subs) {
+                if ([s isKindOfClass:[NSView class]])
+                    [self addSubview:(NSView *)s];
+            }
+        }
+        NSArray *cons = [coder decodeObjectForKey:@"NSViewConstraints"];
+        if ([cons isKindOfClass:[NSArray class]]) {
+            for (id c in cons) {
+                if ([c isKindOfClass:[NSLayoutConstraint class]])
+                    [self addConstraint:(NSLayoutConstraint *)c];
+            }
+        }
     }
     return self;
 }
@@ -103,7 +155,9 @@ static void kak_draw_ct_text(CGContextRef ctx,
         [sub kidoSetWindow:nil];
     }
     KAK_RELEASE(_subviews);
+    KAK_RELEASE(_constraints);
     KAK_RELEASE(_layer);
+    KAK_RELEASE(_shadow);
     KAK_RELEASE(_identifier);
     KAK_SUPER_DEALLOC();
 }
@@ -112,8 +166,37 @@ static void kak_draw_ct_text(CGContextRef ctx,
 - (NSRect)frame { return _frame; }
 - (NSRect)bounds { return _bounds; }
 
+- (void)setFrameOrigin:(NSPoint)newOrigin
+{
+    [self setFrame:NSMakeRect(newOrigin.x, newOrigin.y, _frame.size.width, _frame.size.height)];
+}
+
+- (void)setFrameSize:(NSSize)newSize
+{
+    [self setFrame:NSMakeRect(_frame.origin.x, _frame.origin.y, newSize.width, newSize.height)];
+}
+
+- (void)applyAutoresizingForOldSize:(NSSize)oldSz newSize:(NSSize)newSz
+{
+    CGFloat dw = newSz.width - oldSz.width;
+    CGFloat dh = newSz.height - oldSz.height;
+    if (fabs(dw) < 0.01 && fabs(dh) < 0.01) return;
+    for (NSView *sub in _subviews) {
+        if (!sub.translatesAutoresizingMaskIntoConstraints) continue;
+        NSAutoresizingMaskOptions m = sub.autoresizingMask;
+        if (m == NSViewNotSizable) continue;
+        NSRect sf = sub.frame;
+        if (m & NSViewWidthSizable) sf.size.width = fmax(0.0, sf.size.width + dw);
+        else if (m & NSViewMinXMargin) sf.origin.x += dw;
+        if (m & NSViewHeightSizable) sf.size.height = fmax(0.0, sf.size.height + dh);
+        else if (m & NSViewMinYMargin) sf.origin.y += dh;
+        sub.frame = sf;
+    }
+}
+
 - (void)setFrame:(NSRect)frame
 {
+    NSSize oldSz = _frame.size;
     _frame = frame;
     _bounds.size = frame.size;
     if (_layer) {
@@ -123,7 +206,114 @@ static void kak_draw_ct_text(CGContextRef ctx,
             [KidoAKMetalHost updateHostedLayerGeometry:(CAMetalLayer *)_layer view:self scale:sc];
         }
     }
+    [self applyAutoresizingForOldSize:oldSz newSize:frame.size];
+    if (_constraints.count > 0u)
+        [self layout];
     [self setNeedsDisplay:YES];
+}
+
+- (NSArray *)constraints { return [NSArray arrayWithArray:_constraints]; }
+
+- (void)addConstraint:(NSLayoutConstraint *)constraint
+{
+    if (constraint && ![_constraints containsObject:constraint]) {
+        [_constraints addObject:constraint];
+        [self layout];
+    }
+}
+
+- (void)addConstraints:(NSArray *)constraints
+{
+    BOOL added = NO;
+    for (id c in constraints) {
+        if ([c isKindOfClass:[NSLayoutConstraint class]] && ![_constraints containsObject:c]) {
+            [_constraints addObject:c];
+            added = YES;
+        }
+    }
+    if (added) [self layout];
+}
+
+- (void)removeConstraint:(NSLayoutConstraint *)constraint
+{
+    if (constraint)
+        [_constraints removeObject:constraint];
+}
+
+/* Single-pass solver for common superview-relative pinning/size/center constraints. */
+- (void)layout
+{
+    if (_constraints.count == 0u) return;
+    CGFloat W = _bounds.size.width;
+    CGFloat H = _bounds.size.height;
+    if (W <= 0.0 && H <= 0.0) return;
+
+    for (NSView *sub in _subviews) {
+        BOOL hasL = NO, hasR = NO, hasT = NO, hasB = NO, hasW = NO, hasH = NO, hasCX = NO, hasCY = NO;
+        CGFloat vL = 0, vR = 0, vT = 0, vB = 0, vW = 0, vH = 0, vCX = 0, vCY = 0;
+        for (NSLayoutConstraint *c in _constraints) {
+            if (!c.isActive) continue;
+            if (c.firstItem == sub && c.secondItem == nil) {
+                if (c.firstAttribute == NSLayoutAttributeWidth) { hasW = YES; vW = c.constant; }
+                else if (c.firstAttribute == NSLayoutAttributeHeight) { hasH = YES; vH = c.constant; }
+            } else if ((c.firstItem == sub && c.secondItem == self) ||
+                       (c.firstItem == self && c.secondItem == sub)) {
+                BOOL subFirst = (c.firstItem == sub);
+                NSLayoutAttribute sa = subFirst ? c.firstAttribute : c.secondAttribute;
+                NSLayoutAttribute pa = subFirst ? c.secondAttribute : c.firstAttribute;
+                CGFloat sign = subFirst ? 1.0 : -1.0;
+                CGFloat k = sign * c.constant;
+                if ((sa == NSLayoutAttributeLeft || sa == NSLayoutAttributeLeading) &&
+                    (pa == NSLayoutAttributeLeft || pa == NSLayoutAttributeLeading)) {
+                    hasL = YES; vL = k;
+                } else if ((sa == NSLayoutAttributeRight || sa == NSLayoutAttributeTrailing) &&
+                           (pa == NSLayoutAttributeRight || pa == NSLayoutAttributeTrailing)) {
+                    hasR = YES; vR = W + k;
+                } else if (sa == NSLayoutAttributeTop && pa == NSLayoutAttributeTop) {
+                    hasT = YES; vT = [self isFlipped] ? k : (H - k);
+                } else if (sa == NSLayoutAttributeBottom && pa == NSLayoutAttributeBottom) {
+                    hasB = YES; vB = [self isFlipped] ? (H + k) : -k;
+                } else if (sa == NSLayoutAttributeWidth && pa == NSLayoutAttributeWidth) {
+                    hasW = YES; vW = W * c.multiplier + k;
+                } else if (sa == NSLayoutAttributeHeight && pa == NSLayoutAttributeHeight) {
+                    hasH = YES; vH = H * c.multiplier + k;
+                } else if (sa == NSLayoutAttributeCenterX && pa == NSLayoutAttributeCenterX) {
+                    hasCX = YES; vCX = W * 0.5 + k;
+                } else if (sa == NSLayoutAttributeCenterY && pa == NSLayoutAttributeCenterY) {
+                    hasCY = YES; vCY = H * 0.5 + k;
+                }
+            }
+        }
+        if (hasL || hasR || hasT || hasB || hasW || hasH || hasCX || hasCY) {
+            NSRect sf = sub.frame;
+            if (hasW) sf.size.width = fmax(0.0, vW);
+            if (hasH) sf.size.height = fmax(0.0, vH);
+            if (hasL && hasR) { sf.origin.x = vL; sf.size.width = fmax(0.0, vR - vL); }
+            else if (hasL) sf.origin.x = vL;
+            else if (hasR) sf.origin.x = vR - sf.size.width;
+            else if (hasCX) sf.origin.x = vCX - sf.size.width * 0.5;
+            if ([self isFlipped]) {
+                if (hasT && hasB) { sf.origin.y = vT; sf.size.height = fmax(0.0, vB - vT); }
+                else if (hasT) sf.origin.y = vT;
+                else if (hasB) sf.origin.y = vB - sf.size.height;
+                else if (hasCY) sf.origin.y = vCY - sf.size.height * 0.5;
+            } else {
+                if (hasT && hasB) { sf.origin.y = vB; sf.size.height = fmax(0.0, vT - vB); }
+                else if (hasB) sf.origin.y = vB;
+                else if (hasT) sf.origin.y = vT - sf.size.height;
+                else if (hasCY) sf.origin.y = vCY - sf.size.height * 0.5;
+            }
+            if (!NSEqualRects(sf, sub.frame))
+                sub.frame = sf;
+        }
+    }
+}
+
+- (void)layoutSubtreeIfNeeded
+{
+    [self layout];
+    for (NSView *sub in _subviews)
+        [sub layoutSubtreeIfNeeded];
 }
 
 - (void)setBounds:(NSRect)bounds
@@ -308,25 +498,100 @@ static void kak_draw_ct_text(CGContextRef ctx,
     return self;
 }
 
+/* Dynamic CALayer / CAShapeLayer sublayer renderer (zero compile-time QuartzCore coupling). */
+static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
+{
+    if (!layer || !ctx || depth > 16) return;
+    if ([layer respondsToSelector:@selector(isHidden)] && layer.isHidden) return;
+    float op = [layer respondsToSelector:@selector(opacity)]
+                   ? ((float (*)(id, SEL))objc_msgSend)(layer, @selector(opacity))
+                   : 1.0f;
+    if (op <= 0.001f) return;
+
+    CGContextSaveGState(ctx);
+    CGRect lf = layer.frame;
+    if (depth > 0 && (lf.origin.x != 0.0 || lf.origin.y != 0.0))
+        CGContextTranslateCTM(ctx, lf.origin.x, lf.origin.y);
+    if (op < 0.999f)
+        CGContextSetAlpha(ctx, KidoCGContextGetAlpha(ctx) * (CGFloat)op);
+
+    if ([layer respondsToSelector:@selector(backgroundColor)]) {
+        CGColorRef bg = ((CGColorRef (*)(id, SEL))objc_msgSend)(layer, @selector(backgroundColor));
+        if (bg && CGColorGetAlpha(bg) > 0.001 && lf.size.width > 0.0 && lf.size.height > 0.0) {
+            CGContextSetFillColorWithColor(ctx, bg);
+            CGContextFillRect(ctx, CGRectMake(0.0, 0.0, lf.size.width, lf.size.height));
+        }
+    }
+
+    Class shapeCls = NSClassFromString(@"CAShapeLayer");
+    BOOL isShape = (shapeCls && [layer isKindOfClass:shapeCls]) ||
+                   [layer respondsToSelector:@selector(path)];
+    if (isShape && [layer respondsToSelector:@selector(path)]) {
+        CGPathRef path = ((CGPathRef (*)(id, SEL))objc_msgSend)(layer, @selector(path));
+        if (path && !CGPathIsEmpty(path)) {
+            CGColorRef fillCol = [layer respondsToSelector:@selector(fillColor)]
+                                     ? ((CGColorRef (*)(id, SEL))objc_msgSend)(layer, @selector(fillColor))
+                                     : NULL;
+            CGColorRef strokeCol = [layer respondsToSelector:@selector(strokeColor)]
+                                       ? ((CGColorRef (*)(id, SEL))objc_msgSend)(layer, @selector(strokeColor))
+                                       : NULL;
+            CGFloat lw = [layer respondsToSelector:@selector(lineWidth)]
+                             ? ((CGFloat (*)(id, SEL))objc_msgSend)(layer, @selector(lineWidth))
+                             : 1.0;
+            BOOL eoFill = NO;
+            if ([layer respondsToSelector:@selector(fillRule)]) {
+                id fr = ((id (*)(id, SEL))objc_msgSend)(layer, @selector(fillRule));
+                if ([fr isKindOfClass:[NSString class]] && [(NSString *)fr isEqualToString:@"even-odd"])
+                    eoFill = YES;
+            }
+            if (fillCol && CGColorGetAlpha(fillCol) > 0.001) {
+                CGContextSetFillColorWithColor(ctx, fillCol);
+                CGContextBeginPath(ctx);
+                CGContextAddPath(ctx, path);
+                if (eoFill) CGContextEOFillPath(ctx);
+                else CGContextFillPath(ctx);
+            }
+            if (strokeCol && CGColorGetAlpha(strokeCol) > 0.001 && lw > 0.0) {
+                CGContextSetStrokeColorWithColor(ctx, strokeCol);
+                CGContextSetLineWidth(ctx, lw);
+                CGContextBeginPath(ctx);
+                CGContextAddPath(ctx, path);
+                CGContextStrokePath(ctx);
+            }
+        }
+    }
+
+    NSArray *subs = [layer respondsToSelector:@selector(sublayers)] ? layer.sublayers : nil;
+    for (CALayer *sl in subs)
+        kak_draw_layer_tree(sl, ctx, depth + 1);
+
+    CGContextRestoreGState(ctx);
+}
+
 - (void)kidoDrawRecursiveInContext:(CGContextRef)ctx
 {
     if (!ctx || _hidden || _alphaValue <= 0.001) return;
     CGContextSaveGState(ctx);
     if (_superview)
-        CGContextTranslateCTM(ctx, _frame.origin.x, _frame.origin.y);
-    CGContextClipToRect(ctx, NSRectToCGRect(_bounds));
+        CGContextTranslateCTM(ctx, _frame.origin.x - _superview.bounds.origin.x,
+                              _frame.origin.y - _superview.bounds.origin.y);
+    CGContextClipToRect(ctx, NSRectToCGRect(NSMakeRect(0.0, 0.0, _bounds.size.width, _bounds.size.height)));
     if (_alphaValue < 0.999)
         CGContextSetAlpha(ctx, KidoCGContextGetAlpha(ctx) * _alphaValue);
     if ([self isFlipped]) {
         CGContextTranslateCTM(ctx, 0.0, _bounds.size.height);
         CGContextScaleCTM(ctx, 1.0, -1.0);
     }
+    if (_bounds.origin.x != 0.0 || _bounds.origin.y != 0.0)
+        CGContextTranslateCTM(ctx, -_bounds.origin.x, -_bounds.origin.y);
 
     NSGraphicsContext *prevGC = [NSGraphicsContext currentContext];
     prevGC = prevGC ? KAK_RETAIN(prevGC) : nil;
     NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithCGContext:ctx flipped:[self isFlipped]];
     [NSGraphicsContext setCurrentContext:gc];
     [self drawRect:_bounds];
+    if (_layer && ![_layer isKindOfClass:[CAMetalLayer class]])
+        kak_draw_layer_tree(_layer, ctx, 0);
     _needsDisplay = NO;
 
     for (NSView *sub in _subviews)
@@ -358,6 +623,7 @@ static void kak_draw_ct_text(CGContextRef ctx,
     NSString *_stringValue;
     NSFont *_font;
     NSTextAlignment _alignment;
+    NSCell *_cell;
 }
 
 @synthesize target = _target;
@@ -366,6 +632,7 @@ static void kak_draw_ct_text(CGContextRef ctx,
 @synthesize highlighted = _highlighted;
 @synthesize font = _font;
 @synthesize alignment = _alignment;
+@synthesize cell = _cell;
 
 - (instancetype)initWithFrame:(NSRect)frameRect
 {
@@ -379,10 +646,43 @@ static void kak_draw_ct_text(CGContextRef ctx,
     return self;
 }
 
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    self = [super initWithCoder:coder];
+    if (self) {
+        _enabled = YES;
+        _stringValue = @"";
+        _font = KAK_RETAIN([NSFont systemFontOfSize:13.0]);
+        _alignment = NSTextAlignmentLeft;
+        if (coder) {
+            if ([coder containsValueForKey:@"NSEnabled"])
+                _enabled = [coder decodeBoolForKey:@"NSEnabled"];
+            if ([coder containsValueForKey:@"NSControlTextAlignment"])
+                _alignment = (NSTextAlignment)[coder decodeIntegerForKey:@"NSControlTextAlignment"];
+            id c = [coder decodeObjectForKey:@"NSCell"];
+            if ([c isKindOfClass:[NSCell class]]) {
+                _cell = KAK_RETAIN((NSCell *)c);
+                if (_cell.stringValue.length > 0u) {
+                    KAK_RELEASE(_stringValue);
+                    _stringValue = [_cell.stringValue copy];
+                }
+                if (_cell.font) {
+                    KAK_RELEASE(_font);
+                    _font = KAK_RETAIN(_cell.font);
+                }
+                if (_cell.alignment != NSTextAlignmentLeft)
+                    _alignment = _cell.alignment;
+            }
+        }
+    }
+    return self;
+}
+
 - (void)dealloc
 {
     KAK_RELEASE(_stringValue);
     KAK_RELEASE(_font);
+    KAK_RELEASE(_cell);
     KAK_SUPER_DEALLOC();
 }
 
@@ -414,7 +714,7 @@ static void kak_draw_ct_text(CGContextRef ctx,
 - (BOOL)sendAction:(SEL)action to:(id)target
 {
     if (!_enabled || !action) return NO;
-    id rec = target ?: self.window.delegate ?: NSApp.delegate ?: NSApp;
+    id rec = target ?: (id)self.window.delegate ?: (id)NSApp.delegate ?: (id)NSApp;
     if (rec && [rec respondsToSelector:action]) {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Warc-performSelector-leaks"
@@ -458,6 +758,17 @@ static void kak_draw_ct_text(CGContextRef ctx,
     return KAK_AUTORELEASE(b);
 }
 
++ (instancetype)checkboxWithTitle:(NSString *)title target:(id)target action:(SEL)action
+{
+    NSButton *b = [[self alloc] initWithFrame:NSMakeRect(0.0, 0.0, 180.0, 22.0)];
+    b.title = title ?: @"Checkbox";
+    b.buttonType = NSButtonTypeSwitch;
+    b.alignment = NSTextAlignmentLeft;
+    b.target = target;
+    b.action = action;
+    return KAK_AUTORELEASE(b);
+}
+
 - (instancetype)initWithFrame:(NSRect)frameRect
 {
     self = [super initWithFrame:frameRect];
@@ -468,6 +779,28 @@ static void kak_draw_ct_text(CGContextRef ctx,
         _state = NSControlStateValueOff;
         self.alignment = NSTextAlignmentCenter;
         self.font = [NSFont systemFontOfSize:13.0 weight:NSFontWeightMedium];
+    }
+    return self;
+}
+
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    self = [super initWithCoder:coder];
+    if (self) {
+        _title = @"";
+        _bezelStyle = NSBezelStylePush;
+        _buttonType = NSButtonTypeMomentaryPushIn;
+        _state = NSControlStateValueOff;
+        if ([self.cell isKindOfClass:[NSButtonCell class]]) {
+            NSButtonCell *bc = (NSButtonCell *)self.cell;
+            if (bc.title) {
+                KAK_RELEASE(_title);
+                _title = [bc.title copy];
+            }
+            _buttonType = bc.buttonType;
+            _bezelStyle = bc.bezelStyle;
+            _state = bc.state;
+        }
     }
     return self;
 }
@@ -549,6 +882,49 @@ static void kak_draw_ct_text(CGContextRef ctx,
     CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
     if (!ctx) return;
 
+    if (_buttonType == NSButtonTypeSwitch || _buttonType == NSButtonTypeRadio) {
+        CGFloat boxSz = fmin(16.0, fmax(10.0, self.bounds.size.height - 4.0));
+        CGFloat bx = 2.0;
+        CGFloat by = floor((self.bounds.size.height - boxSz) * 0.5);
+        CGRect box = CGRectMake(bx, by, boxSz, boxSz);
+        CGFloat brad = (_buttonType == NSButtonTypeRadio) ? (boxSz * 0.5) : 4.0;
+        CGPathRef bp = CGPathCreateWithRoundedRect(box, brad, brad, NULL);
+        if (_state == NSControlStateValueOn) {
+            NSColor *acc = _bezelColor ?: [NSColor controlAccentColor];
+            CGContextSetRGBFillColor(ctx, acc.redComponent, acc.greenComponent, acc.blueComponent, 1.0);
+        } else {
+            CGContextSetRGBFillColor(ctx, 0.14, 0.17, 0.23, 1.0);
+        }
+        CGContextAddPath(ctx, bp);
+        CGContextFillPath(ctx);
+        CGContextSetRGBStrokeColor(ctx, 0.42, 0.52, 0.70, 0.85);
+        CGContextSetLineWidth(ctx, 1.1);
+        CGContextAddPath(ctx, bp);
+        CGContextStrokePath(ctx);
+        CGPathRelease(bp);
+
+        if (_state == NSControlStateValueOn) {
+            if (_buttonType == NSButtonTypeRadio) {
+                CGContextSetRGBFillColor(ctx, 1.0, 1.0, 1.0, 1.0);
+                CGContextFillEllipseInRect(ctx, CGRectInset(box, boxSz * 0.28, boxSz * 0.28));
+            } else {
+                CGContextSetRGBStrokeColor(ctx, 1.0, 1.0, 1.0, 1.0);
+                CGContextSetLineWidth(ctx, 2.0);
+                CGContextBeginPath(ctx);
+                CGContextMoveToPoint(ctx, bx + boxSz * 0.22, by + boxSz * 0.48);
+                CGContextAddLineToPoint(ctx, bx + boxSz * 0.44, by + boxSz * 0.26);
+                CGContextAddLineToPoint(ctx, bx + boxSz * 0.80, by + boxSz * 0.74);
+                CGContextStrokePath(ctx);
+            }
+        }
+        NSColor *txtCol = self.isEnabled ? [NSColor labelColor] : [NSColor secondaryLabelColor];
+        NSRect lblRect = NSMakeRect(bx + boxSz + 6.0, 0.0,
+                                    fmax(4.0, self.bounds.size.width - (bx + boxSz + 8.0)),
+                                    self.bounds.size.height);
+        KidoAKDrawCTText(ctx, _title, self.font, txtCol, lblRect, NSTextAlignmentLeft);
+        return;
+    }
+
     CGRect r = CGRectInset(NSRectToCGRect(self.bounds), 1.0, 1.0);
     CGFloat rad = fmin(8.0, fmin(r.size.width, r.size.height) * 0.35);
 
@@ -580,7 +956,7 @@ static void kak_draw_ct_text(CGContextRef ctx,
     CGPathRelease(p);
 
     NSColor *txtCol = self.isEnabled ? [NSColor whiteColor] : [NSColor secondaryLabelColor];
-    kak_draw_ct_text(ctx, _title, self.font, txtCol, NSInsetRect(self.bounds, 8.0, 2.0), NSTextAlignmentCenter);
+    KidoAKDrawCTText(ctx, _title, self.font, txtCol, NSInsetRect(self.bounds, 8.0, 2.0), NSTextAlignmentCenter);
 }
 
 @end
@@ -644,6 +1020,34 @@ static void kak_draw_ct_text(CGContextRef ctx,
         _drawsBackground = YES;
         _textColor = KAK_RETAIN([NSColor textColor]);
         _backgroundColor = KAK_RETAIN([NSColor textBackgroundColor]);
+    }
+    return self;
+}
+
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    self = [super initWithCoder:coder];
+    if (self) {
+        _textColor = KAK_RETAIN([NSColor textColor]);
+        _backgroundColor = KAK_RETAIN([NSColor textBackgroundColor]);
+        if ([self.cell isKindOfClass:[NSTextFieldCell class]]) {
+            NSTextFieldCell *tc = (NSTextFieldCell *)self.cell;
+            _editable = tc.isEditable;
+            _selectable = tc.isSelectable;
+            _bordered = tc.isBordered;
+            _bezeled = tc.isBezeled;
+            _drawsBackground = tc.drawsBackground;
+            if (tc.textColor) {
+                KAK_RELEASE(_textColor);
+                _textColor = KAK_RETAIN(tc.textColor);
+            }
+            if (tc.backgroundColor) {
+                KAK_RELEASE(_backgroundColor);
+                _backgroundColor = KAK_RETAIN(tc.backgroundColor);
+            }
+            if (tc.placeholderString)
+                _placeholderString = [tc.placeholderString copy];
+        }
     }
     return self;
 }
@@ -744,7 +1148,7 @@ static void kak_draw_ct_text(CGContextRef ctx,
     NSRect textBox = (_bordered || _bezeled) ? NSInsetRect(self.bounds, 8.0, 2.0) : self.bounds;
     CGContextSaveGState(ctx);
     CGContextClipToRect(ctx, NSRectToCGRect(textBox));
-    kak_draw_ct_text(ctx, shown, self.font, col, textBox, self.alignment);
+    KidoAKDrawCTText(ctx, shown, self.font, col, textBox, self.alignment);
 
     if (focused && _editable) {
         CGFloat caretX = textBox.origin.x + 1.0;

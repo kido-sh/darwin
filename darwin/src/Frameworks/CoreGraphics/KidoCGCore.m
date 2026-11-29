@@ -772,6 +772,45 @@ CGMutablePathRef CGPathCreateMutableCopy(CGPathRef path)
     return (CGMutablePathRef)CGPathCreateCopy(path);
 }
 
+CGPathRef CGPathCreateCopyByTransformingPath(CGPathRef path, const CGAffineTransform *transform)
+{
+    if (!path) return NULL;
+    CGMutablePathRef dst = CGPathCreateMutable();
+    if (!dst) return NULL;
+    CGPathAddPath(dst, transform, path);
+    return dst;
+}
+
+CGMutablePathRef CGPathCreateMutableCopyByTransformingPath(CGPathRef path, const CGAffineTransform *transform)
+{
+    return (CGMutablePathRef)CGPathCreateCopyByTransformingPath(path, transform);
+}
+
+size_t KidoCGPathGetElementCount(CGPathRef path)
+{
+    KidoCGPath *p = KCG_BRIDGE(KidoCGPath *, path);
+    return p ? p->_count : 0u;
+}
+
+bool KidoCGPathGetElementAtIndex(CGPathRef path,
+                                 size_t index,
+                                 CGPathElementType *outType,
+                                 CGPoint outPoints[3])
+{
+    KidoCGPath *p = KCG_BRIDGE(KidoCGPath *, path);
+    if (!p || index >= p->_count)
+        return false;
+    kcg_path_op_t op = p->_ops[index];
+    if (outType)
+        *outType = op.type;
+    if (outPoints) {
+        outPoints[0] = op.pts[0];
+        outPoints[1] = op.pts[1];
+        outPoints[2] = op.pts[2];
+    }
+    return true;
+}
+
 CGPathRef CGPathCreateWithRect(CGRect rect, const CGAffineTransform *transform)
 {
     CGMutablePathRef p = CGPathCreateMutable();

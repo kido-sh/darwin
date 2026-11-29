@@ -2,11 +2,14 @@
  * Copyright (c) 2026 The kido authors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Clean-room AppKit.framework public umbrella header (Apple ABI compatible).
- * Standard macOS apps import ONLY <AppKit/AppKit.h>, <CoreText/CoreText.h>,
- * <CoreGraphics/CoreGraphics.h>, <QuartzCore/QuartzCore.h>, <Metal/Metal.h>.
+ * Clean-room AppKit.framework public umbrella header (Apple ABI
+ * compatible). Standard macOS apps import ONLY <AppKit/AppKit.h>,
+ * <CoreText/CoreText.h>, <CoreGraphics/CoreGraphics.h>,
+ * <QuartzCore/QuartzCore.h>, <Metal/Metal.h>.
  */
 #pragma once
+#ifndef KIDO_APPKIT_H
+#define KIDO_APPKIT_H
 
 #import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -34,8 +37,31 @@ KAK_EXPORT extern NSString *const NSWindowWillCloseNotification;
 KAK_EXPORT extern NSString *const NSWindowDidBecomeKeyNotification;
 KAK_EXPORT extern NSString *const NSWindowDidResizeNotification;
 KAK_EXPORT extern NSString *const NSControlTextDidChangeNotification;
+KAK_EXPORT extern NSString *const NSTableViewSelectionDidChangeNotification;
 
-/* --- Standard Apple ABI Enums --- */
+/* --- Standard Apple ABI Typedefs & Enums --- */
+
+typedef NSString *NSUserInterfaceItemIdentifier;
+typedef NSString *NSStoryboardName;
+typedef NSString *NSStoryboardSceneIdentifier;
+typedef NSString *NSNibName;
+typedef NSInteger NSWindowLevel;
+typedef NSUInteger NSWindowCollectionBehavior;
+
+enum {
+    NSNormalWindowLevel      = 0,
+    NSFloatingWindowLevel    = 3,
+    NSSubmenuWindowLevel     = 3,
+    NSTornOffMenuWindowLevel = 3,
+    NSModalPanelWindowLevel  = 8,
+    NSMainMenuWindowLevel    = 24,
+    NSStatusWindowLevel      = 25,
+    NSPopUpMenuWindowLevel   = 101,
+    NSScreenSaverWindowLevel = 1000,
+};
+
+KAK_EXPORT extern const CGFloat NSVariableStatusItemLength;
+KAK_EXPORT extern const CGFloat NSSquareStatusItemLength;
 
 typedef NS_OPTIONS(NSUInteger, NSWindowStyleMask) {
     NSWindowStyleMaskBorderless            = 0,
@@ -60,6 +86,78 @@ typedef NS_ENUM(NSInteger, NSApplicationActivationPolicy) {
     NSApplicationActivationPolicyRegular    = 0,
     NSApplicationActivationPolicyAccessory  = 1,
     NSApplicationActivationPolicyProhibited = 2,
+};
+
+typedef NS_OPTIONS(NSUInteger, NSAutoresizingMaskOptions) {
+    NSViewNotSizable     = 0,
+    NSViewMinXMargin     = 1UL << 0,
+    NSViewWidthSizable   = 1UL << 1,
+    NSViewMaxXMargin     = 1UL << 2,
+    NSViewMinYMargin     = 1UL << 3,
+    NSViewHeightSizable  = 1UL << 4,
+    NSViewMaxYMargin     = 1UL << 5,
+};
+
+typedef NS_ENUM(NSUInteger, NSBezierPathElement) {
+    NSBezierPathElementMoveTo    = 0,
+    NSBezierPathElementLineTo    = 1,
+    NSBezierPathElementCurveTo   = 2,
+    NSBezierPathElementClosePath = 3,
+    NSMoveToBezierPathElement    = 0,
+    NSLineToBezierPathElement    = 1,
+    NSCurveToBezierPathElement   = 2,
+    NSClosePathBezierPathElement = 3,
+};
+
+typedef NS_ENUM(NSUInteger, NSWindingRule) {
+    NSWindingRuleNonZero = 0,
+    NSWindingRuleEvenOdd = 1,
+};
+
+typedef NS_ENUM(NSUInteger, NSLineCapStyle) {
+    NSLineCapStyleButt   = 0,
+    NSLineCapStyleRound  = 1,
+    NSLineCapStyleSquare = 2,
+};
+
+typedef NS_ENUM(NSUInteger, NSLineJoinStyle) {
+    NSLineJoinStyleMiter = 0,
+    NSLineJoinStyleRound = 1,
+    NSLineJoinStyleBevel = 2,
+};
+
+typedef NS_ENUM(NSInteger, NSLayoutAttribute) {
+    NSLayoutAttributeLeft          = 1,
+    NSLayoutAttributeRight         = 2,
+    NSLayoutAttributeTop           = 3,
+    NSLayoutAttributeBottom        = 4,
+    NSLayoutAttributeLeading       = 5,
+    NSLayoutAttributeTrailing      = 6,
+    NSLayoutAttributeWidth         = 7,
+    NSLayoutAttributeHeight        = 8,
+    NSLayoutAttributeCenterX       = 9,
+    NSLayoutAttributeCenterY       = 10,
+    NSLayoutAttributeLastBaseline  = 11,
+    NSLayoutAttributeFirstBaseline = 12,
+    NSLayoutAttributeNotAnAttribute = 0,
+};
+
+typedef NS_ENUM(NSInteger, NSLayoutRelation) {
+    NSLayoutRelationLessThanOrEqual    = -1,
+    NSLayoutRelationEqual              = 0,
+    NSLayoutRelationGreaterThanOrEqual = 1,
+};
+
+typedef NS_ENUM(NSInteger, NSUserInterfaceLayoutOrientation) {
+    NSUserInterfaceLayoutOrientationHorizontal = 0,
+    NSUserInterfaceLayoutOrientationVertical   = 1,
+};
+
+typedef NS_ENUM(NSUInteger, NSBorderType) {
+    NSNoBorder     = 0,
+    NSLineBorder   = 1,
+    NSBezelBorder  = 2,
+    NSGrooveBorder = 3,
 };
 
 typedef NS_ENUM(NSUInteger, NSEventType) {
@@ -117,10 +215,10 @@ enum {
 };
 
 typedef NS_ENUM(NSUInteger, NSBezelStyle) {
-    NSBezelStyleAutomatic    = 0,
-    NSBezelStylePush         = 1,
-    NSBezelStyleFlexiblePush = 2,
-    NSBezelStyleRounded      = 1,
+    NSBezelStyleAutomatic     = 0,
+    NSBezelStylePush          = 1,
+    NSBezelStyleFlexiblePush  = 2,
+    NSBezelStyleRounded       = 1,
     NSBezelStyleRegularSquare = 2,
 };
 
@@ -156,7 +254,11 @@ KAK_EXPORT extern const NSFontWeight NSFontWeightBlack;
 
 @class NSApplication, NSWindow, NSView, NSEvent, NSMenu, NSMenuItem,
        NSScreen, NSColor, NSFont, NSGraphicsContext, NSPasteboard,
-       NSAppearance, NSControl, NSButton, NSTextField;
+       NSAppearance, NSControl, NSButton, NSTextField, NSShadow,
+       NSBezierPath, NSNib, NSStoryboard, NSViewController, NSWindowController,
+       NSStatusBar, NSStatusItem, NSStatusBarButton, NSClipView, NSScrollView,
+       NSTableView, NSTableColumn, NSTableCellView, NSPopUpButton, NSColorWell,
+       NSStackView, NSLayoutConstraint, NSCell;
 
 /* Global shared application pointer (Apple ABI). */
 KAK_EXPORT extern NSApplication *NSApp;
@@ -165,9 +267,11 @@ KAK_EXPORT int NSApplicationMain(int argc, const char *argv[]);
 /* --- NSResponder --- */
 
 KAK_EXPORT
-@interface NSResponder : NSObject
+@interface NSResponder : NSObject <NSCoding>
 @property (nonatomic, assign) NSResponder *nextResponder;
 @property (nonatomic, readonly) BOOL acceptsFirstResponder;
+- (instancetype)initWithCoder:(NSCoder *)coder;
+- (void)encodeWithCoder:(NSCoder *)coder;
 - (BOOL)becomeFirstResponder;
 - (BOOL)resignFirstResponder;
 - (void)mouseDown:(NSEvent *)event;
@@ -226,7 +330,7 @@ KAK_EXPORT
 /* --- NSColor --- */
 
 KAK_EXPORT
-@interface NSColor : NSObject <NSCopying>
+@interface NSColor : NSObject <NSCopying, NSSecureCoding>
 @property (nonatomic, readonly) CGFloat redComponent;
 @property (nonatomic, readonly) CGFloat greenComponent;
 @property (nonatomic, readonly) CGFloat blueComponent;
@@ -236,7 +340,9 @@ KAK_EXPORT
 + (NSColor *)colorWithRed:(CGFloat)red green:(CGFloat)green blue:(CGFloat)blue alpha:(CGFloat)alpha;
 + (NSColor *)colorWithSRGBRed:(CGFloat)red green:(CGFloat)green blue:(CGFloat)blue alpha:(CGFloat)alpha;
 + (NSColor *)colorWithCalibratedRed:(CGFloat)red green:(CGFloat)green blue:(CGFloat)blue alpha:(CGFloat)alpha;
++ (NSColor *)colorWithDeviceRed:(CGFloat)red green:(CGFloat)green blue:(CGFloat)blue alpha:(CGFloat)alpha;
 + (NSColor *)colorWithWhite:(CGFloat)white alpha:(CGFloat)alpha;
++ (NSColor *)colorWithCalibratedWhite:(CGFloat)white alpha:(CGFloat)alpha;
 + (NSColor *)colorWithCGColor:(CGColorRef)cgColor;
 + (NSColor *)whiteColor;
 + (NSColor *)blackColor;
@@ -244,6 +350,12 @@ KAK_EXPORT
 + (NSColor *)redColor;
 + (NSColor *)greenColor;
 + (NSColor *)blueColor;
++ (NSColor *)yellowColor;
++ (NSColor *)cyanColor;
++ (NSColor *)magentaColor;
++ (NSColor *)orangeColor;
++ (NSColor *)purpleColor;
++ (NSColor *)brownColor;
 + (NSColor *)grayColor;
 + (NSColor *)darkGrayColor;
 + (NSColor *)lightGrayColor;
@@ -255,16 +367,77 @@ KAK_EXPORT
 + (NSColor *)textColor;
 + (NSColor *)textBackgroundColor;
 + (NSColor *)separatorColor;
++ (NSColor *)selectedContentBackgroundColor;
 - (NSColor *)colorWithAlphaComponent:(CGFloat)alpha;
+- (NSColor *)colorUsingColorSpaceName:(NSString *)name;
 - (void)set;
 - (void)setFill;
 - (void)setStroke;
 @end
 
+/* --- NSShadow --- */
+
+KAK_EXPORT
+@interface NSShadow : NSObject <NSCopying, NSCoding>
+@property (nonatomic) NSSize shadowOffset;
+@property (nonatomic) CGFloat shadowBlurRadius;
+@property (nonatomic, copy) NSColor *shadowColor;
+- (void)set;
+@end
+
+/* --- NSBezierPath & NSAffineTransform AppKit Category --- */
+
+KAK_EXPORT
+@interface NSBezierPath : NSObject <NSCopying, NSCoding>
+@property (nonatomic) CGFloat lineWidth;
+@property (nonatomic) NSLineCapStyle lineCapStyle;
+@property (nonatomic) NSLineJoinStyle lineJoinStyle;
+@property (nonatomic) NSWindingRule windingRule;
+@property (nonatomic) CGFloat miterLimit;
+@property (nonatomic) CGFloat flatness;
+@property (nonatomic, readonly, getter=isEmpty) BOOL empty;
+@property (nonatomic, readonly) NSPoint currentPoint;
+@property (nonatomic, readonly) NSRect bounds;
+@property (nonatomic, readonly) NSRect controlPointBounds;
+@property (nonatomic, readonly) NSInteger elementCount;
+
++ (NSBezierPath *)bezierPath;
++ (NSBezierPath *)bezierPathWithRect:(NSRect)rect;
++ (NSBezierPath *)bezierPathWithOvalInRect:(NSRect)rect;
++ (NSBezierPath *)bezierPathWithRoundedRect:(NSRect)rect xRadius:(CGFloat)xRadius yRadius:(CGFloat)yRadius;
+- (void)moveToPoint:(NSPoint)point;
+- (void)lineToPoint:(NSPoint)point;
+- (void)curveToPoint:(NSPoint)endPoint controlPoint1:(NSPoint)controlPoint1 controlPoint2:(NSPoint)controlPoint2;
+- (void)relativeMoveToPoint:(NSPoint)point;
+- (void)relativeLineToPoint:(NSPoint)point;
+- (void)relativeCurveToPoint:(NSPoint)endPoint controlPoint1:(NSPoint)controlPoint1 controlPoint2:(NSPoint)controlPoint2;
+- (void)closePath;
+- (void)removeAllPoints;
+- (void)appendBezierPath:(NSBezierPath *)path;
+- (void)appendBezierPathWithRect:(NSRect)rect;
+- (void)appendBezierPathWithOvalInRect:(NSRect)rect;
+- (void)appendBezierPathWithRoundedRect:(NSRect)rect xRadius:(CGFloat)xRadius yRadius:(CGFloat)yRadius;
+- (void)transformUsingAffineTransform:(NSAffineTransform *)transform;
+- (void)fill;
+- (void)stroke;
+- (void)addClip;
+- (void)setClip;
+- (BOOL)containsPoint:(NSPoint)point;
+- (NSBezierPathElement)elementAtIndex:(NSInteger)index associatedPoints:(NSPoint *)points;
+- (NSBezierPathElement)elementAtIndex:(NSInteger)index;
+- (CGPathRef)kidoCGPath;
+@end
+
+@interface NSAffineTransform (KidoAppKit)
+- (NSBezierPath *)transformBezierPath:(NSBezierPath *)path;
+- (void)concat;
+- (void)set;
+@end
+
 /* --- NSFont --- */
 
 KAK_EXPORT
-@interface NSFont : NSObject <NSCopying>
+@interface NSFont : NSObject <NSCopying, NSCoding>
 @property (nonatomic, readonly, copy) NSString *fontName;
 @property (nonatomic, readonly, copy) NSString *familyName;
 @property (nonatomic, readonly) CGFloat pointSize;
@@ -331,7 +504,7 @@ KAK_EXPORT
 /* --- NSMenu / NSMenuItem --- */
 
 KAK_EXPORT
-@interface NSMenuItem : NSObject
+@interface NSMenuItem : NSObject <NSCoding>
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, assign) id target;
 @property (nonatomic) SEL action;
@@ -342,19 +515,101 @@ KAK_EXPORT
 @property (nonatomic) NSInteger tag;
 @property (nonatomic, readonly, getter=isSeparatorItem) BOOL separatorItem;
 @property (nonatomic, retain) NSMenu *submenu;
+@property (nonatomic, retain) id representedObject;
+@property (nonatomic, getter=isHidden) BOOL hidden;
+@property (nonatomic, assign) NSMenu *menu;
 - (instancetype)initWithTitle:(NSString *)string action:(SEL)selector keyEquivalent:(NSString *)charCode;
 + (NSMenuItem *)separatorItem;
 @end
 
 KAK_EXPORT
-@interface NSMenu : NSObject
+@interface NSMenu : NSObject <NSCoding>
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, readonly, copy) NSArray *itemArray;
+@property (nonatomic, readonly) NSInteger numberOfItems;
+@property (nonatomic) BOOL autoenablesItems;
+@property (nonatomic, assign) id delegate;
 - (instancetype)initWithTitle:(NSString *)title;
 - (void)addItem:(NSMenuItem *)newItem;
 - (NSMenuItem *)addItemWithTitle:(NSString *)string action:(SEL)selector keyEquivalent:(NSString *)charCode;
+- (void)insertItem:(NSMenuItem *)newItem atIndex:(NSInteger)index;
+- (void)removeItem:(NSMenuItem *)item;
+- (void)removeItemAtIndex:(NSInteger)index;
 - (void)removeAllItems;
+- (NSMenuItem *)itemAtIndex:(NSInteger)index;
+- (NSMenuItem *)itemWithTitle:(NSString *)title;
+- (NSMenuItem *)itemWithTag:(NSInteger)tag;
+- (NSInteger)indexOfItem:(NSMenuItem *)item;
+- (NSInteger)indexOfItemWithTitle:(NSString *)title;
+- (BOOL)popUpMenuPositioningItem:(NSMenuItem *)item atLocation:(NSPoint)location inView:(NSView *)view;
 @end
+
+/* --- NSLayoutConstraint --- */
+
+KAK_EXPORT
+@interface NSLayoutConstraint : NSObject <NSCoding>
+@property (nonatomic, assign) id firstItem;
+@property (nonatomic) NSLayoutAttribute firstAttribute;
+@property (nonatomic) NSLayoutRelation relation;
+@property (nonatomic, assign) id secondItem;
+@property (nonatomic) NSLayoutAttribute secondAttribute;
+@property (nonatomic) CGFloat multiplier;
+@property (nonatomic) CGFloat constant;
+@property (nonatomic) float priority;
+@property (nonatomic, getter=isActive) BOOL active;
++ (instancetype)constraintWithItem:(id)view1
+                         attribute:(NSLayoutAttribute)attr1
+                         relatedBy:(NSLayoutRelation)relation
+                            toItem:(id)view2
+                         attribute:(NSLayoutAttribute)attr2
+                        multiplier:(CGFloat)multiplier
+                          constant:(CGFloat)c;
++ (void)activateConstraints:(NSArray *)constraints;
++ (void)deactivateConstraints:(NSArray *)constraints;
+@end
+
+/* --- NSCell Hierarchy (NIB Compatibility) --- */
+
+KAK_EXPORT
+@interface NSCell : NSObject <NSCoding>
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *stringValue;
+@property (nonatomic, retain) NSFont *font;
+@property (nonatomic) NSTextAlignment alignment;
+@property (nonatomic, getter=isEnabled) BOOL enabled;
+@property (nonatomic, getter=isEditable) BOOL editable;
+@property (nonatomic, getter=isSelectable) BOOL selectable;
+@property (nonatomic, getter=isBordered) BOOL bordered;
+@property (nonatomic, getter=isBezeled) BOOL bezeled;
+@property (nonatomic) NSControlStateValue state;
+@property (nonatomic, assign) NSView *controlView;
+@property (nonatomic, assign) id target;
+@property (nonatomic) SEL action;
+@end
+
+KAK_EXPORT @interface NSActionCell : NSCell @end
+
+KAK_EXPORT
+@interface NSButtonCell : NSActionCell
+@property (nonatomic) NSButtonType buttonType;
+@property (nonatomic) NSBezelStyle bezelStyle;
+@end
+
+KAK_EXPORT
+@interface NSPopUpButtonCell : NSButtonCell
+@property (nonatomic, retain) NSMenu *menu;
+@property (nonatomic, assign) NSMenuItem *selectedItem;
+@end
+
+KAK_EXPORT
+@interface NSTextFieldCell : NSActionCell
+@property (nonatomic) BOOL drawsBackground;
+@property (nonatomic, retain) NSColor *textColor;
+@property (nonatomic, retain) NSColor *backgroundColor;
+@property (nonatomic, copy) NSString *placeholderString;
+@end
+
+KAK_EXPORT @interface NSTableHeaderCell : NSTextFieldCell @end
 
 /* --- NSView --- */
 
@@ -366,17 +621,28 @@ KAK_EXPORT
 @property (nonatomic, getter=isHidden) BOOL hidden;
 @property (nonatomic) CGFloat alphaValue;
 @property (nonatomic) NSInteger tag;
-@property (nonatomic, copy) NSString *identifier;
+@property (nonatomic, copy) NSUserInterfaceItemIdentifier identifier;
 @property (nonatomic, readonly, assign) NSView *superview;
 @property (nonatomic, readonly, copy) NSArray *subviews;
 @property (nonatomic, readonly, assign) NSWindow *window;
 @property (nonatomic) BOOL wantsLayer;
 @property (nonatomic, retain) CALayer *layer;
+@property (nonatomic, retain) NSShadow *shadow;
 @property (nonatomic) BOOL needsDisplay;
+@property (nonatomic) NSAutoresizingMaskOptions autoresizingMask;
+@property (nonatomic) BOOL translatesAutoresizingMaskIntoConstraints;
+@property (nonatomic, readonly, copy) NSArray *constraints;
 
 - (instancetype)initWithFrame:(NSRect)frameRect;
+- (void)setFrameOrigin:(NSPoint)newOrigin;
+- (void)setFrameSize:(NSSize)newSize;
 - (void)addSubview:(NSView *)view;
 - (void)removeFromSuperview;
+- (void)addConstraint:(NSLayoutConstraint *)constraint;
+- (void)addConstraints:(NSArray *)constraints;
+- (void)removeConstraint:(NSLayoutConstraint *)constraint;
+- (void)layout;
+- (void)layoutSubtreeIfNeeded;
 - (CALayer *)makeBackingLayer;
 - (void)setNeedsDisplayInRect:(NSRect)invalidRect;
 - (void)displayIfNeeded;
@@ -403,6 +669,7 @@ KAK_EXPORT
 @property (nonatomic) float floatValue;
 @property (nonatomic, retain) NSFont *font;
 @property (nonatomic) NSTextAlignment alignment;
+@property (nonatomic, retain) NSCell *cell;
 - (BOOL)sendAction:(SEL)action to:(id)target;
 - (void)performClick:(id)sender;
 @end
@@ -417,6 +684,7 @@ KAK_EXPORT
 @property (nonatomic) NSControlStateValue state;
 @property (nonatomic, retain) NSColor *bezelColor;
 + (instancetype)buttonWithTitle:(NSString *)title target:(id)target action:(SEL)action;
++ (instancetype)checkboxWithTitle:(NSString *)title target:(id)target action:(SEL)action;
 - (void)setButtonType:(NSButtonType)type;
 @end
 
@@ -443,6 +711,226 @@ KAK_EXPORT
 + (instancetype)textFieldWithString:(NSString *)stringValue;
 @end
 
+/* --- NSPopUpButton --- */
+
+KAK_EXPORT
+@interface NSPopUpButton : NSButton
+@property (nonatomic, retain) NSMenu *menu;
+@property (nonatomic) BOOL pullsDown;
+@property (nonatomic, readonly, copy) NSArray *itemArray;
+@property (nonatomic, readonly) NSInteger numberOfItems;
+@property (nonatomic, readonly, copy) NSArray *itemTitles;
+@property (nonatomic, readonly) NSInteger indexOfSelectedItem;
+@property (nonatomic, readonly) NSMenuItem *selectedItem;
+@property (nonatomic, readonly, copy) NSString *titleOfSelectedItem;
+
+- (instancetype)initWithFrame:(NSRect)frameRect pullsDown:(BOOL)flag;
+- (void)addItemWithTitle:(NSString *)title;
+- (void)addItemsWithTitles:(NSArray *)itemTitles;
+- (void)removeAllItems;
+- (void)removeItemWithTitle:(NSString *)title;
+- (void)removeItemAtIndex:(NSInteger)index;
+- (void)selectItemAtIndex:(NSInteger)index;
+- (void)selectItemWithTitle:(NSString *)title;
+- (void)selectItem:(NSMenuItem *)item;
+- (NSMenuItem *)itemAtIndex:(NSInteger)index;
+- (NSString *)itemTitleAtIndex:(NSInteger)index;
+@end
+
+/* --- NSColorWell --- */
+
+KAK_EXPORT
+@interface NSColorWell : NSControl
+@property (nonatomic, copy) NSColor *color;
+@property (nonatomic, readonly, getter=isActive) BOOL active;
+@property (nonatomic, getter=isBordered) BOOL bordered;
+- (void)activate:(BOOL)exclusive;
+- (void)deactivate;
+- (void)drawWellInside:(NSRect)insideRect;
+@end
+
+/* --- NSClipView & NSScrollView --- */
+
+KAK_EXPORT
+@interface NSClipView : NSView
+@property (nonatomic, retain) NSView *documentView;
+@property (nonatomic) BOOL drawsBackground;
+@property (nonatomic, copy) NSColor *backgroundColor;
+@property (nonatomic, readonly) NSRect documentVisibleRect;
+- (void)scrollToPoint:(NSPoint)newOrigin;
+@end
+
+KAK_EXPORT
+@interface NSScrollView : NSView
+@property (nonatomic, retain) NSClipView *contentView;
+@property (nonatomic, retain) NSView *documentView;
+@property (nonatomic) BOOL hasVerticalScroller;
+@property (nonatomic) BOOL hasHorizontalScroller;
+@property (nonatomic) BOOL autohidesScrollers;
+@property (nonatomic) BOOL drawsBackground;
+@property (nonatomic, copy) NSColor *backgroundColor;
+@property (nonatomic) NSBorderType borderType;
+@property (nonatomic, readonly) NSRect documentVisibleRect;
+@end
+
+/* --- NSTableColumn, NSTableCellView & NSTableView --- */
+
+KAK_EXPORT
+@interface NSTableColumn : NSObject <NSCoding>
+@property (nonatomic, copy) NSUserInterfaceItemIdentifier identifier;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic) CGFloat width;
+@property (nonatomic) CGFloat minWidth;
+@property (nonatomic) CGFloat maxWidth;
+@property (nonatomic, retain) NSTableHeaderCell *headerCell;
+@property (nonatomic, retain) NSCell *dataCell;
+@property (nonatomic, getter=isEditable) BOOL editable;
+@property (nonatomic) NSUInteger resizingMask;
+@property (nonatomic, assign) NSTableView *tableView;
+- (instancetype)initWithIdentifier:(NSUserInterfaceItemIdentifier)identifier;
+@end
+
+KAK_EXPORT
+@interface NSTableCellView : NSView
+@property (nonatomic, assign) NSTextField *textField;
+@property (nonatomic, assign) NSView *imageView;
+@property (nonatomic, retain) id objectValue;
+@end
+
+@protocol NSTableViewDataSource <NSObject>
+@optional
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView;
+- (id)tableView:(NSTableView *)tableView objectValueForTableColumn:(NSTableColumn *)tableColumn row:(NSInteger)row;
+@end
+
+@protocol NSTableViewDelegate <NSObject>
+@optional
+- (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)tableColumn row:(NSInteger)row;
+- (CGFloat)tableView:(NSTableView *)tableView heightOfRow:(NSInteger)row;
+- (BOOL)tableView:(NSTableView *)tableView shouldSelectRow:(NSInteger)row;
+- (void)tableViewSelectionDidChange:(NSNotification *)notification;
+@end
+
+KAK_EXPORT
+@interface NSTableView : NSControl
+@property (nonatomic, assign) id<NSTableViewDataSource> dataSource;
+@property (nonatomic, assign) id<NSTableViewDelegate> delegate;
+@property (nonatomic, readonly, copy) NSArray *tableColumns;
+@property (nonatomic) CGFloat rowHeight;
+@property (nonatomic) NSSize intercellSpacing;
+@property (nonatomic, readonly) NSInteger numberOfRows;
+@property (nonatomic, readonly) NSInteger selectedRow;
+@property (nonatomic, readonly, copy) NSIndexSet *selectedRowIndexes;
+@property (nonatomic, readonly) NSInteger clickedRow;
+@property (nonatomic, readonly) NSInteger clickedColumn;
+@property (nonatomic) SEL doubleAction;
+@property (nonatomic, copy) NSColor *backgroundColor;
+@property (nonatomic) BOOL usesAlternatingRowBackgroundColors;
+
+- (void)addTableColumn:(NSTableColumn *)tableColumn;
+- (void)removeTableColumn:(NSTableColumn *)tableColumn;
+- (void)reloadData;
+- (void)selectRowIndexes:(NSIndexSet *)indexes byExtendingSelection:(BOOL)extend;
+- (void)deselectRow:(NSInteger)row;
+- (void)deselectAll:(id)sender;
+- (void)registerNib:(NSNib *)nib forIdentifier:(NSUserInterfaceItemIdentifier)identifier;
+- (NSView *)makeViewWithIdentifier:(NSUserInterfaceItemIdentifier)identifier owner:(id)owner;
+- (NSRect)rectOfRow:(NSInteger)row;
+@end
+
+/* --- NSStackView --- */
+
+KAK_EXPORT
+@interface NSStackView : NSView
+@property (nonatomic) NSUserInterfaceLayoutOrientation orientation;
+@property (nonatomic) CGFloat spacing;
+@property (nonatomic, readonly, copy) NSArray *arrangedSubviews;
+@property (nonatomic, readonly, copy) NSArray *views;
++ (instancetype)stackViewWithViews:(NSArray *)views;
+- (void)addArrangedSubview:(NSView *)view;
+- (void)removeArrangedSubview:(NSView *)view;
+@end
+
+/* --- NSNib, NSStoryboard, NSViewController & NSWindowController --- */
+
+KAK_EXPORT
+@interface NSNib : NSObject <NSCoding>
+- (instancetype)initWithNibNamed:(NSNibName)nibName bundle:(NSBundle *)bundle;
+- (instancetype)initWithNibData:(NSData *)nibData bundle:(NSBundle *)bundle;
+- (BOOL)instantiateWithOwner:(id)owner topLevelObjects:(NSArray **)topLevelObjects;
+@end
+
+KAK_EXPORT
+@interface NSStoryboard : NSObject
++ (NSStoryboard *)storyboardWithName:(NSStoryboardName)name bundle:(NSBundle *)storyboardBundleOrNil;
+- (id)instantiateInitialController;
+- (id)instantiateControllerWithIdentifier:(NSStoryboardSceneIdentifier)identifier;
+@end
+
+KAK_EXPORT
+@interface NSViewController : NSResponder
+@property (nonatomic, retain) NSView *view;
+@property (nonatomic, readonly, getter=isViewLoaded) BOOL viewLoaded;
+@property (nonatomic, readonly, copy) NSNibName nibName;
+@property (nonatomic, readonly, retain) NSBundle *nibBundle;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, retain) NSStoryboard *storyboard;
+@property (nonatomic, retain) id representedObject;
+
+- (instancetype)initWithNibName:(NSNibName)nibNameOrNil bundle:(NSBundle *)nibBundleOrNil;
+- (void)loadView;
+- (void)viewDidLoad;
+- (void)viewWillAppear;
+- (void)viewDidAppear;
+- (void)viewWillDisappear;
+- (void)viewDidDisappear;
+@end
+
+KAK_EXPORT
+@interface NSWindowController : NSResponder
+@property (nonatomic, retain) NSWindow *window;
+@property (nonatomic, retain) NSViewController *contentViewController;
+@property (nonatomic, retain) NSStoryboard *storyboard;
+@property (nonatomic, readonly, copy) NSNibName windowNibName;
+@property (nonatomic, readonly, getter=isWindowLoaded) BOOL windowLoaded;
+@property (nonatomic) BOOL shouldCascadeWindows;
+
+- (instancetype)initWithWindow:(NSWindow *)window;
+- (instancetype)initWithWindowNibName:(NSNibName)windowNibName;
+- (void)loadWindow;
+- (void)windowDidLoad;
+- (void)showWindow:(id)sender;
+- (void)close;
+@end
+
+/* --- NSStatusBar & NSStatusItem --- */
+
+KAK_EXPORT
+@interface NSStatusBarButton : NSButton
+@end
+
+KAK_EXPORT
+@interface NSStatusItem : NSObject
+@property (nonatomic, readonly, assign) NSStatusBar *statusBar;
+@property (nonatomic) CGFloat length;
+@property (nonatomic, readonly) NSStatusBarButton *button;
+@property (nonatomic, retain) NSView *view;
+@property (nonatomic, retain) NSMenu *menu;
+@property (nonatomic, getter=isVisible) BOOL visible;
+@property (nonatomic) BOOL highlightMode;
+@property (nonatomic, copy) NSString *autosaveName;
+@property (nonatomic, copy) NSString *title;
+- (void)popUpStatusItemMenu:(NSMenu *)menu;
+@end
+
+KAK_EXPORT
+@interface NSStatusBar : NSObject
+@property (nonatomic, readonly) CGFloat thickness;
++ (NSStatusBar *)systemStatusBar;
+- (NSStatusItem *)statusItemWithLength:(CGFloat)length;
+- (void)removeStatusItem:(NSStatusItem *)item;
+@end
+
 /* --- NSWindow --- */
 
 @protocol NSWindowDelegate <NSObject>
@@ -457,8 +945,16 @@ KAK_EXPORT
 @interface NSWindow : NSResponder
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, retain) NSView *contentView;
+@property (nonatomic, retain) NSViewController *contentViewController;
 @property (nonatomic, readonly) NSRect frame;
-@property (nonatomic, readonly) NSWindowStyleMask styleMask;
+@property (nonatomic) NSWindowStyleMask styleMask;
+@property (nonatomic) NSWindowLevel level;
+@property (nonatomic, getter=isOpaque) BOOL opaque;
+@property (nonatomic) BOOL hasShadow;
+@property (nonatomic, getter=isMovableByWindowBackground) BOOL movableByWindowBackground;
+@property (nonatomic) BOOL titlebarAppearsTransparent;
+@property (nonatomic) BOOL ignoresMouseEvents;
+@property (nonatomic) NSWindowCollectionBehavior collectionBehavior;
 @property (nonatomic, readonly) CGFloat backingScaleFactor;
 @property (nonatomic, readonly) NSScreen *screen;
 @property (nonatomic, assign) id<NSWindowDelegate> delegate;
@@ -477,10 +973,13 @@ KAK_EXPORT
 - (NSRect)contentRectForFrameRect:(NSRect)frameRect;
 - (NSRect)frameRectForContentRect:(NSRect)contentRect;
 - (void)setFrame:(NSRect)frameRect display:(BOOL)flag;
+- (void)setFrameOrigin:(NSPoint)point;
+- (void)setFrameSize:(NSSize)size;
 - (void)setContentSize:(NSSize)size;
 - (void)center;
 - (void)makeKeyAndOrderFront:(id)sender;
 - (void)orderFront:(id)sender;
+- (void)orderFrontRegardless;
 - (void)orderOut:(id)sender;
 - (void)close;
 - (BOOL)makeFirstResponder:(NSResponder *)responder;
@@ -531,3 +1030,4 @@ KAK_EXPORT
 #ifdef __cplusplus
 }
 #endif
+#endif /* KIDO_APPKIT_H */

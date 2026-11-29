@@ -72,6 +72,8 @@ typedef struct ksl_region {
 @property (nonatomic) CGRect bounds;
 @property (nonatomic) uint32_t styleMask;
 @property (nonatomic) uint32_t role;
+@property (nonatomic) uint32_t winFlags;
+@property (nonatomic) int32_t level;
 @property (nonatomic) int backingType;
 @property (nonatomic) BOOL ordered;
 @property (nonatomic, copy) NSString *title;
@@ -195,6 +197,14 @@ static yz_win_config_t ksl_build_win_config(KidoSLConnection *conn, KidoSLWindow
     memset(&cfg, 0, sizeof(cfg));
     cfg.role = win.role;
     cfg.style_mask = win.styleMask;
+    uint32_t wf = win.winFlags & ~(YZ_WIN_FLAG_FLOATING | YZ_WIN_FLAG_STATUS_LEVEL | YZ_WIN_FLAG_POPUP_LEVEL);
+    if (win.level >= 100)
+        wf |= YZ_WIN_FLAG_POPUP_LEVEL;
+    else if (win.level >= 25)
+        wf |= YZ_WIN_FLAG_STATUS_LEVEL;
+    else if (win.level >= 3)
+        wf |= YZ_WIN_FLAG_FLOATING;
+    cfg.flags = wf;
     cfg.surface_id = surfID;
     cfg.logical_bounds.x = (int32_t)llround(win.bounds.origin.x);
     cfg.logical_bounds.y = (int32_t)llround(win.bounds.origin.y);
@@ -206,19 +216,17 @@ static yz_win_config_t ksl_build_win_config(KidoSLConnection *conn, KidoSLWindow
     return cfg;
 }
 
-static void ksl_sync_ordered_window_locked(KidoSLConnection *conn, KidoSLWindow *win, BOOL recreate)
+static void ksl_sync_ordered_window_locked(KidoSLConnection *conn, KidoSLWindow *win, BOOL updateExisting)
 {
     if (!conn || !win || !conn.client.connected || !win.ordered)
         return;
-    if (recreate && win.yzWindowID != 0u) {
-        [conn.client destroyWindow:win.yzWindowID];
-        win.yzWindowID = 0u;
-    }
+    yz_win_config_t cfg = ksl_build_win_config(conn, win);
     if (win.yzWindowID == 0u) {
-        yz_win_config_t cfg = ksl_build_win_config(conn, win);
         win.yzWindowID = [conn.client createWindowWithConfig:cfg];
         if (win.yzWindowID != 0u && win.title.length > 0)
             [conn.client setWindowTitle:win.title forWindow:win.yzWindowID];
+    } else if (updateExisting) {
+        [conn.client updateWindowConfig:cfg forWindow:win.yzWindowID];
     }
 }
 
@@ -768,8 +776,49 @@ CGError KidoSkyLightSetWindowStyle(CGSConnectionID cid,
     }
     win.styleMask = styleMask;
     win.role = role;
+    if (win.ordered && conn.client.connected)
+        ksl_sync_ordered_window_locked(conn, win, YES);
     pthread_mutex_unlock(&gKslLock);
     return kCGErrorSuccess;
+}
+
+CGError KidoSkyLightSetWindowFlags(CGSConnectionID cid,
+                                   CGSWindowID wid,
+                                   uint32_t winFlags)
+{
+    pthread_mutex_lock(&gKslLock);
+    KidoSLConnection *conn = ksl_lookup_conn_locked(cid);
+    KidoSLWindow *win = conn ? conn.windows[@(wid)] : nil;
+    if (!win) {
+        pthread_mutex_unlock(&gKslLock);
+        return kCGErrorIllegalArgument;
+    }
+    win.winFlags = winFlags;
+    if (win.ordered && conn.client.connected)
+        ksl_sync_ordered_window_locked(conn, win, YES);
+    pthread_mutex_unlock(&gKslLock);
+    return kCGErrorSuccess;
+}
+
+CGError CGSSetWindowLevel(CGSConnectionID cid, CGSWindowID wid, int32_t level)
+{
+    pthread_mutex_lock(&gKslLock);
+    KidoSLConnection *conn = ksl_lookup_conn_locked(cid);
+    KidoSLWindow *win = conn ? conn.windows[@(wid)] : nil;
+    if (!win) {
+        pthread_mutex_unlock(&gKslLock);
+        return kCGErrorIllegalArgument;
+    }
+    win.level = level;
+    if (win.ordered && conn.client.connected)
+        ksl_sync_ordered_window_locked(conn, win, YES);
+    pthread_mutex_unlock(&gKslLock);
+    return kCGErrorSuccess;
+}
+
+CGError SLSSetWindowLevel(SLSConnectionID cid, SLSWindowID wid, int32_t level)
+{
+    return CGSSetWindowLevel(cid, wid, level);
 }
 
 uint32_t KidoSkyLightGetYozoraWindowID(CGSConnectionID cid, CGSWindowID wid)

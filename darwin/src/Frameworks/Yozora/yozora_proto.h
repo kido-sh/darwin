@@ -105,6 +105,7 @@ enum yz_win_role {
     YZ_WIN_POPOVER = 3,
     YZ_WIN_POPUP = 4,
     YZ_WIN_TOOLTIP = 5,
+    YZ_WIN_STATUS_ITEM = 6,
 };
 
 #define YZ_STYLE_TITLED      (1u << 0)
@@ -113,6 +114,14 @@ enum yz_win_role {
 #define YZ_STYLE_RESIZABLE   (1u << 3)
 #define YZ_STYLE_FULL_CONTENT (1u << 4)
 #define YZ_STYLE_BORDERLESS  (1u << 5)
+
+/* Window behavior & z-level flags carried in yz_win_config_t.flags (append-only). */
+#define YZ_WIN_FLAG_MOVABLE_BG   (1u << 0)
+#define YZ_WIN_FLAG_TRANSPARENT  (1u << 1)
+#define YZ_WIN_FLAG_NO_SHADOW    (1u << 2)
+#define YZ_WIN_FLAG_FLOATING     (1u << 3)
+#define YZ_WIN_FLAG_STATUS_LEVEL (1u << 4)
+#define YZ_WIN_FLAG_POPUP_LEVEL  (1u << 5)
 
 #define YZ_TILED_LEFT   (1u << 0)
 #define YZ_TILED_RIGHT  (1u << 1)
@@ -293,6 +302,12 @@ typedef struct yz_menu_item {
     uint16_t title_len;
     uint16_t reserved[3];
 } yz_menu_item_t; /* 32 bytes */
+
+/* MENU: Compositor -> client menu item invocation (8 bytes). */
+typedef struct yz_menu_invoke {
+    uint32_t item_id;
+    uint32_t reserved;
+} yz_menu_invoke_t; /* 8 bytes */
 
 /* INPUT: IN_EVENT (40 bytes, nanosecond monotonic timestamp matching raw input ring). */
 typedef struct yz_input_ev {

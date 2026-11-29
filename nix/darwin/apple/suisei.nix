@@ -34,11 +34,11 @@ stdenv.mkDerivation {
       -Wall -Wextra -Werror \
       -isysroot "$DARWIN_SDK_ROOT" \
       -Isrc/Frameworks/Suisei \
-      -I${foundation}/usr/include \
-      -Icf-headers \
+      -isystem ${foundation}/usr/include \
+      -isystem cf-headers \
       -I${libobjc}/usr/include \
       -I${libSystem}/usr/include \
-      -I${corefoundation}/include \
+      -isystem ${corefoundation}/include \
       -c src/Frameworks/Suisei/SuiseiIR.m -o SuiseiIR.o
 
     ${cc} -isysroot "$DARWIN_SDK_ROOT" -dynamiclib \

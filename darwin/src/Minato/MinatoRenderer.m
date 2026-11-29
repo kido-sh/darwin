@@ -71,6 +71,14 @@ typedef struct {
     float pad[3];
 } MinatoCursorUniforms;
 
+typedef struct {
+    float screenSize[2];
+    float cornerRadius;
+    float pad;
+    float rect[4];
+    float color[4];
+} MinatoBoxUniforms;
+
 static uint64_t mnr_uptime_ns(void)
 {
     struct timespec ts;
@@ -302,6 +310,38 @@ static NSString *const kMinatoShadersMSL =
      "  if (!inArrow) discard_fragment();\n"
      "  float3 fillCol = u.dragging > 0.5 ? float3(0.38, 0.72, 1.0) : float3(0.98, 0.99, 1.0);\n"
      "  return inCore ? float4(fillCol, 1.0) : float4(0.05, 0.06, 0.09, 0.95);\n"
+     "}\n"
+     "\n"
+     "struct BoxU {\n"
+     "  float2 screenSize;\n"
+     "  float cornerRadius;\n"
+     "  float pad;\n"
+     "  float4 rect;\n"
+     "  float4 color;\n"
+     "};\n"
+     "struct BoxOut {\n"
+     "  float4 pos [[position]];\n"
+     "  float2 localPx;\n"
+     "};\n"
+     "vertex BoxOut box_vs(uint vid [[vertex_id]], constant BoxU &u [[buffer(0)]]) {\n"
+     "  float2 corners[6] = {\n"
+     "    float2(0.0, 0.0), float2(1.0, 0.0), float2(1.0, 1.0),\n"
+     "    float2(0.0, 0.0), float2(1.0, 1.0), float2(0.0, 1.0)\n"
+     "  };\n"
+     "  float2 px = u.rect.xy + corners[vid] * u.rect.zw;\n"
+     "  float2 ndc = float2((px.x / u.screenSize.x) * 2.0 - 1.0,\n"
+     "                      1.0 - (px.y / u.screenSize.y) * 2.0);\n"
+     "  BoxOut o;\n"
+     "  o.pos = float4(ndc, 0.0, 1.0);\n"
+     "  o.localPx = corners[vid] * u.rect.zw;\n"
+     "  return o;\n"
+     "}\n"
+     "fragment float4 box_fs(BoxOut in [[stage_in]], constant BoxU &u [[buffer(0)]]) {\n"
+     "  float2 hs = u.rect.zw * 0.5;\n"
+     "  float d = sdRoundedBox(in.localPx - hs, hs, u.cornerRadius);\n"
+     "  float a = smoothstep(0.6, -0.6, d) * u.color.a;\n"
+     "  if (a <= 0.001) discard_fragment();\n"
+     "  return float4(u.color.rgb, a);\n"
      "}\n";
 
 /* --- Minimal self-contained uncompressed RGBA PNG encoder (zero external libs) --- */
@@ -430,6 +470,8 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
     id<MTLRenderPipelineState> _bgPSO;
     id<MTLRenderPipelineState> _chromePSO;
     id<MTLRenderPipelineState> _quadPSO;
+    id<MTLRenderPipelineState> _premulQuadPSO;
+    id<MTLRenderPipelineState> _boxPSO;
     id<MTLRenderPipelineState> _cursorPSO;
     id<MTLSamplerState> _sampler;
     id<MTLTexture> _fallbackTex;
@@ -454,6 +496,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
                                            vs:(NSString *)vsName
                                            fs:(NSString *)fsName
                                         blend:(BOOL)blend
+                                       premul:(BOOL)premul
                                         error:(NSError **)errorOut
 {
     id<MTLFunction> vs = [lib newFunctionWithName:vsName];
@@ -469,7 +512,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
     desc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     if (blend) {
         desc.colorAttachments[0].blendingEnabled = YES;
-        desc.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        desc.colorAttachments[0].sourceRGBBlendFactor = premul ? MTLBlendFactorOne : MTLBlendFactorSourceAlpha;
         desc.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
         desc.colorAttachments[0].rgbBlendOperation = MTLBlendOperationAdd;
         desc.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
@@ -540,12 +583,14 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
             MNR_RELEASE(self);
             return nil;
         }
-        _bgPSO = [self buildPSOFromLib:lib vs:@"bg_vs" fs:@"bg_fs" blend:NO error:&err];
-        _chromePSO = [self buildPSOFromLib:lib vs:@"chrome_vs" fs:@"chrome_fs" blend:YES error:&err];
-        _quadPSO = [self buildPSOFromLib:lib vs:@"quad_vs" fs:@"quad_fs" blend:YES error:&err];
-        _cursorPSO = [self buildPSOFromLib:lib vs:@"cursor_vs" fs:@"cursor_fs" blend:YES error:&err];
+        _bgPSO = [self buildPSOFromLib:lib vs:@"bg_vs" fs:@"bg_fs" blend:NO premul:NO error:&err];
+        _chromePSO = [self buildPSOFromLib:lib vs:@"chrome_vs" fs:@"chrome_fs" blend:YES premul:NO error:&err];
+        _quadPSO = [self buildPSOFromLib:lib vs:@"quad_vs" fs:@"quad_fs" blend:YES premul:NO error:&err];
+        _premulQuadPSO = [self buildPSOFromLib:lib vs:@"quad_vs" fs:@"quad_fs" blend:YES premul:YES error:&err];
+        _boxPSO = [self buildPSOFromLib:lib vs:@"box_vs" fs:@"box_fs" blend:YES premul:NO error:&err];
+        _cursorPSO = [self buildPSOFromLib:lib vs:@"cursor_vs" fs:@"cursor_fs" blend:YES premul:NO error:&err];
         MNR_RELEASE(lib);
-        if (!_bgPSO || !_chromePSO || !_quadPSO || !_cursorPSO) {
+        if (!_bgPSO || !_chromePSO || !_quadPSO || !_premulQuadPSO || !_boxPSO || !_cursorPSO) {
             if (errorOut) *errorOut = err;
             MNR_RELEASE(self);
             return nil;
@@ -582,6 +627,8 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
     MNR_RELEASE(_fallbackTex);
     MNR_RELEASE(_sampler);
     MNR_RELEASE(_cursorPSO);
+    MNR_RELEASE(_boxPSO);
+    MNR_RELEASE(_premulQuadPSO);
     MNR_RELEASE(_quadPSO);
     MNR_RELEASE(_chromePSO);
     MNR_RELEASE(_bgPSO);
@@ -674,7 +721,9 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
         NSUInteger tw = targetTex.width;
         NSUInteger th = targetTex.height;
         NSArray *windows = [compositor windowsOrdered];
+        NSArray *statusItems = [compositor statusItemsOrdered];
         [self syncImportedTexturesForWindows:windows];
+        [self syncImportedTexturesForWindows:statusItems];
 
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
         rpd.colorAttachments[0].texture = targetTex;
@@ -706,56 +755,189 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
         [enc setFragmentBytes:&bgU length:sizeof(bgU) atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 
-        /* 2. Composite every window bottom-to-top (chrome card + zero-copy IOSurface quad). */
+        /* 2. Composite every window bottom-to-top (normal < floating < status). */
         for (MinatoWindow *w in windows) {
             if (!w.visible)
                 continue;
             yz_rect_t wb = w.logicalBounds;
             int32_t titleH = [w titlebarHeight];
+            BOOL borderlessAlpha = [w isBorderless] && ([w isTransparent] || ![w hasShadow]);
 
-            MinatoChromeUniforms chU;
-            memset(&chU, 0, sizeof(chU));
-            chU.screenSize[0] = logW;
-            chU.screenSize[1] = logH;
-            chU.shadowPad = (float)kMnrShadowPadPx;
-            chU.cornerRadius = (float)kMnrCornerRadPx;
-            chU.winRect[0] = (float)wb.x;
-            chU.winRect[1] = (float)wb.y;
-            chU.winRect[2] = (float)wb.w;
-            chU.winRect[3] = (float)wb.h;
-            chU.params[0] = (float)titleH;
-            chU.params[1] = w.focused ? 1.0f : 0.0f;
-            chU.params[2] = (w.styleMask & YZ_STYLE_CLOSABLE) ? 1.0f : 0.0f;
-            chU.params[3] = nowSec;
-            chU.accent[0] = 0.23f;
-            chU.accent[1] = 0.56f;
-            chU.accent[2] = 0.98f;
-            chU.accent[3] = 1.0f;
+            if (!borderlessAlpha) {
+                MinatoChromeUniforms chU;
+                memset(&chU, 0, sizeof(chU));
+                chU.screenSize[0] = logW;
+                chU.screenSize[1] = logH;
+                chU.shadowPad = [w hasShadow] ? (float)kMnrShadowPadPx : 0.0f;
+                chU.cornerRadius = [w isBorderless] ? 0.0f : (float)kMnrCornerRadPx;
+                chU.winRect[0] = (float)wb.x;
+                chU.winRect[1] = (float)wb.y;
+                chU.winRect[2] = (float)wb.w;
+                chU.winRect[3] = (float)wb.h;
+                chU.params[0] = (float)titleH;
+                chU.params[1] = w.focused ? 1.0f : 0.0f;
+                chU.params[2] = (w.styleMask & YZ_STYLE_CLOSABLE) ? 1.0f : 0.0f;
+                chU.params[3] = nowSec;
+                chU.accent[0] = 0.23f;
+                chU.accent[1] = 0.56f;
+                chU.accent[2] = 0.98f;
+                chU.accent[3] = 1.0f;
 
-            [enc setRenderPipelineState:_chromePSO];
-            [enc setVertexBytes:&chU length:sizeof(chU) atIndex:0];
-            [enc setFragmentBytes:&chU length:sizeof(chU) atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                [enc setRenderPipelineState:_chromePSO];
+                [enc setVertexBytes:&chU length:sizeof(chU) atIndex:0];
+                [enc setFragmentBytes:&chU length:sizeof(chU) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
 
             yz_rect_t cbRect = [w contentBounds];
-            if (cbRect.w > 2 && cbRect.h > 2) {
+            if (cbRect.w > 0 && cbRect.h > 0) {
                 MinatoQuadUniforms qU;
                 memset(&qU, 0, sizeof(qU));
                 qU.screenSize[0] = logW;
                 qU.screenSize[1] = logH;
-                qU.cornerRadius = (float)kMnrCornerRadPx;
+                qU.cornerRadius = borderlessAlpha ? 0.0f : (float)kMnrCornerRadPx;
                 qU.hasTexture = w.importedTexture ? 1.0f : 0.0f;
-                qU.contentRect[0] = (float)(cbRect.x + kMnBorderPx);
-                qU.contentRect[1] = (float)cbRect.y;
-                qU.contentRect[2] = (float)(cbRect.w - 2 * kMnBorderPx);
-                qU.contentRect[3] = (float)(cbRect.h - kMnBorderPx);
+                if (borderlessAlpha) {
+                    qU.contentRect[0] = (float)cbRect.x;
+                    qU.contentRect[1] = (float)cbRect.y;
+                    qU.contentRect[2] = (float)cbRect.w;
+                    qU.contentRect[3] = (float)cbRect.h;
+                } else {
+                    qU.contentRect[0] = (float)(cbRect.x + kMnBorderPx);
+                    qU.contentRect[1] = (float)cbRect.y;
+                    qU.contentRect[2] = (float)(cbRect.w > 2 * kMnBorderPx ? cbRect.w - 2 * kMnBorderPx : cbRect.w);
+                    qU.contentRect[3] = (float)(cbRect.h > kMnBorderPx ? cbRect.h - kMnBorderPx : cbRect.h);
+                }
 
-                [enc setRenderPipelineState:_quadPSO];
+                [enc setRenderPipelineState:([w isTransparent] ? _premulQuadPSO : _quadPSO)];
                 [enc setVertexBytes:&qU length:sizeof(qU) atIndex:0];
                 [enc setFragmentBytes:&qU length:sizeof(qU) atIndex:0];
                 [enc setFragmentTexture:(w.importedTexture ?: _fallbackTex) atIndex:0];
                 [enc setFragmentSamplerState:_sampler atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
+        }
+
+        /* 2b. Composite top-bar NSStatusItem surfaces (right side of Minato menubar). */
+        for (MinatoWindow *si in statusItems) {
+            yz_rect_t sb = si.logicalBounds;
+            if (compositor.activePopupWindowID == si.globalID) {
+                MinatoBoxUniforms pillU = {
+                    { logW, logH }, 5.0f, 0.0f,
+                    { (float)sb.x - 2.0f, 2.0f, (float)sb.w + 4.0f, (float)kMnMenubarH - 4.0f },
+                    { 0.24f, 0.48f, 0.88f, 0.75f }
+                };
+                [enc setRenderPipelineState:_boxPSO];
+                [enc setVertexBytes:&pillU length:sizeof(pillU) atIndex:0];
+                [enc setFragmentBytes:&pillU length:sizeof(pillU) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
+            if (si.importedTexture && sb.w > 0 && sb.h > 0) {
+                MinatoQuadUniforms qU;
+                memset(&qU, 0, sizeof(qU));
+                qU.screenSize[0] = logW;
+                qU.screenSize[1] = logH;
+                qU.cornerRadius = 0.0f;
+                qU.hasTexture = 1.0f;
+                qU.contentRect[0] = (float)sb.x;
+                qU.contentRect[1] = (float)sb.y;
+                qU.contentRect[2] = (float)sb.w;
+                qU.contentRect[3] = (float)sb.h;
+                [enc setRenderPipelineState:_premulQuadPSO];
+                [enc setVertexBytes:&qU length:sizeof(qU) atIndex:0];
+                [enc setFragmentBytes:&qU length:sizeof(qU) atIndex:0];
+                [enc setFragmentTexture:si.importedTexture atIndex:0];
+                [enc setFragmentSamplerState:_sampler atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            } else if (sb.w > 0 && sb.h > 0) {
+                MinatoBoxUniforms dotU = {
+                    { logW, logH }, 4.0f, 0.0f,
+                    { (float)sb.x + (float)sb.w * 0.5f - 5.0f, (float)sb.h * 0.5f - 5.0f, 10.0f, 10.0f },
+                    { 0.85f, 0.90f, 0.98f, 0.92f }
+                };
+                [enc setRenderPipelineState:_boxPSO];
+                [enc setVertexBytes:&dotU length:sizeof(dotU) atIndex:0];
+                [enc setFragmentBytes:&dotU length:sizeof(dotU) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
+        }
+
+        /* 2c. Render active statusbar NSMenu popup dropdown above all windows. */
+        if (compositor.activePopupWindowID != 0u) {
+            yz_rect_t pr = compositor.activePopupRect;
+            NSArray *pItems = [compositor activePopupItems];
+            if (pr.w > 0 && pr.h > 0 && pItems.count > 0u) {
+                [enc setRenderPipelineState:_boxPSO];
+                MinatoBoxUniforms borderU = {
+                    { logW, logH }, 8.0f, 0.0f,
+                    { (float)pr.x - 1.0f, (float)pr.y - 1.0f, (float)pr.w + 2.0f, (float)pr.h + 2.0f },
+                    { 0.30f, 0.38f, 0.54f, 0.90f }
+                };
+                [enc setVertexBytes:&borderU length:sizeof(borderU) atIndex:0];
+                [enc setFragmentBytes:&borderU length:sizeof(borderU) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+                MinatoBoxUniforms bgMenuU = {
+                    { logW, logH }, 7.0f, 0.0f,
+                    { (float)pr.x, (float)pr.y, (float)pr.w, (float)pr.h },
+                    { 0.11f, 0.14f, 0.20f, 0.96f }
+                };
+                [enc setVertexBytes:&bgMenuU length:sizeof(bgMenuU) atIndex:0];
+                [enc setFragmentBytes:&bgMenuU length:sizeof(bgMenuU) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+                int32_t curY = pr.y + kMnPopupPadY;
+                for (NSUInteger idx = 0u; idx < pItems.count; idx++) {
+                    YozoraMenuItemState *it = pItems[idx];
+                    if (it.flags & YZ_MENU_SEPARATOR) {
+                        MinatoBoxUniforms sepU = {
+                            { logW, logH }, 0.5f, 0.0f,
+                            { (float)pr.x + 10.0f, (float)curY + 4.0f, (float)pr.w - 20.0f, 1.0f },
+                            { 0.32f, 0.38f, 0.50f, 0.65f }
+                        };
+                        [enc setVertexBytes:&sepU length:sizeof(sepU) atIndex:0];
+                        [enc setFragmentBytes:&sepU length:sizeof(sepU) atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                        curY += kMnPopupSepH;
+                        continue;
+                    }
+                    if ((int32_t)idx == compositor.hoveredPopupIndex && (it.flags & YZ_MENU_ENABLED)) {
+                        MinatoBoxUniforms hiU = {
+                            { logW, logH }, 5.0f, 0.0f,
+                            { (float)pr.x + 5.0f, (float)curY + 1.0f, (float)pr.w - 10.0f, (float)kMnPopupRowH - 2.0f },
+                            { 0.22f, 0.52f, 0.94f, 0.92f }
+                        };
+                        [enc setVertexBytes:&hiU length:sizeof(hiU) atIndex:0];
+                        [enc setFragmentBytes:&hiU length:sizeof(hiU) atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    }
+                    if (it.flags & YZ_MENU_CHECKED) {
+                        MinatoBoxUniforms chkU = {
+                            { logW, logH }, 3.0f, 0.0f,
+                            { (float)pr.x + 12.0f, (float)curY + 8.0f, 8.0f, 8.0f },
+                            { 0.32f, 0.86f, 0.58f, 1.0f }
+                        };
+                        [enc setVertexBytes:&chkU length:sizeof(chkU) atIndex:0];
+                        [enc setFragmentBytes:&chkU length:sizeof(chkU) atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    }
+                    MinatoBoxUniforms lblU = {
+                        { logW, logH }, 2.0f, 0.0f,
+                        { (float)pr.x + 28.0f, (float)curY + 9.0f,
+                          fminf((float)pr.w - 42.0f, fmaxf(32.0f, (float)it.title.length * 6.5f)), 5.0f },
+                        { 0.84f, 0.88f, 0.95f, 0.85f }
+                    };
+                    if (!(it.flags & YZ_MENU_ENABLED)) {
+                        lblU.color[0] = 0.45f;
+                        lblU.color[1] = 0.49f;
+                        lblU.color[2] = 0.58f;
+                        lblU.color[3] = 0.65f;
+                    }
+                    [enc setVertexBytes:&lblU length:sizeof(lblU) atIndex:0];
+                    [enc setFragmentBytes:&lblU length:sizeof(lblU) atIndex:0];
+                    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    curY += kMnPopupRowH;
+                }
             }
         }
 

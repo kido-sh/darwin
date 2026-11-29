@@ -78,7 +78,7 @@ stdenv.mkDerivation {
     ln -sf libharfbuzz.0.dylib "$dev/usr/lib/libharfbuzz.dylib"
     cp src/hb.h src/hb-blob.h src/hb-buffer.h src/hb-common.h src/hb-deprecated.h \
        src/hb-draw.h src/hb-face.h src/hb-font.h src/hb-gpu.h src/hb-map.h \
-       src/hb-ot.h src/hb-ot-color.h src/hb-ot-deprecated.h src/hb-ot-font.h \
+       src/hb-ot.h src/hb-ot-color.h src/hb-ot-deprecated.h src/hb-ot-fetch.h src/hb-ot-font.h \
        src/hb-ot-layout.h src/hb-ot-math.h src/hb-ot-meta.h src/hb-ot-metrics.h \
        src/hb-ot-name.h src/hb-ot-shape.h src/hb-ot-var.h src/hb-paint.h \
        src/hb-raster.h src/hb-script-list.h src/hb-set.h src/hb-shape.h \

@@ -40,7 +40,7 @@ stdenv.mkDerivation {
       -Isrc/Frameworks/Yozora \
       -Isrc/Frameworks/Suisei \
       -Isrc/Frameworks/IOSurface \
-      -I${foundation}/usr/include \
+      -isystem ${foundation}/usr/include \
       -isystem cf-headers \
       -I${libobjc}/usr/include \
       -I${libSystem}/usr/include \

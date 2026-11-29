@@ -10,6 +10,7 @@
 , corefoundation
 , foundation
 , metal
+, skylight
 , coregraphics
 , harfbuzz
 , src
@@ -40,7 +41,8 @@ stdenv.mkDerivation {
       -Isrc/Frameworks/CoreText/Headers \
       -I${coregraphics}/usr/include \
       -I${harfbuzz.dev}/usr/include/harfbuzz \
-      -I${foundation}/usr/include \
+      -isystem ${../../kl/darwin-sdk} \
+      -isystem ${foundation}/usr/include \
       -isystem cf-headers \
       -I${libobjc}/usr/include \
       -I${libSystem}/usr/include \
@@ -56,6 +58,7 @@ stdenv.mkDerivation {
       -L${foundation}/usr/lib -L${metal}/usr/lib -L${coregraphics}/usr/lib \
       -L${harfbuzz}/usr/lib \
       -Wl,-dylib_file,/usr/lib/system/libdyld.dylib:${libSystem}/usr/lib/system/libdyld.dylib \
+      -Wl,-dylib_file,/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight:${skylight}/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight \
       -Wl,-platform_version,macos,26.5,26.5 \
       -Wl,-compatibility_version,1.0.0 \
       -Wl,-current_version,910.0.0 \

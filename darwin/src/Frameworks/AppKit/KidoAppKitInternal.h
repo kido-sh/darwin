@@ -8,8 +8,8 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
-#import "../CoreGraphics/Headers/CoreGraphics.h"
-#import "../CoreText/Headers/CoreText.h"
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreText/CoreText.h>
 #import "../SkyLight/Headers/SkyLight.h"
 #import "../IOSurface/IOSurface.h"
 #import "../Suisei/suisei_ir.h"
@@ -34,6 +34,19 @@
 - (BOOL)kidoExportTexture:(id)texture outInfo:(struct kmtl_iosurface_info *)outInfo;
 @end
 
+/* Shared CoreText label rendering helper (implemented in KidoAKView.m). */
+void KidoAKDrawCTText(CGContextRef ctx,
+                      NSString *text,
+                      NSFont *font,
+                      NSColor *color,
+                      NSRect rect,
+                      NSTextAlignment align);
+
+/* Parse standard AppKit nib rect/size/point geometry strings ("{{x, y}, {w, h}}", "{w, h}"). */
+BOOL KidoAKParseNibRectString(NSString *str, NSRect *outRect);
+BOOL KidoAKParseNibSizeString(NSString *str, NSSize *outSize);
+BOOL KidoAKParseNibPointString(NSString *str, NSPoint *outPoint);
+
 /* Internal helpers across AppKit translation units. */
 
 @interface NSEvent (KidoInternal)
@@ -52,6 +65,7 @@
 @property (nonatomic, readonly) CGSWindowID kidoCGSWindowID;
 @property (nonatomic, readonly) uint32_t kidoYozoraWindowID;
 @property (nonatomic, readonly) SuiseiDocument *kidoSuiseiDocument;
+- (void)kidoConfigureYozoraRole:(uint32_t)role;
 - (void)kidoMarkNeedsComposite;
 - (void)kidoCompositeIfNeeded;
 - (void)kidoPublishSemanticTree;
@@ -60,6 +74,27 @@
 - (void)kidoSetKeyWindowFlag:(BOOL)isKey;
 - (void)kidoNotifyHostedMetalPresented;
 - (void)kidoWillRemoveView:(NSView *)view;
+- (void)kidoAttachContentViewControllerViewIfNeeded;
+@end
+
+@interface NSMenu (KidoInternal)
+- (void)kidoSyncToYozoraWindow:(uint32_t)yzWinID;
+- (BOOL)kidoInvokeItemID:(uint32_t)itemID;
+@end
+
+@interface NSStatusBar (KidoInternal)
+- (void)kidoUpdateStatusItems;
+- (BOOL)kidoHandleMenuInvoke:(uint32_t)itemID forYozoraWindow:(uint32_t)yzWinID;
+@end
+
+@interface NSStoryboard (KidoInternal)
+@property (nonatomic, readonly, copy) NSString *kidoStoryboardDirectory;
+- (BOOL)kidoInstantiateMainMenu;
+@end
+
+@interface NSViewController (KidoInternal)
+- (void)kidoSetExternalObjectsTable:(NSDictionary *)table;
+- (void)kidoSetNibName:(NSString *)nibName;
 @end
 
 @interface NSApplication (KidoInternal)
@@ -68,7 +103,9 @@
 - (void)kidoSetKeyWindow:(NSWindow *)win;
 - (void)kidoEnsureYozoraCallbacks;
 - (void)kidoSyncMainMenuToWindow:(uint32_t)yzWinID;
+- (void)kidoHandleMenuInvoke:(uint32_t)itemID forYozoraWindow:(uint32_t)yzWinID;
 - (void)kidoPumpOnceTimeoutMs:(int)timeoutMs;
+- (void)kidoDrainMainQueueAndRunLoopMode:(NSRunLoopMode)mode maxWaitMs:(int)waitMs;
 @end
 
 /* Hosted CAMetalLayer subview swapchain manager (zero conflicts with Minato display). */

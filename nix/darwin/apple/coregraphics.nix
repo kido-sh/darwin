@@ -38,7 +38,8 @@ stdenv.mkDerivation {
       -Isrc/Frameworks/CoreGraphics \
       -Isrc/Frameworks/CoreGraphics/Headers \
       -Isrc/Frameworks/Metal \
-      -I${foundation}/usr/include \
+      -isystem ${../../kl/darwin-sdk} \
+      -isystem ${foundation}/usr/include \
       -isystem cf-headers \
       -I${libobjc}/usr/include \
       -I${libSystem}/usr/include \

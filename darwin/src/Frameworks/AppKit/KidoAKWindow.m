@@ -90,13 +90,22 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
 @implementation NSWindow {
     NSString *_title;
     NSView *_contentView;
+    NSViewController *_contentViewController;
     NSRect _frame;
     NSWindowStyleMask _styleMask;
+    NSWindowLevel _level;
     NSBackingStoreType _backingType;
     __unsafe_unretained id<NSWindowDelegate> _delegate;
     NSColor *_backgroundColor;
     __unsafe_unretained NSResponder *_firstResponder;
     NSAppearance *_appearance;
+    BOOL _opaque;
+    BOOL _hasShadow;
+    BOOL _movableByWindowBackground;
+    BOOL _titlebarAppearsTransparent;
+    BOOL _ignoresMouseEvents;
+    NSWindowCollectionBehavior _collectionBehavior;
+    uint32_t _yozoraRole;
     BOOL _keyWindow;
     BOOL _mainWindow;
     BOOL _visible;
@@ -139,14 +148,15 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     NSMutableDictionary *_semToView;
 }
 
-@synthesize styleMask = _styleMask;
 @synthesize delegate = _delegate;
-@synthesize backgroundColor = _backgroundColor;
 @synthesize firstResponder = _firstResponder;
 @synthesize keyWindow = _keyWindow;
 @synthesize mainWindow = _mainWindow;
 @synthesize visible = _visible;
 @synthesize appearance = _appearance;
+@synthesize titlebarAppearsTransparent = _titlebarAppearsTransparent;
+@synthesize ignoresMouseEvents = _ignoresMouseEvents;
+@synthesize collectionBehavior = _collectionBehavior;
 
 - (instancetype)initWithContentRect:(NSRect)contentRect
                           styleMask:(NSWindowStyleMask)style
@@ -160,7 +170,11 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         [NSApp kidoEnsureYozoraCallbacks];
 
         _styleMask = style;
+        _level = NSNormalWindowLevel;
         _backingType = backingStoreType;
+        _opaque = YES;
+        _hasShadow = YES;
+        _yozoraRole = YZ_WIN_NORMAL;
         _title = @"Window";
         _backgroundColor = KAK_RETAIN([NSColor windowBackgroundColor]);
         _appearance = KAK_RETAIN([NSAppearance currentAppearance]);
@@ -188,13 +202,35 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         CGSNewRegionWithRect(&shapeRect, &reg);
         CGSNewWindow(_cid, (int)backingStoreType, (float)_frame.origin.x, (float)slY, reg, &_cgsWinID);
         CGSReleaseRegion(reg);
-        KidoSkyLightSetWindowStyle(_cid, _cgsWinID, kak_style_to_yozora(style), YZ_WIN_NORMAL);
+        KidoSkyLightSetWindowStyle(_cid, _cgsWinID, kak_style_to_yozora(style), _yozoraRole);
         CGSAddSurface(_cid, _cgsWinID, &_cgsSurfID);
         CGSSetWindowTitle(_cid, _cgsWinID, (__bridge CFStringRef)_title);
 
         [self initMetalState];
         [self rebuildBackingForContentSize:contentRect.size];
         [NSApp kidoRegisterWindow:self];
+    }
+    return self;
+}
+
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    NSRect r = [coder decodeRectForKey:@"NSWindowRect"];
+    if (r.size.width <= 0.0 || r.size.height <= 0.0)
+        r = NSMakeRect(100.0, 100.0, 480.0, 320.0);
+    NSWindowStyleMask sm = [coder containsValueForKey:@"NSWindowStyleMask"]
+                               ? (NSWindowStyleMask)[coder decodeIntegerForKey:@"NSWindowStyleMask"]
+                               : (NSWindowStyleMaskTitled | NSWindowStyleMaskClosable);
+    NSBackingStoreType bt = [coder containsValueForKey:@"NSWindowBacking"]
+                                ? (NSBackingStoreType)[coder decodeIntegerForKey:@"NSWindowBacking"]
+                                : NSBackingStoreBuffered;
+    self = [self initWithContentRect:r styleMask:sm backing:bt defer:YES];
+    if (self && coder) {
+        id title = [coder decodeObjectForKey:@"NSWindowTitle"];
+        if ([title isKindOfClass:[NSString class]])
+            self.title = (NSString *)title;
+        if ([coder containsValueForKey:@"NSTitlebarAppearsTransparent"])
+            self.titlebarAppearsTransparent = [coder decodeBoolForKey:@"NSTitlebarAppearsTransparent"];
     }
     return self;
 }
@@ -216,6 +252,7 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     KAK_RELEASE(_presentEvent);
     [_contentView kidoSetWindow:nil];
     KAK_RELEASE(_contentView);
+    KAK_RELEASE(_contentViewController);
     KAK_RELEASE(_title);
     KAK_RELEASE(_backgroundColor);
     KAK_RELEASE(_appearance);
@@ -229,6 +266,107 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     KAK_RELEASE(_liveSemIDs);
     KAK_RELEASE(_semToView);
     KAK_SUPER_DEALLOC();
+}
+
+- (void)syncWindowFlagsToSkyLight
+{
+    if (_cgsWinID == 0u) return;
+    uint32_t wf = 0u;
+    if (_movableByWindowBackground) wf |= YZ_WIN_FLAG_MOVABLE_BG;
+    if (!_opaque || (_backgroundColor && _backgroundColor.alphaComponent < 0.99)) wf |= YZ_WIN_FLAG_TRANSPARENT;
+    if (!_hasShadow) wf |= YZ_WIN_FLAG_NO_SHADOW;
+    KidoSkyLightSetWindowFlags(_cid, _cgsWinID, wf);
+}
+
+- (void)kidoConfigureYozoraRole:(uint32_t)role
+{
+    _yozoraRole = role;
+    if (_cgsWinID != 0u)
+        KidoSkyLightSetWindowStyle(_cid, _cgsWinID, kak_style_to_yozora(_styleMask), _yozoraRole);
+}
+
+- (NSWindowStyleMask)styleMask { return _styleMask; }
+- (void)setStyleMask:(NSWindowStyleMask)styleMask
+{
+    if (_styleMask == styleMask) return;
+    _styleMask = styleMask;
+    if (_cgsWinID != 0u)
+        KidoSkyLightSetWindowStyle(_cid, _cgsWinID, kak_style_to_yozora(_styleMask), _yozoraRole);
+    _needsComposite = YES;
+    _needsRedrawUI = YES;
+}
+
+- (NSWindowLevel)level { return _level; }
+- (void)setLevel:(NSWindowLevel)level
+{
+    if (_level == level) return;
+    _level = level;
+    if (_cgsWinID != 0u)
+        CGSSetWindowLevel(_cid, _cgsWinID, (int32_t)_level);
+}
+
+- (BOOL)isOpaque { return _opaque; }
+- (void)setOpaque:(BOOL)opaque
+{
+    if (_opaque == opaque) return;
+    _opaque = opaque;
+    [self syncWindowFlagsToSkyLight];
+    _needsComposite = YES;
+    _needsRedrawUI = YES;
+}
+
+- (BOOL)hasShadow { return _hasShadow; }
+- (void)setHasShadow:(BOOL)hasShadow
+{
+    if (_hasShadow == hasShadow) return;
+    _hasShadow = hasShadow;
+    [self syncWindowFlagsToSkyLight];
+}
+
+- (BOOL)isMovableByWindowBackground { return _movableByWindowBackground; }
+- (void)setMovableByWindowBackground:(BOOL)flag
+{
+    if (_movableByWindowBackground == flag) return;
+    _movableByWindowBackground = flag;
+    [self syncWindowFlagsToSkyLight];
+}
+
+- (NSColor *)backgroundColor { return _backgroundColor; }
+- (void)setBackgroundColor:(NSColor *)backgroundColor
+{
+    if (_backgroundColor == backgroundColor) return;
+    KAK_RELEASE(_backgroundColor);
+    _backgroundColor = KAK_RETAIN(backgroundColor ?: [NSColor windowBackgroundColor]);
+    [self syncWindowFlagsToSkyLight];
+    _needsComposite = YES;
+    _needsRedrawUI = YES;
+}
+
+- (NSViewController *)contentViewController { return _contentViewController; }
+- (void)setContentViewController:(NSViewController *)vc
+{
+    if (_contentViewController == vc) return;
+    KAK_RELEASE(_contentViewController);
+    _contentViewController = KAK_RETAIN(vc);
+    /* Keep view loading strictly lazy until shown (or if already loaded/visible). */
+    if (_contentViewController && (_visible || _contentViewController.isViewLoaded))
+        [self kidoAttachContentViewControllerViewIfNeeded];
+}
+
+- (void)kidoAttachContentViewControllerViewIfNeeded
+{
+    if (!_contentViewController) return;
+    NSView *v = _contentViewController.view;
+    if (v && v != _contentView) {
+        NSSize sz = v.frame.size;
+        [self setContentView:v];
+        if (sz.width > 1.0 && sz.height > 1.0 &&
+            (fabs(sz.width - [self contentRectForFrameRect:_frame].size.width) > 1.0 ||
+             fabs(sz.height - [self contentRectForFrameRect:_frame].size.height) > 1.0)) {
+            [self setContentSize:sz];
+        }
+        [v layoutSubtreeIfNeeded];
+    }
 }
 
 - (void)initMetalState
@@ -449,7 +587,8 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
 
     CGRect disp = CGDisplayBounds(CGMainDisplayID());
     CGFloat slY = disp.size.height - (_frame.origin.y + _frame.size.height);
-    if (slY < 26.0) slY = 26.0;
+    if (_yozoraRole != YZ_WIN_STATUS_ITEM && slY < 26.0) slY = 26.0;
+    if (_yozoraRole == YZ_WIN_STATUS_ITEM) slY = 0.0;
     CGRect sh = CGRectMake(0.0, 0.0, _frame.size.width, _frame.size.height);
     CGSRegionObj reg = NULL;
     CGSNewRegionWithRect(&sh, &reg);
@@ -465,6 +604,16 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         [_delegate windowDidResize:n];
     [[NSNotificationCenter defaultCenter] postNotification:n];
     [self kidoPublishSemanticTree];
+}
+
+- (void)setFrameOrigin:(NSPoint)point
+{
+    [self setFrame:NSMakeRect(point.x, point.y, _frame.size.width, _frame.size.height) display:_visible];
+}
+
+- (void)setFrameSize:(NSSize)size
+{
+    [self setFrame:NSMakeRect(_frame.origin.x, _frame.origin.y, size.width, size.height) display:_visible];
 }
 
 - (void)setContentSize:(NSSize)size
@@ -485,18 +634,29 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
 {
     (void)sender;
     _visible = YES;
+    [self kidoAttachContentViewControllerViewIfNeeded];
+    [self syncWindowFlagsToSkyLight];
+    if (_level != NSNormalWindowLevel)
+        CGSSetWindowLevel(_cid, _cgsWinID, (int32_t)_level);
     CGSOrderWindow(_cid, _cgsWinID, kCGSOrderAbove, 0u);
     uint32_t yzWinID = [self kidoYozoraWindowID];
-    if (yzWinID != 0u)
+    if (yzWinID != 0u && _yozoraRole != YZ_WIN_STATUS_ITEM)
         [NSApp kidoSyncMainMenuToWindow:yzWinID];
     [self display];
-    [self kidoPublishSemanticTree];
+    if (_yozoraRole != YZ_WIN_STATUS_ITEM)
+        [self kidoPublishSemanticTree];
+}
+
+- (void)orderFrontRegardless
+{
+    [self orderFront:nil];
 }
 
 - (void)makeKeyAndOrderFront:(id)sender
 {
     [self orderFront:sender];
-    [NSApp kidoSetKeyWindow:self];
+    if (_yozoraRole != YZ_WIN_STATUS_ITEM)
+        [NSApp kidoSetKeyWindow:self];
 }
 
 - (void)orderOut:(id)sender
@@ -660,8 +820,11 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         rpd.colorAttachments[0].texture = dstTex;
         rpd.colorAttachments[0].loadAction = needFullUI ? MTLLoadActionClear : MTLLoadActionLoad;
         rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
-        rpd.colorAttachments[0].clearColor = MTLClearColorMake(bg.redComponent, bg.greenComponent,
-                                                               bg.blueComponent, 1.0);
+        double clrA = _opaque ? 1.0 : (double)bg.alphaComponent;
+        rpd.colorAttachments[0].clearColor = MTLClearColorMake(bg.redComponent * clrA,
+                                                               bg.greenComponent * clrA,
+                                                               bg.blueComponent * clrA,
+                                                               clrA);
 
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];
         [enc setViewport:(MTLViewport){ 0.0, 0.0, (double)_physW, (double)_physH, 0.0, 1.0 }];
@@ -858,15 +1021,50 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     uint32_t states = SUISEI_ST_READY;
     uint32_t actions = 0u;
 
-    if ([view isKindOfClass:[NSButton class]]) {
+    if ([view isKindOfClass:[NSPopUpButton class]]) {
+        NSPopUpButton *pb = (NSPopUpButton *)view;
+        role = SUISEI_ROLE_MENU;
+        label = pb.identifier.length > 0u ? pb.identifier : @"PopUpButton";
+        value = pb.titleOfSelectedItem ?: @"";
+        if (!pb.isEnabled) states |= SUISEI_ST_DISABLED;
+        actions = SUISEI_ACT_PRESS | SUISEI_ACT_SELECT | SUISEI_ACT_SET_VALUE | SUISEI_ACT_FOCUS;
+    } else if ([view isKindOfClass:[NSButton class]]) {
         NSButton *b = (NSButton *)view;
-        role = SUISEI_ROLE_BUTTON;
+        if (b.buttonType == NSButtonTypeSwitch)
+            role = SUISEI_ROLE_CHECKBOX;
+        else if (b.buttonType == NSButtonTypeRadio)
+            role = SUISEI_ROLE_RADIO;
+        else
+            role = SUISEI_ROLE_BUTTON;
         label = b.title.length > 0u ? b.title : @"Button";
         value = (b.state == NSControlStateValueOn) ? @"on" : @"off";
         if (!b.isEnabled) states |= SUISEI_ST_DISABLED;
         if (b.state == NSControlStateValueOn) states |= SUISEI_ST_CHECKED;
         if (_firstResponder == b) states |= SUISEI_ST_FOCUSED;
         actions = SUISEI_ACT_PRESS | SUISEI_ACT_FOCUS;
+    } else if ([view isKindOfClass:[NSColorWell class]]) {
+        NSColorWell *cw = (NSColorWell *)view;
+        NSColor *c = cw.color;
+        role = SUISEI_ROLE_BUTTON;
+        label = cw.identifier.length > 0u ? cw.identifier : @"ColorWell";
+        value = [NSString stringWithFormat:@"#%02x%02x%02x%02x",
+                 (unsigned)llround(fmin(1.0, fmax(0.0, c.redComponent)) * 255.0),
+                 (unsigned)llround(fmin(1.0, fmax(0.0, c.greenComponent)) * 255.0),
+                 (unsigned)llround(fmin(1.0, fmax(0.0, c.blueComponent)) * 255.0),
+                 (unsigned)llround(fmin(1.0, fmax(0.0, c.alphaComponent)) * 255.0)];
+        if (!cw.isEnabled) states |= SUISEI_ST_DISABLED;
+        actions = SUISEI_ACT_PRESS | SUISEI_ACT_SET_VALUE | SUISEI_ACT_FOCUS;
+    } else if ([view isKindOfClass:[NSTableView class]]) {
+        NSTableView *tv = (NSTableView *)view;
+        role = SUISEI_ROLE_LIST;
+        label = tv.identifier.length > 0u ? tv.identifier : @"TableView";
+        value = [NSString stringWithFormat:@"rows=%ld sel=%ld", (long)tv.numberOfRows, (long)tv.selectedRow];
+        actions = SUISEI_ACT_SELECT | SUISEI_ACT_FOCUS;
+    } else if ([view isKindOfClass:[NSScrollView class]]) {
+        role = SUISEI_ROLE_SCROLL;
+        label = view.identifier.length > 0u ? view.identifier : @"ScrollView";
+        value = @"";
+        actions = SUISEI_ACT_SCROLL;
     } else if ([view isKindOfClass:[NSTextField class]]) {
         NSTextField *tf = (NSTextField *)view;
         if (tf.isEditable) {
@@ -980,7 +1178,34 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         st = SUISEI_ERR_STALE_TARGET;
 
     if (st == SUISEI_OK && targetView) {
-        if ((act.action & SUISEI_ACT_PRESS) && [targetView isKindOfClass:[NSButton class]]) {
+        if ([targetView isKindOfClass:[NSPopUpButton class]]) {
+            NSPopUpButton *pb = (NSPopUpButton *)targetView;
+            if ((act.action & (SUISEI_ACT_SET_VALUE | SUISEI_ACT_SELECT)) && val.length > 0u) {
+                [pb selectItemWithTitle:val];
+                [pb sendAction:pb.action to:pb.target];
+            } else if (act.action & SUISEI_ACT_PRESS) {
+                [pb performClick:nil];
+            }
+        } else if ([targetView isKindOfClass:[NSColorWell class]]) {
+            NSColorWell *cw = (NSColorWell *)targetView;
+            if ((act.action & SUISEI_ACT_SET_VALUE) && val.length >= 7u && [val hasPrefix:@"#"]) {
+                unsigned int r = 0, g = 0, b = 0, a = 255;
+                int n = sscanf(val.UTF8String + 1, "%02x%02x%02x%02x", &r, &g, &b, &a);
+                if (n >= 3) {
+                    cw.color = [NSColor colorWithRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:(n == 4 ? a / 255.0 : 1.0)];
+                    [cw sendAction:cw.action to:cw.target];
+                }
+            } else if (act.action & SUISEI_ACT_PRESS) {
+                [cw performClick:nil];
+            }
+        } else if ([targetView isKindOfClass:[NSTableView class]] && (act.action & SUISEI_ACT_SELECT)) {
+            NSTableView *tv = (NSTableView *)targetView;
+            NSInteger row = val.length > 0u ? [val integerValue] : 0;
+            if (row >= 0 && row < tv.numberOfRows) {
+                [tv selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)row] byExtendingSelection:NO];
+                [tv sendAction:tv.action to:tv.target];
+            }
+        } else if ((act.action & SUISEI_ACT_PRESS) && [targetView isKindOfClass:[NSButton class]]) {
             [(NSButton *)targetView performClick:nil];
         } else if ((act.action & SUISEI_ACT_SET_VALUE) && [targetView isKindOfClass:[NSTextField class]]) {
             NSTextField *tf = (NSTextField *)targetView;

@@ -5,7 +5,9 @@
 #import "KidoAppKitInternal.h"
 
 #include <math.h>
+#include <objc/message.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -24,6 +26,7 @@ NSString *const NSWindowWillCloseNotification = @"NSWindowWillCloseNotification"
 NSString *const NSWindowDidBecomeKeyNotification = @"NSWindowDidBecomeKeyNotification";
 NSString *const NSWindowDidResizeNotification = @"NSWindowDidResizeNotification";
 NSString *const NSControlTextDidChangeNotification = @"NSControlTextDidChangeNotification";
+NSString *const NSTableViewSelectionDidChangeNotification = @"NSTableViewSelectionDidChangeNotification";
 
 const NSFontWeight NSFontWeightUltraLight = -0.80;
 const NSFontWeight NSFontWeightThin       = -0.60;
@@ -38,6 +41,19 @@ const NSFontWeight NSFontWeightBlack      =  0.62;
 /* --- NSResponder --- */
 
 @implementation NSResponder
+
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    self = [super init];
+    if (self && coder) {
+        id nr = [coder decodeObjectForKey:@"NSNextResponder"];
+        if ([nr isKindOfClass:[NSResponder class]])
+            _nextResponder = (NSResponder *)nr;
+    }
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder { (void)coder; }
 
 - (BOOL)acceptsFirstResponder { return NO; }
 - (BOOL)becomeFirstResponder { return YES; }
@@ -283,10 +299,26 @@ static NSString *kak_ascii_for_keycode(uint16_t code, BOOL shift)
 
 /* --- NSColor --- */
 
+static BOOL kak_parse_color_bytes(const uint8_t *bytes, NSUInteger len, double outC[4], int *outCount)
+{
+    if (!bytes || len == 0u || len > 256u)
+        return NO;
+    char buf[257];
+    memcpy(buf, bytes, len);
+    buf[len] = '\0';
+    int n = sscanf(buf, " %lf %lf %lf %lf", &outC[0], &outC[1], &outC[2], &outC[3]);
+    if (n <= 0)
+        return NO;
+    if (outCount) *outCount = n;
+    return YES;
+}
+
 @implementation NSColor {
     CGFloat _r, _g, _b, _a;
     CGColorRef _cgColor;
 }
+
++ (BOOL)supportsSecureCoding { return YES; }
 
 - (instancetype)initWithR:(CGFloat)r g:(CGFloat)g b:(CGFloat)b a:(CGFloat)a
 {
@@ -296,6 +328,117 @@ static NSString *kak_ascii_for_keycode(uint16_t code, BOOL shift)
         _cgColor = CGColorCreateGenericRGB(r, g, b, a);
     }
     return self;
+}
+
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    CGFloat r = 0.0, g = 0.0, b = 0.0, a = 1.0;
+    if (coder) {
+        if ([coder containsValueForKey:@"kidoColorR"]) {
+            r = (CGFloat)[coder decodeDoubleForKey:@"kidoColorR"];
+            g = (CGFloat)[coder decodeDoubleForKey:@"kidoColorG"];
+            b = (CGFloat)[coder decodeDoubleForKey:@"kidoColorB"];
+            a = [coder containsValueForKey:@"kidoColorA"] ? (CGFloat)[coder decodeDoubleForKey:@"kidoColorA"] : 1.0;
+        } else {
+            NSInteger cs = [coder decodeIntegerForKey:@"NSColorSpace"];
+            if (cs == 6) {
+                /* Catalog / system semantic color (fallback to embedded NSColor or named color). */
+                NSString *cname = [coder decodeObjectForKey:@"NSColorName"];
+                NSColor *named = nil;
+                if ([cname isKindOfClass:[NSString class]]) {
+                    if ([cname isEqualToString:@"labelColor"] || [cname isEqualToString:@"textColor"] ||
+                        [cname isEqualToString:@"controlTextColor"])
+                        named = [NSColor labelColor];
+                    else if ([cname isEqualToString:@"secondaryLabelColor"])
+                        named = [NSColor secondaryLabelColor];
+                    else if ([cname isEqualToString:@"controlBackgroundColor"] ||
+                             [cname isEqualToString:@"textBackgroundColor"])
+                        named = [NSColor controlBackgroundColor];
+                    else if ([cname isEqualToString:@"windowBackgroundColor"])
+                        named = [NSColor windowBackgroundColor];
+                    else if ([cname isEqualToString:@"gridColor"] || [cname isEqualToString:@"separatorColor"])
+                        named = [NSColor separatorColor];
+                }
+                if (!named) {
+                    id inner = [coder decodeObjectForKey:@"NSColor"];
+                    if ([inner isKindOfClass:[NSColor class]])
+                        named = (NSColor *)inner;
+                }
+                if (named) {
+                    r = named.redComponent;
+                    g = named.greenComponent;
+                    b = named.blueComponent;
+                    a = named.alphaComponent;
+                }
+            } else {
+                NSUInteger blen = 0u;
+                double c[4] = { 0.0, 0.0, 0.0, 1.0 };
+                int cnt = 0;
+                const uint8_t *rgb = [coder decodeBytesForKey:@"NSRGB" returnedLength:&blen];
+                if (rgb && kak_parse_color_bytes(rgb, blen, c, &cnt) && cnt >= 3) {
+                    r = (CGFloat)c[0];
+                    g = (CGFloat)c[1];
+                    b = (CGFloat)c[2];
+                    a = (cnt >= 4) ? (CGFloat)c[3] : 1.0;
+                } else {
+                    const uint8_t *w = [coder decodeBytesForKey:@"NSWhite" returnedLength:&blen];
+                    if (w && kak_parse_color_bytes(w, blen, c, &cnt) && cnt >= 1) {
+                        r = g = b = (CGFloat)c[0];
+                        a = (cnt >= 2) ? (CGFloat)c[1] : 1.0;
+                    } else {
+                        const uint8_t *comps = [coder decodeBytesForKey:@"NSComponents" returnedLength:&blen];
+                        if (comps && kak_parse_color_bytes(comps, blen, c, &cnt)) {
+                            if (cnt == 1 || cnt == 2) {
+                                r = g = b = (CGFloat)c[0];
+                                a = (cnt == 2) ? (CGFloat)c[1] : 1.0;
+                            } else if (cnt >= 3) {
+                                r = (CGFloat)c[0];
+                                g = (CGFloat)c[1];
+                                b = (CGFloat)c[2];
+                                a = (cnt >= 4) ? (CGFloat)c[3] : 1.0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return [self initWithR:r g:g b:b a:a];
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder
+{
+    if (!coder) return;
+    [coder encodeInteger:1 forKey:@"NSColorSpace"];
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "%.9g %.9g %.9g %.9g",
+                     (double)_r, (double)_g, (double)_b, (double)_a);
+    if (n > 0) {
+        size_t len = (size_t)n < sizeof(buf) ? (size_t)n + 1u : sizeof(buf);
+        [coder encodeBytes:(const uint8_t *)buf length:len forKey:@"NSRGB"];
+    }
+    [coder encodeDouble:(double)_r forKey:@"kidoColorR"];
+    [coder encodeDouble:(double)_g forKey:@"kidoColorG"];
+    [coder encodeDouble:(double)_b forKey:@"kidoColorB"];
+    [coder encodeDouble:(double)_a forKey:@"kidoColorA"];
+}
+
+- (BOOL)isEqual:(id)other
+{
+    if (self == other) return YES;
+    if (![other isKindOfClass:[NSColor class]]) return NO;
+    NSColor *o = (NSColor *)other;
+    return fabs(_r - o->_r) < 1e-5 && fabs(_g - o->_g) < 1e-5 &&
+           fabs(_b - o->_b) < 1e-5 && fabs(_a - o->_a) < 1e-5;
+}
+
+- (NSUInteger)hash
+{
+    uint32_t ir = (uint32_t)llround(_r * 255.0);
+    uint32_t ig = (uint32_t)llround(_g * 255.0);
+    uint32_t ib = (uint32_t)llround(_b * 255.0);
+    uint32_t ia = (uint32_t)llround(_a * 255.0);
+    return (NSUInteger)((ir << 24) | (ig << 16) | (ib << 8) | ia);
 }
 
 - (void)dealloc
@@ -327,7 +470,15 @@ static NSString *kak_ascii_for_keycode(uint16_t code, BOOL shift)
 {
     return [self colorWithRed:r green:g blue:b alpha:a];
 }
++ (NSColor *)colorWithDeviceRed:(CGFloat)r green:(CGFloat)g blue:(CGFloat)b alpha:(CGFloat)a
+{
+    return [self colorWithRed:r green:g blue:b alpha:a];
+}
 + (NSColor *)colorWithWhite:(CGFloat)w alpha:(CGFloat)a
+{
+    return [self colorWithRed:w green:w blue:w alpha:a];
+}
++ (NSColor *)colorWithCalibratedWhite:(CGFloat)w alpha:(CGFloat)a
 {
     return [self colorWithRed:w green:w blue:w alpha:a];
 }
@@ -347,6 +498,12 @@ static NSString *kak_ascii_for_keycode(uint16_t code, BOOL shift)
 + (NSColor *)redColor { return [self colorWithRed:0.95 green:0.26 blue:0.24 alpha:1.0]; }
 + (NSColor *)greenColor { return [self colorWithRed:0.18 green:0.80 blue:0.44 alpha:1.0]; }
 + (NSColor *)blueColor { return [self colorWithRed:0.16 green:0.52 blue:0.98 alpha:1.0]; }
++ (NSColor *)yellowColor { return [self colorWithRed:0.98 green:0.84 blue:0.18 alpha:1.0]; }
++ (NSColor *)cyanColor { return [self colorWithRed:0.18 green:0.82 blue:0.94 alpha:1.0]; }
++ (NSColor *)magentaColor { return [self colorWithRed:0.88 green:0.26 blue:0.78 alpha:1.0]; }
++ (NSColor *)orangeColor { return [self colorWithRed:0.98 green:0.56 blue:0.18 alpha:1.0]; }
++ (NSColor *)purpleColor { return [self colorWithRed:0.64 green:0.34 blue:0.92 alpha:1.0]; }
++ (NSColor *)brownColor { return [self colorWithRed:0.60 green:0.42 blue:0.28 alpha:1.0]; }
 + (NSColor *)grayColor { return [self colorWithWhite:0.50 alpha:1.0]; }
 + (NSColor *)darkGrayColor { return [self colorWithWhite:0.28 alpha:1.0]; }
 + (NSColor *)lightGrayColor { return [self colorWithWhite:0.75 alpha:1.0]; }
@@ -358,10 +515,17 @@ static NSString *kak_ascii_for_keycode(uint16_t code, BOOL shift)
 + (NSColor *)textColor { return [self labelColor]; }
 + (NSColor *)textBackgroundColor { return [self colorWithRed:0.070 green:0.086 blue:0.118 alpha:1.0]; }
 + (NSColor *)separatorColor { return [self colorWithRed:0.24 green:0.29 blue:0.38 alpha:0.85]; }
++ (NSColor *)selectedContentBackgroundColor { return [self colorWithRed:0.18 green:0.44 blue:0.82 alpha:1.0]; }
 
 - (NSColor *)colorWithAlphaComponent:(CGFloat)alpha
 {
     return [NSColor colorWithRed:_r green:_g blue:_b alpha:alpha];
+}
+
+- (NSColor *)colorUsingColorSpaceName:(NSString *)name
+{
+    (void)name;
+    return self;
 }
 
 - (void)set { [self setFill]; [self setStroke]; }
@@ -399,6 +563,26 @@ static NSString *kak_ascii_for_keycode(uint16_t code, BOOL shift)
         if (fam) CFRelease(fam);
     }
     return self;
+}
+
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    NSString *nm = [coder decodeObjectForKey:@"NSName"];
+    CGFloat sz = [coder containsValueForKey:@"NSSize"] ? (CGFloat)[coder decodeDoubleForKey:@"NSSize"] : 13.0;
+    if (sz <= 0.0) sz = 13.0;
+    CFStringRef cfName = ([nm isKindOfClass:[NSString class]] && nm.length > 0u)
+                             ? (__bridge CFStringRef)nm
+                             : CFSTR("Inter");
+    CTFontRef ct = CTFontCreateWithName(cfName, sz, NULL);
+    self = [self initWithCTFont:ct];
+    if (ct) CFRelease(ct);
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder
+{
+    if (_fontName) [coder encodeObject:_fontName forKey:@"NSName"];
+    [coder encodeDouble:(double)[self pointSize] forKey:@"NSSize"];
 }
 
 - (void)dealloc
@@ -723,6 +907,11 @@ static NSMutableArray *kak_gc_thread_stack(void)
 
 @implementation NSMenuItem
 
+- (instancetype)init
+{
+    return [self initWithTitle:@"" action:NULL keyEquivalent:@""];
+}
+
 - (instancetype)initWithTitle:(NSString *)string action:(SEL)selector keyEquivalent:(NSString *)charCode
 {
     self = [super init];
@@ -736,11 +925,49 @@ static NSMutableArray *kak_gc_thread_stack(void)
     return self;
 }
 
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    NSString *t = [coder decodeObjectForKey:@"NSTitle"];
+    NSString *ke = [coder decodeObjectForKey:@"NSKeyEquiv"];
+    NSString *actStr = [coder decodeObjectForKey:@"NSAction"];
+    SEL act = ([actStr isKindOfClass:[NSString class]] && actStr.length > 0u)
+                  ? NSSelectorFromString(actStr)
+                  : NULL;
+    self = [self initWithTitle:([t isKindOfClass:[NSString class]] ? t : @"")
+                        action:act
+                 keyEquivalent:([ke isKindOfClass:[NSString class]] ? ke : @"")];
+    if (self) {
+        _target = [coder decodeObjectForKey:@"NSTarget"];
+        _separatorItem = [coder decodeBoolForKey:@"NSIsSeparator"];
+        _enabled = ![coder decodeBoolForKey:@"NSIsDisabled"] && !_separatorItem;
+        if ([coder containsValueForKey:@"NSState"])
+            _state = [coder decodeIntegerForKey:@"NSState"];
+        if ([coder containsValueForKey:@"NSTag"])
+            _tag = [coder decodeIntegerForKey:@"NSTag"];
+        id sub = [coder decodeObjectForKey:@"NSSubmenu"];
+        if ([sub isKindOfClass:[NSMenu class]])
+            _submenu = KAK_RETAIN((NSMenu *)sub);
+    }
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder
+{
+    if (_title) [coder encodeObject:_title forKey:@"NSTitle"];
+    if (_keyEquivalent) [coder encodeObject:_keyEquivalent forKey:@"NSKeyEquiv"];
+    [coder encodeBool:_separatorItem forKey:@"NSIsSeparator"];
+    [coder encodeBool:!_enabled forKey:@"NSIsDisabled"];
+    [coder encodeInteger:_state forKey:@"NSState"];
+    [coder encodeInteger:_tag forKey:@"NSTag"];
+    if (_submenu) [coder encodeObject:_submenu forKey:@"NSSubmenu"];
+}
+
 - (void)dealloc
 {
     KAK_RELEASE(_title);
     KAK_RELEASE(_keyEquivalent);
     KAK_RELEASE(_submenu);
+    KAK_RELEASE(_representedObject);
     KAK_SUPER_DEALLOC();
 }
 
@@ -756,6 +983,7 @@ static NSMutableArray *kak_gc_thread_stack(void)
 
 @implementation NSMenu {
     NSMutableArray *_items;
+    NSMutableDictionary *_idToItem; /* @(uint32_t yzItemID) -> NSMenuItem */
 }
 
 - (instancetype)init { return [self initWithTitle:@""]; }
@@ -766,31 +994,221 @@ static NSMutableArray *kak_gc_thread_stack(void)
     if (self) {
         _title = [title copy] ?: @"";
         _items = [[NSMutableArray alloc] init];
+        _idToItem = [[NSMutableDictionary alloc] init];
+        _autoenablesItems = YES;
     }
     return self;
 }
 
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    NSString *t = [coder decodeObjectForKey:@"NSTitle"];
+    self = [self initWithTitle:([t isKindOfClass:[NSString class]] ? t : @"")];
+    if (self) {
+        NSArray *arr = [coder decodeObjectForKey:@"NSMenuItems"];
+        if ([arr isKindOfClass:[NSArray class]]) {
+            for (id it in arr) {
+                if ([it isKindOfClass:[NSMenuItem class]])
+                    [self addItem:(NSMenuItem *)it];
+            }
+        }
+    }
+    return self;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder
+{
+    if (_title) [coder encodeObject:_title forKey:@"NSTitle"];
+    [coder encodeObject:_items forKey:@"NSMenuItems"];
+}
+
 - (void)dealloc
 {
+    for (NSMenuItem *it in _items)
+        it.menu = nil;
     KAK_RELEASE(_title);
     KAK_RELEASE(_items);
+    KAK_RELEASE(_idToItem);
     KAK_SUPER_DEALLOC();
 }
 
 - (NSArray *)itemArray { return [NSArray arrayWithArray:_items]; }
+- (NSInteger)numberOfItems { return (NSInteger)_items.count; }
 
 - (void)addItem:(NSMenuItem *)newItem
 {
-    if (newItem) [_items addObject:newItem];
+    if (!newItem) return;
+    newItem.menu = self;
+    [_items addObject:newItem];
 }
 
 - (NSMenuItem *)addItemWithTitle:(NSString *)string action:(SEL)selector keyEquivalent:(NSString *)charCode
 {
     NSMenuItem *it = [[NSMenuItem alloc] initWithTitle:string action:selector keyEquivalent:charCode];
-    [_items addObject:it];
+    [self addItem:it];
     return KAK_AUTORELEASE(it);
 }
 
-- (void)removeAllItems { [_items removeAllObjects]; }
+- (void)insertItem:(NSMenuItem *)newItem atIndex:(NSInteger)index
+{
+    if (!newItem) return;
+    NSUInteger idx = (index <= 0) ? 0u : ((NSUInteger)index > _items.count ? _items.count : (NSUInteger)index);
+    newItem.menu = self;
+    [_items insertObject:newItem atIndex:idx];
+}
+
+- (void)removeItem:(NSMenuItem *)item
+{
+    if (!item) return;
+    item.menu = nil;
+    [_items removeObject:item];
+}
+
+- (void)removeItemAtIndex:(NSInteger)index
+{
+    if (index < 0 || (NSUInteger)index >= _items.count) return;
+    NSMenuItem *it = _items[(NSUInteger)index];
+    it.menu = nil;
+    [_items removeObjectAtIndex:(NSUInteger)index];
+}
+
+- (void)removeAllItems
+{
+    for (NSMenuItem *it in _items)
+        it.menu = nil;
+    [_items removeAllObjects];
+    [_idToItem removeAllObjects];
+}
+
+- (NSMenuItem *)itemAtIndex:(NSInteger)index
+{
+    if (index < 0 || (NSUInteger)index >= _items.count) return nil;
+    return _items[(NSUInteger)index];
+}
+
+- (NSMenuItem *)itemWithTitle:(NSString *)title
+{
+    if (!title) return nil;
+    for (NSMenuItem *it in _items) {
+        if ([it.title isEqualToString:title])
+            return it;
+    }
+    return nil;
+}
+
+- (NSMenuItem *)itemWithTag:(NSInteger)tag
+{
+    for (NSMenuItem *it in _items) {
+        if (it.tag == tag)
+            return it;
+    }
+    return nil;
+}
+
+- (NSInteger)indexOfItem:(NSMenuItem *)item
+{
+    if (!item) return -1;
+    NSUInteger idx = [_items indexOfObject:item];
+    return (idx == NSNotFound) ? -1 : (NSInteger)idx;
+}
+
+- (NSInteger)indexOfItemWithTitle:(NSString *)title
+{
+    if (!title) return -1;
+    for (NSUInteger i = 0u; i < _items.count; i++) {
+        if ([((NSMenuItem *)_items[i]).title isEqualToString:title])
+            return (NSInteger)i;
+    }
+    return -1;
+}
+
+- (BOOL)popUpMenuPositioningItem:(NSMenuItem *)item atLocation:(NSPoint)location inView:(NSView *)view
+{
+    (void)item; (void)location;
+    if (view && view.window) {
+        uint32_t yzWinID = [view.window kidoYozoraWindowID];
+        if (yzWinID != 0u)
+            [self kidoSyncToYozoraWindow:yzWinID];
+    }
+    return YES;
+}
+
+- (void)kidoSyncToYozoraWindow:(uint32_t)yzWinID
+{
+    if (yzWinID == 0u) return;
+    YozoraClient *cli = KidoSkyLightGetYozoraClient(CGSMainConnectionID());
+    if (!cli || !cli.connected) return;
+
+    [_idToItem removeAllObjects];
+    NSMutableArray *titles = [NSMutableArray array];
+    NSMutableData *itemBuf = [NSMutableData data];
+    uint32_t nextID = 1u;
+
+    for (NSMenuItem *top in _items) {
+        if (top.isHidden) continue;
+        yz_menu_item_t rec;
+        memset(&rec, 0, sizeof(rec));
+        rec.item_id = nextID++;
+        rec.parent_id = 0u;
+        rec.flags = (top.isEnabled ? YZ_MENU_ENABLED : 0u) |
+                    (top.state == NSControlStateValueOn ? YZ_MENU_CHECKED : 0u) |
+                    (top.isSeparatorItem ? YZ_MENU_SEPARATOR : 0u) |
+                    (top.submenu ? YZ_MENU_SUBMENU : 0u);
+        if (top.keyEquivalent.length > 0u)
+            strncpy(rec.key_equiv, top.keyEquivalent.UTF8String, sizeof(rec.key_equiv) - 1u);
+        [itemBuf appendBytes:&rec length:sizeof(rec)];
+        [titles addObject:(top.title ?: @"")];
+        _idToItem[@(rec.item_id)] = top;
+
+        uint32_t parentID = rec.item_id;
+        if (top.submenu) {
+            for (NSMenuItem *sub in top.submenu.itemArray) {
+                if (sub.isHidden) continue;
+                yz_menu_item_t srec;
+                memset(&srec, 0, sizeof(srec));
+                srec.item_id = nextID++;
+                srec.parent_id = parentID;
+                srec.flags = (sub.isEnabled ? YZ_MENU_ENABLED : 0u) |
+                             (sub.state == NSControlStateValueOn ? YZ_MENU_CHECKED : 0u) |
+                             (sub.isSeparatorItem ? YZ_MENU_SEPARATOR : 0u);
+                if (sub.keyEquivalent.length > 0u)
+                    strncpy(srec.key_equiv, sub.keyEquivalent.UTF8String, sizeof(srec.key_equiv) - 1u);
+                [itemBuf appendBytes:&srec length:sizeof(srec)];
+                [titles addObject:(sub.title ?: @"")];
+                _idToItem[@(srec.item_id)] = sub;
+            }
+        }
+    }
+
+    if (titles.count > 0u) {
+        [cli setMenuItems:(const yz_menu_item_t *)itemBuf.bytes
+                   titles:titles
+                    count:(uint32_t)titles.count
+                forWindow:yzWinID];
+    }
+}
+
+- (BOOL)kidoInvokeItemID:(uint32_t)itemID
+{
+    NSMenuItem *it = _idToItem[@(itemID)];
+    if (!it && itemID > 0u && itemID <= _items.count)
+        it = _items[itemID - 1u];
+    if (!it || !it.isEnabled || it.isSeparatorItem || !it.action)
+        return NO;
+    id rec = it.target ?: (id)NSApp.keyWindow.firstResponder ?: (id)NSApp.keyWindow.delegate ?: (id)NSApp.delegate ?: (id)NSApp;
+    if (rec && [rec respondsToSelector:it.action]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(rec, it.action, it);
+        return YES;
+    }
+    if (NSApp.delegate && [NSApp.delegate respondsToSelector:it.action]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(NSApp.delegate, it.action, it);
+        return YES;
+    }
+    if (NSApp && [NSApp respondsToSelector:it.action]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(NSApp, it.action, it);
+        return YES;
+    }
+    return NO;
+}
 
 @end

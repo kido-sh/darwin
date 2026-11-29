@@ -44,11 +44,12 @@ stdenv.mkDerivation {
       -Isrc/Frameworks/IOSurface \
       -Isrc/Frameworks/Suisei \
       -Isrc/Frameworks/Yozora \
-      -I${foundation}/usr/include \
-      -Icf-headers \
+      -isystem ${../../kl/darwin-sdk} \
+      -isystem ${foundation}/usr/include \
+      -isystem cf-headers \
       -I${libobjc}/usr/include \
       -I${libSystem}/usr/include \
-      -I${corefoundation}/include"
+      -isystem ${corefoundation}/include"
 
     LDFLAGS="-isysroot $DARWIN_SDK_ROOT \
       -fuse-ld=${nativeLd}/bin/ld -nostdlib \

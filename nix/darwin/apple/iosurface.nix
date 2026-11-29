@@ -32,9 +32,9 @@ stdenv.mkDerivation {
       -Wall -Wextra -Werror \
       -isysroot "$DARWIN_SDK_ROOT" \
       -Isrc/Frameworks/IOSurface \
-      -Icf-headers \
+      -isystem cf-headers \
       -I${libSystem}/usr/include \
-      -I${corefoundation}/include \
+      -isystem ${corefoundation}/include \
       -c src/Frameworks/IOSurface/KidoIOSurface.c -o KidoIOSurface.o
 
     ${cc} -isysroot "$DARWIN_SDK_ROOT" -dynamiclib \

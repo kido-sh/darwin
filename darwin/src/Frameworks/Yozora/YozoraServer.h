@@ -23,10 +23,20 @@
 - (void)commitPending;
 @end
 
+@interface YozoraMenuItemState : NSObject
+@property (nonatomic) uint32_t itemID;
+@property (nonatomic) uint32_t parentID;
+@property (nonatomic) uint32_t flags;
+@property (nonatomic) uint32_t keyMods;
+@property (nonatomic, copy) NSString *keyEquiv;
+@property (nonatomic, copy) NSString *title;
+@end
+
 @interface YozoraWindowState : NSObject
 @property (nonatomic) uint32_t windowID;
 @property (nonatomic) yz_win_config_t config;
 @property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSArray *menuItems;
 @end
 
 @interface YozoraPeer : NSObject
@@ -59,6 +69,7 @@
 @property (nonatomic, copy) void (^onSurfaceCommit)(YozoraPeer *peer, YozoraSurfaceState *surface);
 @property (nonatomic, copy) void (^onSurfaceDestroy)(YozoraPeer *peer, uint32_t surfaceID);
 @property (nonatomic, copy) void (^onWindowChange)(YozoraPeer *peer, YozoraWindowState *window, uint16_t op);
+@property (nonatomic, copy) void (^onMenuUpdate)(YozoraPeer *peer, uint32_t windowID, NSArray *items);
 @property (nonatomic, copy) void (^onPeerDisconnect)(YozoraPeer *peer);
 @property (nonatomic, copy) void (^onSemanticDiff)(YozoraPeer *peer, SuiseiDocument *doc, SuiseiDiff *diff);
 @property (nonatomic, copy) void (^onSemanticResult)(YozoraPeer *peer, yz_sem_result_t result);
@@ -88,6 +99,7 @@
 - (BOOL)sendIMECommit:(NSString *)text windowID:(uint32_t)winID toPeer:(YozoraPeer *)peer;
 - (BOOL)sendAppearance:(yz_appear_t)appear toPeer:(YozoraPeer *)peer;
 - (BOOL)sendWindowConfig:(yz_win_config_t)cfg windowID:(uint32_t)winID toPeer:(YozoraPeer *)peer;
+- (BOOL)sendMenuInvoke:(uint32_t)itemID windowID:(uint32_t)winID toPeer:(YozoraPeer *)peer;
 - (BOOL)sendSemanticAction:(yz_sem_action_t)act value:(NSString *)val toPeer:(YozoraPeer *)peer;
 - (BOOL)sendSemanticReply:(NSData *)payload reqID:(uint32_t)reqID toPeer:(YozoraPeer *)peer;
 @end

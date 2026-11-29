@@ -5,6 +5,8 @@
  * Clean-room IOSurface.framework API + 128-bit VirtioMetal capability token bridge.
  */
 #pragma once
+#ifndef KIDO_IOSURFACE_H
+#define KIDO_IOSURFACE_H
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdbool.h>
@@ -68,15 +70,17 @@ KIDO_IOSURF_EXPORT extern const CFStringRef kKidoIOSurfaceBytesPerRow;
 KIDO_IOSURF_EXPORT extern const CFStringRef kKidoIOSurfaceBytesPerElem;
 KIDO_IOSURF_EXPORT extern const CFStringRef kKidoIOSurfacePixelFormat;
 KIDO_IOSURF_EXPORT extern const CFStringRef kKidoIOSurfaceAllocSize;
+KIDO_IOSURF_EXPORT extern const CFStringRef kKidoIOSurfaceColorSpace;
 
 #ifndef KIDO_IOSURFACE_NO_APPLE_ALIAS
 #if !defined(_IOSURFACE_API_H) && !defined(__IOSURFACE_API_H__)
-#define kIOSurfaceWidth           kKidoIOSurfaceWidth
-#define kIOSurfaceHeight          kKidoIOSurfaceHeight
-#define kIOSurfaceBytesPerRow     kKidoIOSurfaceBytesPerRow
-#define kIOSurfaceBytesPerElement kKidoIOSurfaceBytesPerElem
-#define kIOSurfacePixelFormat     kKidoIOSurfacePixelFormat
-#define kIOSurfaceAllocSize       kKidoIOSurfaceAllocSize
+KIDO_IOSURF_EXPORT extern const CFStringRef kIOSurfaceWidth;
+KIDO_IOSURF_EXPORT extern const CFStringRef kIOSurfaceHeight;
+KIDO_IOSURF_EXPORT extern const CFStringRef kIOSurfaceBytesPerRow;
+KIDO_IOSURF_EXPORT extern const CFStringRef kIOSurfaceBytesPerElement;
+KIDO_IOSURF_EXPORT extern const CFStringRef kIOSurfacePixelFormat;
+KIDO_IOSURF_EXPORT extern const CFStringRef kIOSurfaceAllocSize;
+KIDO_IOSURF_EXPORT extern const CFStringRef kIOSurfaceColorSpace;
 #endif
 #endif
 
@@ -100,6 +104,9 @@ KIDO_IOSURF_EXPORT uint32_t KidoIOSurfaceGetID(KidoIOSurfaceRef surface);
 
 KIDO_IOSURF_EXPORT int32_t KidoIOSurfaceLock(KidoIOSurfaceRef surface, uint32_t options, uint32_t *seed);
 KIDO_IOSURF_EXPORT int32_t KidoIOSurfaceUnlock(KidoIOSurfaceRef surface, uint32_t options, uint32_t *seed);
+KIDO_IOSURF_EXPORT int32_t KidoIOSurfaceSetPurgeable(KidoIOSurfaceRef surface, uint32_t newState, uint32_t *oldState);
+KIDO_IOSURF_EXPORT void KidoIOSurfaceSetValue(KidoIOSurfaceRef surface, CFStringRef key, CFTypeRef value);
+KIDO_IOSURF_EXPORT CFTypeRef KidoIOSurfaceCopyValue(KidoIOSurfaceRef surface, CFStringRef key);
 KIDO_IOSURF_EXPORT void KidoIOSurfaceIncUseCount(KidoIOSurfaceRef surface);
 KIDO_IOSURF_EXPORT void KidoIOSurfaceDecUseCount(KidoIOSurfaceRef surface);
 KIDO_IOSURF_EXPORT bool KidoIOSurfaceIsInUse(KidoIOSurfaceRef surface);
@@ -125,6 +132,9 @@ KIDO_IOSURF_EXPORT void *IOSurfaceGetBaseAddress(IOSurfaceRef surface);
 KIDO_IOSURF_EXPORT IOSurfaceID IOSurfaceGetID(IOSurfaceRef surface);
 KIDO_IOSURF_EXPORT int32_t IOSurfaceLock(IOSurfaceRef surface, IOSurfaceLockOptions options, uint32_t *seed);
 KIDO_IOSURF_EXPORT int32_t IOSurfaceUnlock(IOSurfaceRef surface, IOSurfaceLockOptions options, uint32_t *seed);
+KIDO_IOSURF_EXPORT int32_t IOSurfaceSetPurgeable(IOSurfaceRef surface, uint32_t newState, uint32_t *oldState);
+KIDO_IOSURF_EXPORT void IOSurfaceSetValue(IOSurfaceRef surface, CFStringRef key, CFTypeRef value);
+KIDO_IOSURF_EXPORT CFTypeRef IOSurfaceCopyValue(IOSurfaceRef surface, CFStringRef key);
 KIDO_IOSURF_EXPORT void IOSurfaceIncrementUseCount(IOSurfaceRef surface);
 KIDO_IOSURF_EXPORT void IOSurfaceDecrementUseCount(IOSurfaceRef surface);
 KIDO_IOSURF_EXPORT Boolean IOSurfaceIsInUse(IOSurfaceRef surface);
@@ -136,3 +146,4 @@ KIDO_IOSURF_EXPORT IOSurfaceRef IOSurfaceLookupFromXPCObject(void *xobj);
 #ifdef __cplusplus
 }
 #endif
+#endif /* KIDO_IOSURFACE_H */

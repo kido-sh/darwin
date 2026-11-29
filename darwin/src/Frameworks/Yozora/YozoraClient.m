@@ -87,6 +87,7 @@ enum {
     YZC_RELEASE(_onIMECommit);
     YZC_RELEASE(_onAppearance);
     YZC_RELEASE(_onWindowConfig);
+    YZC_RELEASE(_onMenuInvoke);
     YZC_RELEASE(_onSemanticAction);
     YZC_RELEASE(_onSemanticReply);
     pthread_mutex_destroy(&_rxLock);
@@ -349,6 +350,16 @@ enum {
         break;
     }
 
+    case YZ_DOM_MENU: {
+        if (hdr.op == YZ_OP_MENU_INVOKE && hdr.payload_len == sizeof(yz_menu_invoke_t)) {
+            yz_menu_invoke_t inv;
+            memcpy(&inv, pay, sizeof(inv));
+            if (_onMenuInvoke)
+                _onMenuInvoke(hdr.obj_id, inv.item_id);
+        }
+        break;
+    }
+
     case YZ_DOM_SEMANTIC: {
         if (hdr.op == YZ_OP_SEM_ACTION && hdr.payload_len >= sizeof(yz_sem_action_t)) {
             yz_sem_action_t act;
@@ -509,6 +520,14 @@ enum {
                          objID:wid payload:&config payloadLen:sizeof(config)])
         return 0;
     return wid;
+}
+
+- (BOOL)updateWindowConfig:(yz_win_config_t)config forWindow:(uint32_t)windowID
+{
+    if (windowID == 0u)
+        return NO;
+    return [self sendFrameDomain:YZ_DOM_WINDOW op:YZ_OP_WIN_CONFIG flags:0
+                           objID:windowID payload:&config payloadLen:sizeof(config)];
 }
 
 - (BOOL)setWindowTitle:(NSString *)title forWindow:(uint32_t)windowID

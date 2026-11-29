@@ -21,9 +21,11 @@ struct __KidoIOSurface {
     atomic_uint ref_count;
     atomic_int use_count;
     atomic_uint seed;
+    atomic_uint purgeable_state;
     uint32_t surface_id;
     size_t alloc_size;
     void *base_addr;
+    CFMutableDictionaryRef values;
     pthread_mutex_t lock;
 };
 
@@ -33,6 +35,17 @@ const CFStringRef kKidoIOSurfaceBytesPerRow  = CFSTR("IOSurfaceBytesPerRow");
 const CFStringRef kKidoIOSurfaceBytesPerElem = CFSTR("IOSurfaceBytesPerElement");
 const CFStringRef kKidoIOSurfacePixelFormat  = CFSTR("IOSurfacePixelFormat");
 const CFStringRef kKidoIOSurfaceAllocSize    = CFSTR("IOSurfaceAllocSize");
+const CFStringRef kKidoIOSurfaceColorSpace   = CFSTR("IOSurfaceColorSpace");
+
+#ifndef KIDO_IOSURFACE_NO_APPLE_ALIAS
+const CFStringRef kIOSurfaceWidth            = CFSTR("IOSurfaceWidth");
+const CFStringRef kIOSurfaceHeight           = CFSTR("IOSurfaceHeight");
+const CFStringRef kIOSurfaceBytesPerRow      = CFSTR("IOSurfaceBytesPerRow");
+const CFStringRef kIOSurfaceBytesPerElement  = CFSTR("IOSurfaceBytesPerElement");
+const CFStringRef kIOSurfacePixelFormat      = CFSTR("IOSurfacePixelFormat");
+const CFStringRef kIOSurfaceAllocSize        = CFSTR("IOSurfaceAllocSize");
+const CFStringRef kIOSurfaceColorSpace       = CFSTR("IOSurfaceColorSpace");
+#endif
 
 static atomic_uint gNextSurfaceId = 1u;
 
@@ -111,10 +124,12 @@ static KidoIOSurfaceRef alloc_surface_common(uint32_t width,
     atomic_init(&s->ref_count, 1u);
     atomic_init(&s->use_count, 0);
     atomic_init(&s->seed, 1u);
+    atomic_init(&s->purgeable_state, 0u);
     s->surface_id = atomic_fetch_add(&gNextSurfaceId, 1u);
     if (s->surface_id == 0)
         s->surface_id = atomic_fetch_add(&gNextSurfaceId, 1u);
     s->alloc_size = finalAlloc;
+    s->values = NULL;
     pthread_mutex_init(&s->lock, NULL);
     return s;
 }
@@ -169,6 +184,8 @@ KidoIOSurfaceRelease(KidoIOSurfaceRef surface)
         return;
     if (atomic_fetch_sub_explicit(&surface->ref_count, 1u, memory_order_acq_rel) == 1u) {
         pthread_mutex_destroy(&surface->lock);
+        if (surface->values)
+            CFRelease(surface->values);
         free(surface->base_addr);
         surface->abi.magic = 0u;
         free(surface);
@@ -208,6 +225,55 @@ KidoIOSurfaceUnlock(KidoIOSurfaceRef s, uint32_t options, uint32_t *seed)
         *seed = cur;
     pthread_mutex_unlock(&s->lock);
     return 0;
+}
+
+int32_t
+KidoIOSurfaceSetPurgeable(KidoIOSurfaceRef s, uint32_t newState, uint32_t *oldState)
+{
+    if (!s || s->abi.magic != KIDO_IOSURF_MAGIC)
+        return -1;
+    uint32_t prev = atomic_load_explicit(&s->purgeable_state, memory_order_acquire);
+    if (oldState)
+        *oldState = prev;
+    if (newState != 3u) /* kIOSurfacePurgeableKeepCurrent = 3 */
+        atomic_store_explicit(&s->purgeable_state, newState, memory_order_release);
+    return 0;
+}
+
+void
+KidoIOSurfaceSetValue(KidoIOSurfaceRef s, CFStringRef key, CFTypeRef value)
+{
+    if (!s || !key || s->abi.magic != KIDO_IOSURF_MAGIC)
+        return;
+    pthread_mutex_lock(&s->lock);
+    if (!s->values && value) {
+        s->values = CFDictionaryCreateMutable(kCFAllocatorDefault, 0,
+                                              &kCFTypeDictionaryKeyCallBacks,
+                                              &kCFTypeDictionaryValueCallBacks);
+    }
+    if (s->values) {
+        if (value)
+            CFDictionarySetValue(s->values, key, value);
+        else
+            CFDictionaryRemoveValue(s->values, key);
+    }
+    pthread_mutex_unlock(&s->lock);
+}
+
+CFTypeRef
+KidoIOSurfaceCopyValue(KidoIOSurfaceRef s, CFStringRef key)
+{
+    if (!s || !key || s->abi.magic != KIDO_IOSURF_MAGIC)
+        return NULL;
+    CFTypeRef out = NULL;
+    pthread_mutex_lock(&s->lock);
+    if (s->values) {
+        out = CFDictionaryGetValue(s->values, key);
+        if (out)
+            CFRetain(out);
+    }
+    pthread_mutex_unlock(&s->lock);
+    return out;
 }
 
 void
@@ -340,6 +406,9 @@ void *IOSurfaceGetBaseAddress(IOSurfaceRef s) { return KidoIOSurfaceGetBaseAddre
 IOSurfaceID IOSurfaceGetID(IOSurfaceRef s) { return KidoIOSurfaceGetID(s); }
 int32_t IOSurfaceLock(IOSurfaceRef s, IOSurfaceLockOptions o, uint32_t *seed) { return KidoIOSurfaceLock(s, o, seed); }
 int32_t IOSurfaceUnlock(IOSurfaceRef s, IOSurfaceLockOptions o, uint32_t *seed) { return KidoIOSurfaceUnlock(s, o, seed); }
+int32_t IOSurfaceSetPurgeable(IOSurfaceRef s, uint32_t newState, uint32_t *oldState) { return KidoIOSurfaceSetPurgeable(s, newState, oldState); }
+void IOSurfaceSetValue(IOSurfaceRef s, CFStringRef key, CFTypeRef value) { KidoIOSurfaceSetValue(s, key, value); }
+CFTypeRef IOSurfaceCopyValue(IOSurfaceRef s, CFStringRef key) { return KidoIOSurfaceCopyValue(s, key); }
 void IOSurfaceIncrementUseCount(IOSurfaceRef s) { KidoIOSurfaceIncUseCount(s); }
 void IOSurfaceDecrementUseCount(IOSurfaceRef s) { KidoIOSurfaceDecUseCount(s); }
 Boolean IOSurfaceIsInUse(IOSurfaceRef s) { return KidoIOSurfaceIsInUse(s) ? true : false; }

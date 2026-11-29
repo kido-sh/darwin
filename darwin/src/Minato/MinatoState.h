@@ -19,6 +19,11 @@ enum {
     kMnBorderPx      = 1,
     kMnMinWinW       = 120,
     kMnMinWinH       = 80,
+    kMnMinFreeWinDim = 16,
+    kMnPopupW        = 210,
+    kMnPopupRowH     = 24,
+    kMnPopupSepH     = 9,
+    kMnPopupPadY     = 6,
     kMnCloseBtnX     = 18,
     kMnCloseBtnY     = 14,
     kMnCloseBtnR     = 8,
@@ -49,6 +54,8 @@ typedef struct minato_telemetry {
 @property (nonatomic) yz_rect_t logicalBounds;
 @property (nonatomic) uint32_t styleMask;
 @property (nonatomic) uint32_t role;
+@property (nonatomic) uint32_t winFlags;
+@property (nonatomic) int32_t windowLevel;
 @property (nonatomic) uint32_t scale120;
 @property (nonatomic) uint32_t zOrder;
 @property (nonatomic) BOOL focused;
@@ -62,12 +69,18 @@ typedef struct minato_telemetry {
 @property (nonatomic) uint64_t tokenVersion;
 @property (nonatomic, retain) id importedTexture;
 @property (nonatomic) uint64_t importedTokenVersion;
+@property (nonatomic, copy) NSArray *menuItems;
 
 - (const uint8_t *)surfaceTokenBytes;
 - (void)setSurfaceTokenBytes:(const uint8_t [YZ_TOKEN_LEN])token;
 - (NSString *)surfaceTokenHex;
 - (int32_t)titlebarHeight;
 - (yz_rect_t)contentBounds;
+- (BOOL)isBorderless;
+- (BOOL)isTransparent;
+- (BOOL)hasShadow;
+- (BOOL)isMovableByBackground;
+- (BOOL)isStatusItem;
 @end
 
 @interface MinatoCompositor : NSObject
@@ -83,6 +96,9 @@ typedef struct minato_telemetry {
 @property (nonatomic, readonly) int32_t pointerY;
 @property (nonatomic, readonly) BOOL dragging;
 @property (nonatomic, readonly) BOOL needsComposite;
+@property (nonatomic, readonly) uint32_t activePopupWindowID;
+@property (nonatomic, readonly) yz_rect_t activePopupRect;
+@property (nonatomic, readonly) int32_t hoveredPopupIndex;
 @property (nonatomic, readonly) minato_telemetry_t telemetry;
 @property (nonatomic, copy) void (^onWindowDestroyed)(MinatoWindow *window);
 @property (nonatomic, copy) void (^onActionWaitPump)(void);
@@ -98,6 +114,9 @@ typedef struct minato_telemetry {
 
 /* Window management (windowsOrdered returns bottom-to-top z-order). */
 - (NSArray *)windowsOrdered;
+- (NSArray *)statusItemsOrdered;
+- (NSArray *)activePopupItems;
+- (void)dismissActivePopup;
 - (MinatoWindow *)windowForGlobalID:(uint32_t)globalID;
 - (MinatoWindow *)windowForClientID:(uint32_t)clientID clientWinID:(uint32_t)clientWinID;
 - (BOOL)focusWindowID:(uint32_t)globalID;
@@ -108,6 +127,7 @@ typedef struct minato_telemetry {
 /* VirtioMetal raw input ring event ingestion (KMTL_OP_POLL_INPUT). */
 - (void)recordInputMetaTier:(uint32_t)tier coalesced:(uint64_t)coalesced;
 - (void)processInputEvent:(kmtl_input_event_t)ev;
+- (void)synthesizeClickAtX:(int32_t)x y:(int32_t)y;
 
 /* Notify clients of completed compositor frame. */
 - (void)notifyFramePresentedTimeNs:(uint64_t)presentNs;

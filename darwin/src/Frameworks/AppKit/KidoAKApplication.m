@@ -5,14 +5,17 @@
  * Clean-room NSApplication main event loop over SkyLight/Yozora + NSRunLoop.
  */
 #import "KidoAppKitInternal.h"
+#import "KidoAKNib.h"
 
+#include <CoreFoundation/CoreFoundation.h>
 #include <math.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
 
 enum {
-    kAkPollSliceMs = 2,
+    kAkPollSliceMs    = 2,
+    kAkMaxDrainIters  = 32,
 };
 
 NSApplication *NSApp = nil;
@@ -36,7 +39,7 @@ static void kak_on_signal(int sig)
     BOOL _running;
     BOOL _active;
     BOOL _didFinishLaunching;
-    BOOL _callbacksBound;
+    __unsafe_unretained YozoraClient *_boundClient;
     BOOL _frameDoneWoke;
 }
 
@@ -121,50 +124,17 @@ static void kak_on_signal(int sig)
 - (void)kidoSyncMainMenuToWindow:(uint32_t)yzWinID
 {
     if (!_mainMenu || yzWinID == 0u) return;
-    YozoraClient *cli = KidoSkyLightGetYozoraClient(CGSMainConnectionID());
-    if (!cli || !cli.connected) return;
+    [_mainMenu kidoSyncToYozoraWindow:yzWinID];
+}
 
-    NSMutableArray *titles = [NSMutableArray array];
-    NSMutableData *itemBuf = [NSMutableData data];
-    uint32_t nextID = 1u;
-
-    for (NSMenuItem *top in _mainMenu.itemArray) {
-        yz_menu_item_t rec;
-        memset(&rec, 0, sizeof(rec));
-        rec.item_id = nextID++;
-        rec.parent_id = 0u;
-        rec.flags = (top.isEnabled ? YZ_MENU_ENABLED : 0u) |
-                    (top.isSeparatorItem ? YZ_MENU_SEPARATOR : 0u) |
-                    (top.submenu ? YZ_MENU_SUBMENU : 0u);
-        if (top.keyEquivalent.length > 0u)
-            strncpy(rec.key_equiv, top.keyEquivalent.UTF8String, sizeof(rec.key_equiv) - 1u);
-        [itemBuf appendBytes:&rec length:sizeof(rec)];
-        [titles addObject:(top.title ?: @"")];
-
-        uint32_t parentID = rec.item_id;
-        if (top.submenu) {
-            for (NSMenuItem *sub in top.submenu.itemArray) {
-                yz_menu_item_t srec;
-                memset(&srec, 0, sizeof(srec));
-                srec.item_id = nextID++;
-                srec.parent_id = parentID;
-                srec.flags = (sub.isEnabled ? YZ_MENU_ENABLED : 0u) |
-                             (sub.state == NSControlStateValueOn ? YZ_MENU_CHECKED : 0u) |
-                             (sub.isSeparatorItem ? YZ_MENU_SEPARATOR : 0u);
-                if (sub.keyEquivalent.length > 0u)
-                    strncpy(srec.key_equiv, sub.keyEquivalent.UTF8String, sizeof(srec.key_equiv) - 1u);
-                [itemBuf appendBytes:&srec length:sizeof(srec)];
-                [titles addObject:(sub.title ?: @"")];
-            }
-        }
+- (void)kidoHandleMenuInvoke:(uint32_t)itemID forYozoraWindow:(uint32_t)yzWinID
+{
+    if ([[NSStatusBar systemStatusBar] kidoHandleMenuInvoke:itemID forYozoraWindow:yzWinID]) {
+        [self updateWindows];
+        return;
     }
-
-    if (titles.count > 0u) {
-        [cli setMenuItems:(const yz_menu_item_t *)itemBuf.bytes
-                   titles:titles
-                    count:(uint32_t)titles.count
-                forWindow:yzWinID];
-    }
+    if (_mainMenu && [_mainMenu kidoInvokeItemID:itemID])
+        [self updateWindows];
 }
 
 - (void)kidoRegisterWindow:(NSWindow *)win
@@ -212,11 +182,10 @@ static void kak_on_signal(int sig)
 
 - (void)kidoEnsureYozoraCallbacks
 {
-    if (_callbacksBound) return;
     CGSConnectionID cid = CGSMainConnectionID();
     YozoraClient *cli = KidoSkyLightGetYozoraClient(cid);
-    if (!cli) return;
-    _callbacksBound = YES;
+    if (!cli || _boundClient == cli) return;
+    _boundClient = cli;
 
     __unsafe_unretained NSApplication *weakSelf = self;
     cli.onInputEvent = ^(yz_input_ev_t ev) {
@@ -228,6 +197,9 @@ static void kak_on_signal(int sig)
     cli.onWindowConfig = ^(uint32_t winID, yz_win_config_t cfg) {
         NSWindow *w = [weakSelf kidoWindowForYozoraID:winID];
         if (w) [w kidoHandleYozoraWindowConfig:cfg];
+    };
+    cli.onMenuInvoke = ^(uint32_t winID, uint32_t itemID) {
+        [weakSelf kidoHandleMenuInvoke:itemID forYozoraWindow:winID];
     };
     cli.onSemanticAction = ^(yz_sem_action_t act, NSString *val) {
         NSWindow *w = [weakSelf kidoWindowForYozoraID:act.window_id];
@@ -255,6 +227,19 @@ static void kak_on_signal(int sig)
     YozoraClient *cli = KidoSkyLightGetYozoraClient(CGSMainConnectionID());
     if (cli && cli.connected)
         [cli pollEventsTimeoutMs:timeoutMs];
+}
+
+- (void)kidoDrainMainQueueAndRunLoopMode:(NSRunLoopMode)mode maxWaitMs:(int)waitMs
+{
+    NSRunLoopMode useMode = mode ?: NSDefaultRunLoopMode;
+    CFStringRef cfMode = (__bridge CFStringRef)useMode;
+    double waitSec = (waitMs > 0) ? ((double)waitMs * 0.001) : 0.0;
+    /* First pass: wait up to waitSec if requested (draining dispatch_get_main_queue & NSTimer). */
+    SInt32 r = CFRunLoopRunInMode(cfMode, waitSec, true);
+    /* Drain any additional ready main-queue / timer sources without blocking. */
+    for (int i = 0; i < kAkMaxDrainIters && r == kCFRunLoopRunHandledSource; i++)
+        r = CFRunLoopRunInMode(cfMode, 0.0, true);
+    [[NSRunLoop currentRunLoop] runMode:useMode beforeDate:[NSDate date]];
 }
 
 - (NSEvent *)nextEventMatchingMask:(NSEventMask)mask
@@ -293,8 +278,14 @@ static void kak_on_signal(int sig)
         }
 
         _frameDoneWoke = NO;
-        [self kidoPumpOnceTimeoutMs:waitMs];
-        [rl runMode:useMode beforeDate:[NSDate date]];
+        [self kidoEnsureYozoraCallbacks];
+        YozoraClient *cli = KidoSkyLightGetYozoraClient(CGSMainConnectionID());
+        if (cli && cli.connected) {
+            [cli pollEventsTimeoutMs:waitMs];
+            [self kidoDrainMainQueueAndRunLoopMode:useMode maxWaitMs:0];
+        } else {
+            [self kidoDrainMainQueueAndRunLoopMode:useMode maxWaitMs:waitMs];
+        }
         [self updateWindows];
 
         if (_frameDoneWoke || !expiration || [expiration timeIntervalSinceNow] <= 0.0) {
@@ -323,6 +314,7 @@ static void kak_on_signal(int sig)
 
 - (void)updateWindows
 {
+    [[NSStatusBar systemStatusBar] kidoUpdateStatusItems];
     NSArray *snap = [self windows];
     for (NSWindow *w in snap)
         [w kidoCompositeIfNeeded];
@@ -391,8 +383,44 @@ int NSApplicationMain(int argc, const char *argv[])
 {
     (void)argc; (void)argv;
     @autoreleasepool {
-        NSApplication *app = [NSApplication sharedApplication];
+        NSBundle *mainBundle = [NSBundle mainBundle];
+        NSDictionary *info = [mainBundle infoDictionary];
+        NSString *principalName = [info[@"NSPrincipalClass"] isKindOfClass:[NSString class]]
+                                      ? info[@"NSPrincipalClass"]
+                                      : @"NSApplication";
+        Class appCls = NSClassFromString(principalName);
+        if (!appCls || ![appCls isSubclassOfClass:[NSApplication class]])
+            appCls = [NSApplication class];
+        NSApplication *app = [appCls sharedApplication];
+
+        id initialController = nil;
+        NSString *sbName = [info[@"NSMainStoryboardFile"] isKindOfClass:[NSString class]]
+                               ? info[@"NSMainStoryboardFile"]
+                               : nil;
+        NSString *nibName = [info[@"NSMainNibFile"] isKindOfClass:[NSString class]]
+                                ? info[@"NSMainNibFile"]
+                                : nil;
+        if (sbName.length > 0u) {
+            NSStoryboard *sb = [NSStoryboard storyboardWithName:sbName bundle:mainBundle];
+            if (sb) {
+                [sb kidoInstantiateMainMenu];
+                NSString *plistPath = [sb.kidoStoryboardDirectory stringByAppendingPathComponent:@"Info.plist"];
+                NSDictionary *sbInfo = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+                if ([sbInfo[@"NSStoryboardDesignatedEntryPointIdentifier"] isKindOfClass:[NSString class]]) {
+                    initialController = KAK_RETAIN([sb instantiateInitialController]);
+                    if ([initialController isKindOfClass:[NSWindowController class]])
+                        [(NSWindowController *)initialController showWindow:nil];
+                }
+            }
+        } else if (nibName.length > 0u) {
+            NSNib *nib = [[NSNib alloc] initWithNibNamed:nibName bundle:mainBundle];
+            NSArray *tops = nil;
+            [nib instantiateWithOwner:app topLevelObjects:&tops];
+            KAK_RELEASE(nib);
+        }
+
         [app run];
+        KAK_RELEASE(initialController);
     }
     return 0;
 }

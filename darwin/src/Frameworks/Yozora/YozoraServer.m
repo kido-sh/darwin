@@ -101,10 +101,20 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
 
 @end
 
+@implementation YozoraMenuItemState
+- (void)dealloc
+{
+    YZ_RELEASE(_keyEquiv);
+    YZ_RELEASE(_title);
+    YZ_SUPER_DEALLOC();
+}
+@end
+
 @implementation YozoraWindowState
 - (void)dealloc
 {
     YZ_RELEASE(_title);
+    YZ_RELEASE(_menuItems);
     YZ_SUPER_DEALLOC();
 }
 @end
@@ -328,6 +338,7 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
     YZ_RELEASE(_onSurfaceCommit);
     YZ_RELEASE(_onSurfaceDestroy);
     YZ_RELEASE(_onWindowChange);
+    YZ_RELEASE(_onMenuUpdate);
     YZ_RELEASE(_onPeerDisconnect);
     YZ_RELEASE(_onSemanticDiff);
     YZ_RELEASE(_onSemanticResult);
@@ -508,6 +519,15 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
             if (old && _onWindowChange)
                 _onWindowChange(peer, old, hdr.op);
             YZ_RELEASE(old);
+        } else if (hdr.op == YZ_OP_WIN_CONFIG && hdr.payload_len == sizeof(yz_win_config_t)) {
+            YozoraWindowState *ws = peer->_windows[wk];
+            if (ws) {
+                yz_win_config_t cfg;
+                memcpy(&cfg, pay, sizeof(cfg));
+                ws.config = cfg;
+                if (_onWindowChange)
+                    _onWindowChange(peer, ws, hdr.op);
+            }
         } else if (hdr.op == YZ_OP_WIN_TITLE) {
             YozoraWindowState *ws = peer->_windows[wk];
             if (ws) {
@@ -525,7 +545,42 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
         if (hdr.op == YZ_OP_MENU_SET && hdr.payload_len >= sizeof(yz_menu_hdr_t)) {
             yz_menu_hdr_t mh;
             memcpy(&mh, pay, sizeof(mh));
-            peer->_menuItemCount = mh.item_count;
+            uint32_t cap = mh.item_count > 512u ? 512u : mh.item_count;
+            NSMutableArray *parsed = [NSMutableArray arrayWithCapacity:cap];
+            size_t off = sizeof(mh);
+            for (uint32_t i = 0u; i < cap; i++) {
+                if (sizeof(yz_menu_item_t) > hdr.payload_len - off)
+                    break;
+                yz_menu_item_t rec;
+                memcpy(&rec, pay + off, sizeof(rec));
+                off += sizeof(rec);
+                if (rec.title_len > hdr.payload_len - off)
+                    break;
+                YozoraMenuItemState *it = YZ_AUTORELEASE([[YozoraMenuItemState alloc] init]);
+                it.itemID = rec.item_id;
+                it.parentID = rec.parent_id;
+                it.flags = rec.flags;
+                it.keyMods = rec.key_mods;
+                char ke[9];
+                memcpy(ke, rec.key_equiv, sizeof(rec.key_equiv));
+                ke[8] = '\0';
+                it.keyEquiv = [NSString stringWithUTF8String:ke] ?: @"";
+                if (rec.title_len > 0u) {
+                    it.title = YZ_AUTORELEASE([[NSString alloc] initWithBytes:pay + off
+                                                                       length:rec.title_len
+                                                                     encoding:NSUTF8StringEncoding]) ?: @"";
+                    off += rec.title_len;
+                } else {
+                    it.title = @"";
+                }
+                [parsed addObject:it];
+            }
+            peer->_menuItemCount = parsed.count;
+            YozoraWindowState *ws = peer->_windows[@(hdr.obj_id)];
+            if (ws)
+                ws.menuItems = parsed;
+            if (_onMenuUpdate)
+                _onMenuUpdate(peer, hdr.obj_id, parsed);
         }
         break;
     }
@@ -741,6 +796,13 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
 {
     return peer && [peer enqueueFrameDomain:YZ_DOM_WINDOW op:YZ_OP_WIN_CONFIG flags:0
                                       objID:winID payload:&cfg payloadLen:sizeof(cfg)];
+}
+
+- (BOOL)sendMenuInvoke:(uint32_t)itemID windowID:(uint32_t)winID toPeer:(YozoraPeer *)peer
+{
+    yz_menu_invoke_t inv = { .item_id = itemID, .reserved = 0u };
+    return peer && [peer enqueueFrameDomain:YZ_DOM_MENU op:YZ_OP_MENU_INVOKE flags:0
+                                      objID:winID payload:&inv payloadLen:sizeof(inv)];
 }
 
 - (BOOL)sendSemanticAction:(yz_sem_action_t)act value:(NSString *)val toPeer:(YozoraPeer *)peer

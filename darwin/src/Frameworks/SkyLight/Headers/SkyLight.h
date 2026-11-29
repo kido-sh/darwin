@@ -7,6 +7,8 @@
  * geometry APIs directly onto YozoraClient + 128-bit IOSurface tokens.
  */
 #pragma once
+#ifndef KIDO_SKYLIGHT_H
+#define KIDO_SKYLIGHT_H
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdbool.h>
@@ -210,6 +212,11 @@ KSL_EXPORT CGError KidoSkyLightSetWindowStyle(CGSConnectionID cid,
                                               CGSWindowID wid,
                                               uint32_t styleMask,
                                               uint32_t role);
+KSL_EXPORT CGError KidoSkyLightSetWindowFlags(CGSConnectionID cid,
+                                              CGSWindowID wid,
+                                              uint32_t winFlags);
+KSL_EXPORT CGError CGSSetWindowLevel(CGSConnectionID cid, CGSWindowID wid, int32_t level);
+KSL_EXPORT CGError SLSSetWindowLevel(SLSConnectionID cid, SLSWindowID wid, int32_t level);
 KSL_EXPORT uint32_t KidoSkyLightGetYozoraWindowID(CGSConnectionID cid, CGSWindowID wid);
 KSL_EXPORT uint32_t KidoSkyLightGetYozoraSurfaceID(CGSConnectionID cid,
                                                    CGSWindowID wid,
@@ -228,3 +235,4 @@ KSL_EXPORT YozoraClient *KidoSkyLightGetYozoraClient(CGSConnectionID cid);
 #ifdef __cplusplus
 }
 #endif
+#endif /* KIDO_SKYLIGHT_H */

@@ -23,11 +23,24 @@
 #endif
 
 enum {
-    kMnRouteDesktop  = 1u,
-    kMnRouteWindow   = 2u,
-    kMnRouteTitlebar = 3u,
-    kMnRouteClient   = 4u,
+    kMnRouteDesktop    = 1u,
+    kMnRouteWindow     = 2u,
+    kMnRouteTitlebar   = 3u,
+    kMnRouteClient     = 4u,
+    kMnRouteStatusItem = 5u,
+    kMnRouteMenuItem   = 6u,
 };
+
+static int32_t mn_level_from_flags(uint32_t role, uint32_t flags)
+{
+    if (role == YZ_WIN_POPUP || (flags & YZ_WIN_FLAG_POPUP_LEVEL))
+        return 101;
+    if (role == YZ_WIN_STATUS_ITEM || (flags & YZ_WIN_FLAG_STATUS_LEVEL))
+        return 25;
+    if (flags & YZ_WIN_FLAG_FLOATING)
+        return 3;
+    return 0;
+}
 
 static uint64_t mn_now_ns(void)
 {
@@ -76,6 +89,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
 @property (nonatomic) uint32_t windowGlobalID;
 @property (nonatomic) uint32_t clientID;
 @property (nonatomic) uint32_t clientWinID;
+@property (nonatomic) uint32_t menuItemID;
 @property (nonatomic) uint64_t clientSemID;
 @property (nonatomic) uint64_t clientRev;
 @property (nonatomic) suisei_rect_t screenBounds;
@@ -96,6 +110,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     MN_RELEASE(_appID);
     MN_RELEASE(_title);
     MN_RELEASE(_importedTexture);
+    MN_RELEASE(_menuItems);
     MN_SUPER_DEALLOC();
 }
 
@@ -143,6 +158,12 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     return r;
 }
 
+- (BOOL)isBorderless { return (_styleMask & YZ_STYLE_BORDERLESS) != 0u || _role == YZ_WIN_STATUS_ITEM; }
+- (BOOL)isTransparent { return (_winFlags & YZ_WIN_FLAG_TRANSPARENT) != 0u || _role == YZ_WIN_STATUS_ITEM; }
+- (BOOL)hasShadow { return (_winFlags & YZ_WIN_FLAG_NO_SHADOW) == 0u && _role != YZ_WIN_STATUS_ITEM; }
+- (BOOL)isMovableByBackground { return (_winFlags & YZ_WIN_FLAG_MOVABLE_BG) != 0u && _role != YZ_WIN_STATUS_ITEM; }
+- (BOOL)isStatusItem { return _role == YZ_WIN_STATUS_ITEM; }
+
 @end
 
 @interface MinatoCompositor () {
@@ -170,6 +191,9 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     int32_t _dragOrigWinY;
 
     BOOL _needsComposite;
+    uint32_t _activePopupWindowID;
+    yz_rect_t _activePopupRect;
+    int32_t _hoveredPopupIndex;
     minato_telemetry_t _telemetry;
     double _frameHist[kMnFrameHistCap];
     uint32_t _frameHistPos;
@@ -197,6 +221,9 @@ static uint32_t mn_parse_suisei_action(NSString *name)
 @synthesize pointerY = _pointerY;
 @synthesize dragging = _dragging;
 @synthesize needsComposite = _needsComposite;
+@synthesize activePopupWindowID = _activePopupWindowID;
+@synthesize activePopupRect = _activePopupRect;
+@synthesize hoveredPopupIndex = _hoveredPopupIndex;
 @synthesize telemetry = _telemetry;
 
 - (instancetype)initWithSocketPath:(NSString *)socketPath
@@ -214,6 +241,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
         _nextGlobalWinID = 1u;
         _pointerX = (int32_t)(_logicalWidth / 2u);
         _pointerY = (int32_t)(_logicalHeight / 2u);
+        _hoveredPopupIndex = -1;
         _needsComposite = YES;
         _telemetry.input_tier = KMTL_INPUT_TIER_FRAME_SYNC;
 
@@ -263,6 +291,9 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     _server.onWindowChange = ^(YozoraPeer *peer, YozoraWindowState *ws, uint16_t op) {
         [weakSelf handleWindowChangeForPeer:peer windowState:ws op:op];
     };
+    _server.onMenuUpdate = ^(YozoraPeer *peer, uint32_t winID, NSArray *items) {
+        [weakSelf handleMenuUpdateForPeer:peer windowID:winID items:items];
+    };
     _server.onSurfaceCommit = ^(YozoraPeer *peer, YozoraSurfaceState *surf) {
         [weakSelf handleSurfaceCommitForPeer:peer surface:surf];
     };
@@ -289,17 +320,117 @@ static uint32_t mn_parse_suisei_action(NSString *name)
 - (BOOL)start:(NSError **)errorOut { return [_server start:errorOut]; }
 - (void)stop { [_server stop]; }
 - (NSUInteger)pollYozoraTimeoutMs:(int)timeoutMs { return [_server pollOnceTimeoutMs:timeoutMs]; }
-- (NSArray *)windowsOrdered { return [NSArray arrayWithArray:_windows]; }
+- (NSArray *)windowsOrdered
+{
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:_windows.count];
+    for (MinatoWindow *w in _windows) {
+        if (![w isStatusItem])
+            [out addObject:w];
+    }
+    return out;
+}
+
+- (NSArray *)statusItemsOrdered
+{
+    NSMutableArray *out = [NSMutableArray array];
+    for (MinatoWindow *w in _windows) {
+        if ([w isStatusItem] && w.visible)
+            [out addObject:w];
+    }
+    return out;
+}
+
+- (NSArray *)activePopupItems
+{
+    if (_activePopupWindowID == 0u)
+        return [NSArray array];
+    MinatoWindow *w = [self windowForGlobalID:_activePopupWindowID];
+    if (!w || w.menuItems.count == 0u)
+        return [NSArray array];
+    NSMutableArray *top = [NSMutableArray arrayWithCapacity:w.menuItems.count];
+    for (YozoraMenuItemState *it in w.menuItems) {
+        if (it.parentID == 0u)
+            [top addObject:it];
+    }
+    return top;
+}
+
+- (void)dismissActivePopup
+{
+    if (_activePopupWindowID != 0u) {
+        _activePopupWindowID = 0u;
+        _activePopupRect = (yz_rect_t){ 0, 0, 0, 0 };
+        _hoveredPopupIndex = -1;
+        _needsComposite = YES;
+        [self rebuildUnifiedSemanticTree];
+    }
+}
+
+- (void)recomputeActivePopupRect
+{
+    if (_activePopupWindowID == 0u) {
+        _activePopupRect = (yz_rect_t){ 0, 0, 0, 0 };
+        return;
+    }
+    MinatoWindow *w = [self windowForGlobalID:_activePopupWindowID];
+    NSArray *items = [self activePopupItems];
+    if (!w || items.count == 0u) {
+        _activePopupWindowID = 0u;
+        _activePopupRect = (yz_rect_t){ 0, 0, 0, 0 };
+        _hoveredPopupIndex = -1;
+        return;
+    }
+    int32_t h = kMnPopupPadY * 2;
+    for (YozoraMenuItemState *it in items)
+        h += (it.flags & YZ_MENU_SEPARATOR) ? kMnPopupSepH : kMnPopupRowH;
+    int32_t pw = kMnPopupW;
+    int32_t px = w.logicalBounds.x + w.logicalBounds.w - pw;
+    if (px < 4) px = 4;
+    if (px + pw > (int32_t)_logicalWidth - 4)
+        px = (int32_t)_logicalWidth - pw - 4;
+    int32_t py = kMnMenubarH + 2;
+    _activePopupRect = (yz_rect_t){ px, py, pw, h };
+}
+
+- (void)layoutStatusItems
+{
+    int32_t cursorX = (int32_t)_logicalWidth - 38;
+    for (MinatoWindow *w in _windows) {
+        if (![w isStatusItem] || !w.visible)
+            continue;
+        int32_t iw = w.logicalBounds.w > 0 ? w.logicalBounds.w : kMnMenubarH;
+        if (iw < 18) iw = 18;
+        if (iw > 180) iw = 180;
+        cursorX -= iw;
+        if (cursorX < 48) cursorX = 48;
+        w.logicalBounds = (yz_rect_t){ cursorX, 0, iw, kMnMenubarH };
+        cursorX -= 6;
+    }
+    [self recomputeActivePopupRect];
+}
+
 - (void)clearNeedsComposite { _needsComposite = NO; }
 
 - (void)syncZOrderAndFocus
 {
-    uint32_t count = (uint32_t)_windows.count;
-    for (uint32_t i = 0; i < count; i++) {
+    /* Stable insertion sort by windowLevel so floating/status/popup windows stay above normal windows. */
+    NSUInteger n = _windows.count;
+    for (NSUInteger i = 1u; i < n; i++) {
+        MinatoWindow *key = MN_RETAIN(_windows[i]);
+        NSInteger j = (NSInteger)i - 1;
+        while (j >= 0 && ((MinatoWindow *)_windows[(NSUInteger)j]).windowLevel > key.windowLevel) {
+            _windows[(NSUInteger)(j + 1)] = _windows[(NSUInteger)j];
+            j--;
+        }
+        _windows[(NSUInteger)(j + 1)] = key;
+        MN_RELEASE(key);
+    }
+    for (uint32_t i = 0; i < (uint32_t)_windows.count; i++) {
         MinatoWindow *w = _windows[i];
         w.zOrder = i;
-        w.focused = (w.globalID == _focusedWindowID);
+        w.focused = (![w isStatusItem] && w.globalID == _focusedWindowID);
     }
+    [self layoutStatusItems];
 }
 
 - (MinatoWindow *)windowForGlobalID:(uint32_t)globalID
@@ -320,18 +451,41 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     return nil;
 }
 
-- (void)clampBounds:(yz_rect_t *)b
+- (void)clampBounds:(yz_rect_t *)b forWindow:(MinatoWindow *)w
 {
-    if (b->w < kMnMinWinW) b->w = kMnMinWinW;
-    if (b->h < kMnMinWinH) b->h = kMnMinWinH;
-    int32_t minX = -(b->w - 64);
-    int32_t maxX = (int32_t)_logicalWidth - 64;
+    BOOL freeSz = w && ([w isBorderless] || [w isStatusItem]);
+    int32_t minW = freeSz ? kMnMinFreeWinDim : kMnMinWinW;
+    int32_t minH = freeSz ? kMnMinFreeWinDim : kMnMinWinH;
+    if (b->w < minW) b->w = minW;
+    if (b->h < minH) b->h = minH;
+    if (w && [w isStatusItem]) {
+        b->y = 0;
+        b->h = kMnMenubarH;
+        return;
+    }
+    int32_t marginX = (b->w > 64) ? (b->w - 64) : (b->w / 2);
+    int32_t minX = -marginX;
+    int32_t maxX = (int32_t)_logicalWidth - (b->w > 64 ? 64 : b->w);
     int32_t minY = kMnMenubarH;
-    int32_t maxY = (int32_t)_logicalHeight - kMnTitlebarH;
+    int32_t maxY = (int32_t)_logicalHeight - (freeSz ? 16 : kMnTitlebarH);
     if (b->x < minX) b->x = minX;
     if (b->x > maxX) b->x = maxX;
     if (b->y < minY) b->y = minY;
     if (b->y > maxY) b->y = maxY;
+}
+
+- (void)handleMenuUpdateForPeer:(YozoraPeer *)peer windowID:(uint32_t)winID items:(NSArray *)items
+{
+    if (!peer)
+        return;
+    MinatoWindow *w = [self windowForClientID:peer.clientID clientWinID:winID];
+    if (!w)
+        return;
+    w.menuItems = items ?: [NSArray array];
+    if (_activePopupWindowID == w.globalID)
+        [self recomputeActivePopupRect];
+    _needsComposite = YES;
+    [self rebuildUnifiedSemanticTree];
 }
 
 - (void)applySurfaceState:(YozoraSurfaceState *)surf toWindow:(MinatoWindow *)w
@@ -354,9 +508,12 @@ static uint32_t mn_parse_suisei_action(NSString *name)
 {
     if (!peer || !ws)
         return;
-    if (op == YZ_OP_WIN_CREATE) {
+    if (op == YZ_OP_WIN_CREATE || op == YZ_OP_WIN_CONFIG) {
         MinatoWindow *w = [self windowForClientID:peer.clientID clientWinID:ws.windowID];
+        BOOL created = NO;
         if (!w) {
+            if (op == YZ_OP_WIN_CONFIG)
+                return;
             w = MN_AUTORELEASE([[MinatoWindow alloc] init]);
             w.globalID = _nextGlobalWinID++;
             w.clientID = peer.clientID;
@@ -365,22 +522,27 @@ static uint32_t mn_parse_suisei_action(NSString *name)
             w.appID = peer.appID ?: @"sh.kido.client";
             w.visible = YES;
             [_windows addObject:w];
+            created = YES;
         }
         w.surfaceID = ws.config.surface_id;
         w.role = ws.config.role;
         w.styleMask = ws.config.style_mask ? ws.config.style_mask : (YZ_STYLE_TITLED | YZ_STYLE_CLOSABLE);
+        w.winFlags = ws.config.flags;
+        w.windowLevel = mn_level_from_flags(w.role, w.winFlags);
         w.scale120 = ws.config.scale_120 ? ws.config.scale_120 : _scale120;
         yz_rect_t b = ws.config.logical_bounds;
-        if (b.w <= 0) b.w = 480;
-        if (b.h <= 0) b.h = 320;
-        if (b.x == 0 && b.y == 0) {
+        if (b.w <= 0) b.w = [w isStatusItem] ? kMnMenubarH : 480;
+        if (b.h <= 0) b.h = [w isStatusItem] ? kMnMenubarH : 320;
+        if (created && ![w isStatusItem] && b.x == 0 && b.y == 0) {
             int32_t cascade = (int32_t)((w.globalID - 1u) % 6u) * 36;
             b.x = 64 + cascade;
             b.y = kMnMenubarH + 36 + cascade;
         }
-        [self clampBounds:&b];
+        [self clampBounds:&b forWindow:w];
         w.logicalBounds = b;
         w.title = ws.title.length > 0 ? ws.title : (w.title ?: w.appID);
+        if (ws.menuItems.count > 0u)
+            w.menuItems = ws.menuItems;
 
         if (w.surfaceID != 0) {
             YozoraSurfaceState *st = peer.surfaces[@(w.surfaceID)];
@@ -388,7 +550,8 @@ static uint32_t mn_parse_suisei_action(NSString *name)
                 [self applySurfaceState:st toWindow:w];
         }
 
-        _focusedWindowID = w.globalID;
+        if (created && ![w isStatusItem])
+            _focusedWindowID = w.globalID;
         [self syncZOrderAndFocus];
         _needsComposite = YES;
         [self rebuildUnifiedSemanticTree];
@@ -413,9 +576,18 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     MinatoWindow *retained = MN_RETAIN(w);
     if (_dragging && _dragWinID == retained.globalID)
         _dragging = NO;
+    if (_activePopupWindowID == retained.globalID)
+        [self dismissActivePopup];
     [_windows removeObject:retained];
     if (_focusedWindowID == retained.globalID) {
-        MinatoWindow *top = _windows.count > 0 ? _windows[_windows.count - 1u] : nil;
+        MinatoWindow *top = nil;
+        for (NSInteger i = (NSInteger)_windows.count - 1; i >= 0; i--) {
+            MinatoWindow *cand = _windows[(NSUInteger)i];
+            if (![cand isStatusItem]) {
+                top = cand;
+                break;
+            }
+        }
         _focusedWindowID = top ? top.globalID : 0u;
     }
     [self syncZOrderAndFocus];
@@ -481,11 +653,20 @@ static uint32_t mn_parse_suisei_action(NSString *name)
 - (BOOL)focusWindowID:(uint32_t)globalID
 {
     MinatoWindow *w = [self windowForGlobalID:globalID];
-    if (!w)
+    if (!w || [w isStatusItem])
         return NO;
     MinatoWindow *retained = MN_RETAIN(w);
     [_windows removeObject:retained];
-    [_windows addObject:retained];
+    /* Insert at top of same windowLevel band (never lift normal window above floating). */
+    NSUInteger ins = _windows.count;
+    for (NSUInteger i = 0u; i < _windows.count; i++) {
+        MinatoWindow *cur = _windows[i];
+        if (cur.windowLevel > retained.windowLevel) {
+            ins = i;
+            break;
+        }
+    }
+    [_windows insertObject:retained atIndex:ins];
     MN_RELEASE(retained);
     _focusedWindowID = globalID;
     [self syncZOrderAndFocus];
@@ -502,7 +683,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     yz_rect_t b = w.logicalBounds;
     b.x = x;
     b.y = y;
-    [self clampBounds:&b];
+    [self clampBounds:&b forWindow:w];
     w.logicalBounds = b;
     _needsComposite = YES;
 
@@ -512,6 +693,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
         memset(&cfg, 0, sizeof(cfg));
         cfg.role = w.role;
         cfg.style_mask = w.styleMask;
+        cfg.flags = w.winFlags;
         cfg.surface_id = w.surfaceID;
         cfg.logical_bounds = b;
         cfg.scale_120 = w.scale120;
@@ -539,7 +721,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
         *outTitlebar = NO;
     for (NSInteger i = (NSInteger)_windows.count - 1; i >= 0; i--) {
         MinatoWindow *w = _windows[(NSUInteger)i];
-        if (!w.visible)
+        if (!w.visible || [w isStatusItem])
             continue;
         if (mn_rect_contains(w.logicalBounds, x, y)) {
             int32_t th = [w titlebarHeight];
@@ -549,6 +731,35 @@ static uint32_t mn_parse_suisei_action(NSString *name)
         }
     }
     return nil;
+}
+
+- (MinatoWindow *)hitTestStatusItemX:(int32_t)x y:(int32_t)y
+{
+    if (y < 0 || y >= kMnMenubarH)
+        return nil;
+    for (MinatoWindow *w in _windows) {
+        if (!w.visible || ![w isStatusItem])
+            continue;
+        if (mn_rect_contains(w.logicalBounds, x, y))
+            return w;
+    }
+    return nil;
+}
+
+- (int32_t)popupItemIndexAtX:(int32_t)x y:(int32_t)y
+{
+    if (_activePopupWindowID == 0u || !mn_rect_contains(_activePopupRect, x, y))
+        return -1;
+    NSArray *items = [self activePopupItems];
+    int32_t curY = _activePopupRect.y + kMnPopupPadY;
+    for (NSUInteger i = 0u; i < items.count; i++) {
+        YozoraMenuItemState *it = items[i];
+        int32_t rh = (it.flags & YZ_MENU_SEPARATOR) ? kMnPopupSepH : kMnPopupRowH;
+        if (y >= curY && y < curY + rh)
+            return (it.flags & YZ_MENU_SEPARATOR) ? -1 : (int32_t)i;
+        curY += rh;
+    }
+    return -1;
 }
 
 - (void)recordInputMetaTier:(uint32_t)tier coalesced:(uint64_t)coalesced
@@ -600,6 +811,50 @@ static uint32_t mn_parse_suisei_action(NSString *name)
 
     switch ((enum kmtl_input_ev_type)ev.type) {
     case KMTL_IN_EV_BTN_DOWN: {
+        /* 1. Active statusbar popup menu click handling. */
+        if (_activePopupWindowID != 0u) {
+            int32_t rowIdx = [self popupItemIndexAtX:_pointerX y:_pointerY];
+            if (rowIdx >= 0) {
+                MinatoWindow *owner = [self windowForGlobalID:_activePopupWindowID];
+                NSArray *items = [self activePopupItems];
+                if (owner && (NSUInteger)rowIdx < items.count) {
+                    YozoraMenuItemState *it = items[(NSUInteger)rowIdx];
+                    if ((it.flags & YZ_MENU_ENABLED) && !(it.flags & YZ_MENU_SEPARATOR)) {
+                        YozoraPeer *peer = [_server peerForClientID:owner.clientID];
+                        if (peer)
+                            [_server sendMenuInvoke:it.itemID windowID:owner.clientWinID toPeer:peer];
+                    }
+                }
+                [self dismissActivePopup];
+                break;
+            }
+            if (mn_rect_contains(_activePopupRect, _pointerX, _pointerY))
+                break;
+            MinatoWindow *siSame = [self hitTestStatusItemX:_pointerX y:_pointerY];
+            uint32_t prevPopup = _activePopupWindowID;
+            [self dismissActivePopup];
+            if (siSame && siSame.globalID == prevPopup)
+                break;
+        }
+
+        /* 2. Top-bar NSStatusItem hit test. */
+        MinatoWindow *siHit = [self hitTestStatusItemX:_pointerX y:_pointerY];
+        if (siHit) {
+            if (siHit.menuItems.count > 0u) {
+                _activePopupWindowID = siHit.globalID;
+                _hoveredPopupIndex = -1;
+                [self recomputeActivePopupRect];
+                _needsComposite = YES;
+                [self rebuildUnifiedSemanticTree];
+            } else {
+                [self forwardInput:ev toWindow:siHit
+                            localX:(_pointerX - siHit.logicalBounds.x)
+                            localY:(_pointerY - siHit.logicalBounds.y)];
+            }
+            break;
+        }
+
+        /* 3. Regular / floating window hit test. */
         BOOL inTitle = NO;
         MinatoWindow *hit = [self hitTestX:_pointerX y:_pointerY outInTitlebar:&inTitle];
         if (!hit)
@@ -621,6 +876,15 @@ static uint32_t mn_parse_suisei_action(NSString *name)
                 _dragOrigWinX = hit.logicalBounds.x;
                 _dragOrigWinY = hit.logicalBounds.y;
             }
+        } else if (ev.code == 0u && [hit isMovableByBackground]) {
+            _dragging = YES;
+            _dragWinID = hit.globalID;
+            _dragStartPtrX = _pointerX;
+            _dragStartPtrY = _pointerY;
+            _dragOrigWinX = hit.logicalBounds.x;
+            _dragOrigWinY = hit.logicalBounds.y;
+            yz_rect_t cb = [hit contentBounds];
+            [self forwardInput:ev toWindow:hit localX:(_pointerX - cb.x) localY:(_pointerY - cb.y)];
         } else {
             yz_rect_t cb = [hit contentBounds];
             [self forwardInput:ev toWindow:hit localX:(_pointerX - cb.x) localY:(_pointerY - cb.y)];
@@ -629,6 +893,13 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     }
 
     case KMTL_IN_EV_PTR_MOVE: {
+        if (_activePopupWindowID != 0u) {
+            int32_t nh = [self popupItemIndexAtX:_pointerX y:_pointerY];
+            if (nh != _hoveredPopupIndex) {
+                _hoveredPopupIndex = nh;
+                _needsComposite = YES;
+            }
+        }
         if (_dragging) {
             int32_t nx = _dragOrigWinX + (_pointerX - _dragStartPtrX);
             int32_t ny = _dragOrigWinY + (_pointerY - _dragStartPtrY);
@@ -741,7 +1012,77 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     deskRoute.screenBounds = (suisei_rect_t){0, 0, (int32_t)_logicalWidth, (int32_t)_logicalHeight};
     _semRoutes[@(deskID)] = deskRoute;
 
+    /* Expose top Menubar + NSStatusItem entries and attached NSMenuItem actions to Suisei/Mio MCP. */
+    NSArray *statusItems = [self statusItemsOrdered];
+    if (statusItems.count > 0u) {
+        uint64_t mbID = [_unifiedDoc upsertNodeWithParent:deskID
+                                                     role:SUISEI_ROLE_MENUBAR
+                                               identifier:@"menubar"
+                                                    label:@"Menubar"
+                                                    value:[NSString stringWithFormat:@"items=%lu", (unsigned long)statusItems.count]
+                                                      key:@"menubar_root"
+                                                   states:SUISEI_ST_READY
+                                                  actions:0u
+                                                   bounds:(suisei_rect_t){0, 0, (int32_t)_logicalWidth, kMnMenubarH}];
+        [nextIDs addObject:@(mbID)];
+        for (MinatoWindow *si in statusItems) {
+            BOOL expanded = (_activePopupWindowID == si.globalID);
+            suisei_rect_t sib = { si.logicalBounds.x, si.logicalBounds.y, si.logicalBounds.w, si.logicalBounds.h };
+            uint32_t siStates = SUISEI_ST_READY | (expanded ? SUISEI_ST_EXPANDED : 0u);
+            uint64_t siNodeID = [_unifiedDoc upsertNodeWithParent:mbID
+                                                             role:SUISEI_ROLE_STATUS
+                                                       identifier:si.appID
+                                                            label:(si.title.length > 0 ? si.title : si.appID)
+                                                            value:(expanded ? @"open" : @"closed")
+                                                              key:[NSString stringWithFormat:@"status_%u", si.globalID]
+                                                           states:siStates
+                                                          actions:SUISEI_ACT_PRESS | SUISEI_ACT_MENU
+                                                           bounds:sib];
+            [nextIDs addObject:@(siNodeID)];
+            MinatoSemRoute *siRoute = MN_AUTORELEASE([[MinatoSemRoute alloc] init]);
+            siRoute.kind = kMnRouteStatusItem;
+            siRoute.windowGlobalID = si.globalID;
+            siRoute.clientID = si.clientID;
+            siRoute.clientWinID = si.clientWinID;
+            siRoute.screenBounds = sib;
+            _semRoutes[@(siNodeID)] = siRoute;
+
+            int32_t rowY = kMnMenubarH + kMnPopupPadY;
+            for (YozoraMenuItemState *mi in si.menuItems) {
+                if (mi.parentID != 0u || (mi.flags & YZ_MENU_SEPARATOR)) {
+                    if (mi.parentID == 0u) rowY += kMnPopupSepH;
+                    continue;
+                }
+                uint32_t mStates = SUISEI_ST_READY;
+                if (!(mi.flags & YZ_MENU_ENABLED)) mStates |= SUISEI_ST_DISABLED;
+                if (mi.flags & YZ_MENU_CHECKED) mStates |= SUISEI_ST_CHECKED;
+                suisei_rect_t mb = { sib.x, rowY, kMnPopupW, kMnPopupRowH };
+                rowY += kMnPopupRowH;
+                uint64_t miNodeID = [_unifiedDoc upsertNodeWithParent:siNodeID
+                                                                 role:SUISEI_ROLE_MENU_ITEM
+                                                           identifier:nil
+                                                                label:(mi.title.length > 0 ? mi.title : @"Item")
+                                                                value:(mi.flags & YZ_MENU_CHECKED) ? @"checked" : @""
+                                                                  key:[NSString stringWithFormat:@"mi_%u_%u", si.globalID, mi.itemID]
+                                                               states:mStates
+                                                              actions:(mi.flags & YZ_MENU_ENABLED) ? SUISEI_ACT_PRESS : 0u
+                                                               bounds:mb];
+                [nextIDs addObject:@(miNodeID)];
+                MinatoSemRoute *miRoute = MN_AUTORELEASE([[MinatoSemRoute alloc] init]);
+                miRoute.kind = kMnRouteMenuItem;
+                miRoute.windowGlobalID = si.globalID;
+                miRoute.clientID = si.clientID;
+                miRoute.clientWinID = si.clientWinID;
+                miRoute.menuItemID = mi.itemID;
+                miRoute.screenBounds = mb;
+                _semRoutes[@(miNodeID)] = miRoute;
+            }
+        }
+    }
+
     for (MinatoWindow *w in _windows) {
+        if ([w isStatusItem])
+            continue;
         NSString *wKey = [NSString stringWithFormat:@"win_%u", w.globalID];
         NSString *wVal = [NSString stringWithFormat:@"z=%u pid=%d app=%@",
                           w.zOrder, (int)w.peerPID, w.appID ?: @""];
@@ -999,6 +1340,41 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     }
 
     MinatoWindow *win = [self windowForGlobalID:route.windowGlobalID];
+    if (route.kind == kMnRouteStatusItem) {
+        if (!win)
+            return @{@"ok": @NO, @"status": @(SUISEI_ERR_STALE_TARGET), @"rev": @(_unifiedDoc.rev)};
+        if (_activePopupWindowID == win.globalID) {
+            [self dismissActivePopup];
+        } else {
+            _activePopupWindowID = win.globalID;
+            _hoveredPopupIndex = -1;
+            [self recomputeActivePopupRect];
+            _needsComposite = YES;
+            [self rebuildUnifiedSemanticTree];
+        }
+        return @{
+            @"ok": @YES,
+            @"status": @(SUISEI_OK),
+            @"rev": @(_unifiedDoc.rev),
+            @"window_id": @(win.globalID),
+            @"popup_open": @(_activePopupWindowID == win.globalID)
+        };
+    }
+
+    if (route.kind == kMnRouteMenuItem) {
+        YozoraPeer *targetPeer = [_server peerForClientID:route.clientID];
+        if (!targetPeer)
+            return @{@"ok": @NO, @"status": @(SUISEI_ERR_STALE_TARGET), @"rev": @(_unifiedDoc.rev)};
+        BOOL sent = [_server sendMenuInvoke:route.menuItemID windowID:route.clientWinID toPeer:targetPeer];
+        [self dismissActivePopup];
+        return @{
+            @"ok": sent ? @YES : @NO,
+            @"status": @(sent ? SUISEI_OK : SUISEI_ERR_NOENT),
+            @"rev": @(_unifiedDoc.rev),
+            @"menu_item_id": @(route.menuItemID)
+        };
+    }
+
     if (route.kind == kMnRouteWindow || route.kind == kMnRouteTitlebar) {
         if (!win) {
             return @{@"ok": @NO, @"status": @(SUISEI_ERR_STALE_TARGET), @"rev": @(_unifiedDoc.rev)};
