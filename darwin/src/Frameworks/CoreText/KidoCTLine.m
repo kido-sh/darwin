@@ -6,13 +6,19 @@
 
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
 enum {
-    kKctTypeRun  = 0x4B435403u,
-    kKctTypeLine = 0x4B435404u,
+    kKctTypeRun        = 0x4B435403u,
+    kKctTypeLine       = 0x4B435404u,
+    kKctTypeTypesetter = 0x4B435406u,
+    kKctMaxGlyphDim    = 4096u,
+    kKctMaxFeatures    = 64u,
 };
+
+const CFStringRef kCTTypesetterOptionForcedEmbeddingLevel = CFSTR("CTTypesetterOptionForcedEmbeddingLevel");
 
 @interface NSObject (KidoCTBridgedAppKit)
 - (CTFontRef)kidoCTFontRef;
@@ -52,7 +58,93 @@ enum {
 
 @end
 
-/* --- CPU Analytic Rasterizer Fallback via HarfBuzz 15+ hb-raster (Zero FreeType!) --- */
+/* --- KidoCTTypesetter --- */
+
+@implementation KidoCTTypesetter
+
+- (CFTypeID)_cfTypeID { return kKctTypeTypesetter; }
+
+- (void)dealloc
+{
+    KCT_RELEASE(_attrString);
+    KCT_SUPER_DEALLOC();
+}
+
+@end
+
+/* --- Thread-Local Reusable HarfBuzz 15+ hb-raster Context (Zero Alloc/Glyph) --- */
+
+typedef struct kct_tls_raster {
+    hb_raster_draw_t *draw;
+    hb_raster_paint_t *paint;
+} kct_tls_raster_t;
+
+static pthread_key_t gKctRasterKey;
+static pthread_once_t gKctRasterOnce = PTHREAD_ONCE_INIT;
+static kct_tls_raster_t *gKctMainRaster = NULL;
+static pthread_mutex_t gKctRasterMainLock = PTHREAD_MUTEX_INITIALIZER;
+
+static void kct_tls_raster_destroy(void *ptr)
+{
+    kct_tls_raster_t *r = (kct_tls_raster_t *)ptr;
+    if (!r) return;
+    pthread_mutex_lock(&gKctRasterMainLock);
+    if (gKctMainRaster == r)
+        gKctMainRaster = NULL;
+    pthread_mutex_unlock(&gKctRasterMainLock);
+    if (r->draw) hb_raster_draw_destroy(r->draw);
+    if (r->paint) hb_raster_paint_destroy(r->paint);
+    free(r);
+}
+
+__attribute__((destructor))
+static void kct_tls_raster_fini(void)
+{
+    pthread_mutex_lock(&gKctRasterMainLock);
+    kct_tls_raster_t *r = gKctMainRaster;
+    gKctMainRaster = NULL;
+    pthread_mutex_unlock(&gKctRasterMainLock);
+    if (r) {
+        if (r->draw) hb_raster_draw_destroy(r->draw);
+        if (r->paint) hb_raster_paint_destroy(r->paint);
+        free(r);
+    }
+}
+
+static void kct_tls_raster_init_key(void)
+{
+    pthread_key_create(&gKctRasterKey, kct_tls_raster_destroy);
+}
+
+static kct_tls_raster_t *kct_tls_raster_get(void)
+{
+    pthread_once(&gKctRasterOnce, kct_tls_raster_init_key);
+    kct_tls_raster_t *r = (kct_tls_raster_t *)pthread_getspecific(gKctRasterKey);
+    if (!r) {
+        r = (kct_tls_raster_t *)calloc(1u, sizeof(kct_tls_raster_t));
+        if (!r) return NULL;
+        r->draw = hb_raster_draw_create_or_fail();
+        if (!r->draw) {
+            free(r);
+            return NULL;
+        }
+        pthread_setspecific(gKctRasterKey, r);
+        if (pthread_main_np() != 0) {
+            pthread_mutex_lock(&gKctRasterMainLock);
+            gKctMainRaster = r;
+            pthread_mutex_unlock(&gKctRasterMainLock);
+        }
+    }
+    return r;
+}
+
+static inline uint8_t kct_u8_ch(float v)
+{
+    int iv = (int)((v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v)) * 255.0f + 0.5f);
+    return (uint8_t)(iv < 0 ? 0 : (iv > 255 ? 255 : iv));
+}
+
+/* --- CPU Analytic Rasterizer via HarfBuzz 15+ hb-raster (Zero FreeType!) --- */
 
 void KidoCTRasterizeGlyphsCPU(CGContextRef ctx,
                               KidoCTFont *font,
@@ -61,32 +153,125 @@ void KidoCTRasterizeGlyphsCPU(CGContextRef ctx,
                               size_t count,
                               const float rgba[4])
 {
-    if (!ctx || !font || !font->_hbFont || !glyphs || !positions || count == 0u)
+    if (!ctx || !font || !font->_hbFont || !glyphs || !positions || count == 0u || !rgba)
+        return;
+    if (KidoCGContextGetTextDrawingMode(ctx) == kCGTextInvisible)
+        return;
+
+    size_t ctxW = CGBitmapContextGetWidth(ctx);
+    size_t ctxH = CGBitmapContextGetHeight(ctx);
+    if (ctxW == 0u || ctxH == 0u)
         return;
 
     CGAffineTransform ctm = CGContextGetCTM(ctx);
     CGPoint textPos = CGContextGetTextPosition(ctx);
-    double sx = hypot(ctm.a, ctm.b);
-    double sy = hypot(ctm.c, ctm.d);
-    if (sx < 1e-4) sx = 1.0;
-    if (sy < 1e-4) sy = 1.0;
+    CGAffineTransform M = CGAffineTransformConcat(font->_matrix, ctm);
+    double ptScale = (double)[font scaleToPoints];
+    if (!isfinite(ptScale) || ptScale <= 0.0)
+        return;
 
-    float scaleX = (float)([font scaleToPoints] * sx);
-    float scaleY = (float)([font scaleToPoints] * sy);
-    if (scaleX <= 0.0f || scaleY <= 0.0f) return;
+    double xxD = M.a * ptScale;
+    double yxD = M.b * ptScale;
+    double xyD = M.c * ptScale;
+    double yyD = M.d * ptScale;
+    if (!isfinite(xxD) || !isfinite(yxD) || !isfinite(xyD) || !isfinite(yyD))
+        return;
+    double sx = hypot(xxD, yxD);
+    double sy = hypot(xyD, yyD);
+    if (sx < 1e-6 || sy < 1e-6 || sx > 4096.0 || sy > 4096.0)
+        return;
+    if (fabs(xxD * yyD - xyD * yxD) < 1e-12)
+        return;
 
-    hb_raster_draw_t *rdraw = hb_raster_draw_create_or_fail();
-    if (!rdraw) return;
-    hb_raster_draw_set_transform(rdraw, scaleX, 0.0f, 0.0f, scaleY, 0.0f, 0.0f);
+    float xx = (float)xxD;
+    float yx = (float)yxD;
+    float xy = (float)xyD;
+    float yy = (float)yyD;
 
-    size_t ctxH = CGBitmapContextGetHeight(ctx);
+    kct_tls_raster_t *tls = kct_tls_raster_get();
+    if (!tls || !tls->draw)
+        return;
+    hb_raster_draw_t *rdraw = tls->draw;
+
+    uint32_t rflags = KidoCGContextGetTextRenderFlags(ctx);
+    BOOL useSubpixPos = (rflags & kKcgTxtFlagSubpixPos) != 0u;
+    BOOL useSubpixQuant = (rflags & kKcgTxtFlagSubpixQuant) != 0u;
+    BOOL tryColor = ((font->_symbolicTraits & kCTFontTraitColorGlyphs) != 0u) &&
+                    (CGBitmapContextGetBytesPerRow(ctx) >= ctxW * 4u);
 
     for (size_t i = 0; i < count; i++) {
         CGGlyph gid = glyphs[i];
         if (gid == 0u) continue;
 
+        CGPoint userPt = CGPointMake(textPos.x + positions[i].x,
+                                     textPos.y + positions[i].y);
+        CGPoint devPt = CGPointApplyAffineTransform(userPt, ctm);
+        if (!isfinite(devPt.x) || !isfinite(devPt.y) ||
+            fabs(devPt.x) > 1048576.0 || fabs(devPt.y) > 1048576.0) {
+            continue;
+        }
+
+        int32_t intX = 0;
+        int32_t intY = 0;
+        float fracX = 0.0f;
+        float fracY = 0.0f;
+        if (useSubpixPos) {
+            double fx = floor(devPt.x);
+            double fy = floor(devPt.y);
+            intX = (int32_t)fx;
+            intY = (int32_t)fy;
+            fracX = (float)(devPt.x - fx);
+            fracY = (float)(devPt.y - fy);
+            if (useSubpixQuant) {
+                fracX = floorf(fracX * 4.0f + 0.5f) * 0.25f;
+                fracY = floorf(fracY * 4.0f + 0.5f) * 0.25f;
+                if (fracX >= 1.0f) { fracX = 0.0f; intX += 1; }
+                if (fracY >= 1.0f) { fracY = 0.0f; intY += 1; }
+            }
+        } else {
+            intX = (int32_t)llround(devPt.x);
+            intY = (int32_t)llround(devPt.y);
+        }
+
+        if (tryColor) {
+            if (!tls->paint)
+                tls->paint = hb_raster_paint_create_or_fail();
+            if (tls->paint) {
+                hb_raster_paint_clear(tls->paint);
+                hb_raster_paint_set_transform(tls->paint, xx, yx, xy, yy, fracX, fracY);
+                hb_color_t fg = HB_COLOR(kct_u8_ch(rgba[2]), kct_u8_ch(rgba[1]),
+                                         kct_u8_ch(rgba[0]), kct_u8_ch(rgba[3]));
+                hb_raster_paint_set_foreground(tls->paint, fg);
+                if (hb_raster_paint_glyph_or_fail(tls->paint, font->_hbFont,
+                                                  (hb_codepoint_t)gid)) {
+                    hb_raster_image_t *cimg = hb_raster_paint_render(tls->paint);
+                    if (cimg) {
+                        hb_raster_extents_t cext;
+                        hb_raster_image_get_extents(cimg, &cext);
+                        const uint8_t *cbuf = hb_raster_image_get_buffer(cimg);
+                        if (cbuf && cext.width > 0u && cext.height > 0u &&
+                            cext.width <= kKctMaxGlyphDim && cext.height <= kKctMaxGlyphDim) {
+                            int64_t dstX64 = (int64_t)intX + (int64_t)cext.x_origin;
+                            int64_t dstY64 = (int64_t)ctxH - ((int64_t)intY + (int64_t)cext.y_origin + (int64_t)cext.height);
+                            if (dstX64 >= (int64_t)(INT32_MIN / 2) && dstX64 <= (int64_t)(INT32_MAX / 2) &&
+                                dstY64 >= (int64_t)(INT32_MIN / 2) && dstY64 <= (int64_t)(INT32_MAX / 2)) {
+                                KidoCGContextBlendBGRA32Flipped(ctx, (int32_t)dstX64, (int32_t)dstY64,
+                                                                (int32_t)cext.width, (int32_t)cext.height,
+                                                                cbuf, (int32_t)cext.stride, true);
+                            }
+                            hb_raster_paint_recycle_image(tls->paint, cimg);
+                            continue;
+                        }
+                        hb_raster_paint_recycle_image(tls->paint, cimg);
+                    }
+                }
+            }
+        }
+
         hb_raster_draw_clear(rdraw);
-        hb_raster_draw_glyph(rdraw, font->_hbFont, (hb_codepoint_t)gid);
+        hb_raster_draw_set_transform(rdraw, xx, yx, xy, yy, fracX, fracY);
+        if (!hb_raster_draw_glyph_or_fail(rdraw, font->_hbFont, (hb_codepoint_t)gid))
+            continue;
         hb_raster_image_t *img = hb_raster_draw_render(rdraw);
         if (!img) continue;
 
@@ -94,27 +279,39 @@ void KidoCTRasterizeGlyphsCPU(CGContextRef ctx,
         hb_raster_image_get_extents(img, &ext);
         const uint8_t *buf = hb_raster_image_get_buffer(img);
 
-        if (buf && ext.width > 0u && ext.height > 0u) {
-            CGPoint userPt = CGPointMake(textPos.x + positions[i].x,
-                                         textPos.y + positions[i].y);
-            CGPoint devPt = CGPointApplyAffineTransform(userPt, ctm);
-            double baseX = devPt.x;
-            double baseY = (double)ctxH - devPt.y;
-
-            int32_t dstX = (int32_t)llround(baseX) + ext.x_origin;
-            int32_t dstYTop = (int32_t)llround(baseY) - (ext.y_origin + (int32_t)ext.height);
-
-            /* Flip Y-up hb_raster image rows into top-down CGBitmapContext rows. */
-            for (unsigned int r = 0u; r < ext.height; r++) {
-                const uint8_t *srcRow = buf + (size_t)(ext.height - 1u - r) * (size_t)ext.stride;
-                KidoCGContextBlendA8Mask(ctx, dstX, dstYTop + (int32_t)r,
-                                         (int32_t)ext.width, 1, srcRow, (int32_t)ext.stride, rgba);
+        if (buf && ext.width > 0u && ext.height > 0u &&
+            ext.width <= kKctMaxGlyphDim && ext.height <= kKctMaxGlyphDim) {
+            int64_t dstX64 = (int64_t)intX + (int64_t)ext.x_origin;
+            int64_t dstY64 = (int64_t)ctxH - ((int64_t)intY + (int64_t)ext.y_origin + (int64_t)ext.height);
+            if (dstX64 >= (int64_t)(INT32_MIN / 2) && dstX64 <= (int64_t)(INT32_MAX / 2) &&
+                dstY64 >= (int64_t)(INT32_MIN / 2) && dstY64 <= (int64_t)(INT32_MAX / 2)) {
+                KidoCGContextBlendA8MaskFlipped(ctx,
+                                                (int32_t)dstX64,
+                                                (int32_t)dstY64,
+                                                (int32_t)ext.width,
+                                                (int32_t)ext.height,
+                                                buf,
+                                                (int32_t)ext.stride,
+                                                true,
+                                                rgba);
             }
         }
         hb_raster_draw_recycle_image(rdraw, img);
     }
+}
 
-    hb_raster_draw_destroy(rdraw);
+void CTFontDrawGlyphs(CTFontRef font,
+                      const CGGlyph *glyphs,
+                      const CGPoint *positions,
+                      size_t count,
+                      CGContextRef context)
+{
+    KidoCTFont *f = KidoCTUnwrapFont(font);
+    if (!f || !glyphs || !positions || count == 0u || !context)
+        return;
+    float rgba[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    KidoCGContextGetFillRGBA(context, rgba);
+    KidoCTRasterizeGlyphsCPU(context, f, glyphs, positions, count, rgba);
 }
 
 static void kct_cg_glyph_callback(CGContextRef ctx,
@@ -137,7 +334,7 @@ static void kct_register_cg_bridge(void)
     KidoCGRegisterGlyphDrawCallback(kct_cg_glyph_callback);
 }
 
-/* --- Attribute Extraction Helpers --- */
+/* --- Attribute & Feature Extraction Helpers --- */
 
 static KidoCTFont *kct_extract_font(NSDictionary *attrs)
 {
@@ -187,6 +384,43 @@ static BOOL kct_extract_color(NSDictionary *attrs, float outRGBA[4])
     return YES;
 }
 
+static unsigned int kct_collect_hb_features(KidoCTFont *font,
+                                            NSDictionary *attrs,
+                                            hb_feature_t outFeats[kKctMaxFeatures])
+{
+    unsigned int nf = 0u;
+    NSArray *sources[2] = {
+        font ? font->_featureSettings : nil,
+        attrs ? attrs[KCT_BRIDGE(NSString *, kCTFontFeatureSettingsAttribute)] : nil,
+    };
+    NSString *tagKey = KCT_BRIDGE(NSString *, kCTFontOpenTypeFeatureTag);
+    NSString *valKey = KCT_BRIDGE(NSString *, kCTFontOpenTypeFeatureValue);
+
+    for (int s = 0; s < 2; s++) {
+        NSArray *list = sources[s];
+        if (![list isKindOfClass:[NSArray class]]) continue;
+        for (id item in list) {
+            if (nf >= kKctMaxFeatures) break;
+            if (![item isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *d = (NSDictionary *)item;
+            id tagObj = d[tagKey];
+            id valObj = d[valKey];
+            if (![tagObj isKindOfClass:[NSString class]]) continue;
+            const char *utf8 = [(NSString *)tagObj UTF8String];
+            if (!utf8 || strlen(utf8) == 0u) continue;
+            hb_tag_t tag = hb_tag_from_string(utf8, (int)strlen(utf8));
+            if (tag == HB_TAG_NONE) continue;
+            uint32_t val = [valObj isKindOfClass:[NSNumber class]] ? [(NSNumber *)valObj unsignedIntValue] : 1u;
+            outFeats[nf].tag = tag;
+            outFeats[nf].value = val;
+            outFeats[nf].start = HB_FEATURE_GLOBAL_START;
+            outFeats[nf].end = HB_FEATURE_GLOBAL_END;
+            nf++;
+        }
+    }
+    return nf;
+}
+
 static BOOL kct_string_has_kana(NSString *s)
 {
     NSUInteger n = s.length;
@@ -202,6 +436,7 @@ static KidoCTRun *kct_shape_subrun(NSString *fullStr,
                                    NSRange subRange,
                                    KidoCTFont *font,
                                    NSDictionary *attrs,
+                                   int forcedEmbeddingLevel,
                                    CGFloat *ioPenX,
                                    BOOL hasColor,
                                    const float colorRGBA[4])
@@ -221,9 +456,16 @@ static KidoCTRun *kct_shape_subrun(NSString *fullStr,
     hb_buffer_t *buf = hb_buffer_create();
     hb_buffer_add_utf16(buf, u16, (int)subRange.length, 0u, (int)subRange.length);
     hb_buffer_guess_segment_properties(buf);
-    hb_shape(font->_hbFont, buf, NULL, 0u);
+    if (forcedEmbeddingLevel >= 0) {
+        hb_buffer_set_direction(buf, (forcedEmbeddingLevel & 1) ? HB_DIRECTION_RTL : HB_DIRECTION_LTR);
+    }
+
+    hb_feature_t feats[kKctMaxFeatures];
+    unsigned int nfeats = kct_collect_hb_features(font, attrs, feats);
+    hb_shape(font->_hbFont, buf, nfeats > 0u ? feats : NULL, nfeats);
     free(u16);
 
+    BOOL isRTL = (hb_buffer_get_direction(buf) == HB_DIRECTION_RTL);
     unsigned int gcount = 0u;
     const hb_glyph_info_t *infos = hb_buffer_get_glyph_infos(buf, &gcount);
     const hb_glyph_position_t *poss = hb_buffer_get_glyph_positions(buf, NULL);
@@ -242,6 +484,12 @@ static KidoCTRun *kct_shape_subrun(NSString *fullStr,
     if (hasColor)
         memcpy(run->_colorRGBA, colorRGBA, 4u * sizeof(float));
 
+    CTRunStatus status = kCTRunStatusNoStatus;
+    if (isRTL)
+        status |= kCTRunStatusRightToLeft;
+    if (!CGAffineTransformIsIdentity(font->_matrix))
+        status |= kCTRunStatusHasNonIdentityMatrix;
+
     double scale = (double)[font scaleToPoints];
     double penX = (double)(*ioPenX);
     double startPenX = penX;
@@ -257,6 +505,7 @@ static KidoCTRun *kct_shape_subrun(NSString *fullStr,
             KCT_RELEASE(run);
             return nil;
         }
+        BOOL nonMono = NO;
         for (unsigned int i = 0u; i < gcount; i++) {
             run->_glyphs[i] = (CGGlyph)infos[i].codepoint;
             double ox = (double)poss[i].x_offset * scale;
@@ -265,11 +514,20 @@ static KidoCTRun *kct_shape_subrun(NSString *fullStr,
             double ay = (double)poss[i].y_advance * scale;
             run->_positions[i] = CGPointMake(penX + ox, oy);
             run->_advances[i] = CGSizeMake(ax, ay);
-            run->_stringIndices[i] = (CFIndex)(subRange.location + infos[i].cluster);
+            CFIndex sidx = (CFIndex)(subRange.location + infos[i].cluster);
+            run->_stringIndices[i] = sidx;
+            if (i > 0u) {
+                CFIndex prev = run->_stringIndices[i - 1u];
+                if ((!isRTL && sidx < prev) || (isRTL && sidx > prev))
+                    nonMono = YES;
+            }
             penX += ax;
         }
+        if (nonMono)
+            status |= kCTRunStatusNonMonotonic;
     }
 
+    run->_status = status;
     run->_width = (CGFloat)(penX - startPenX);
     *ioPenX = (CGFloat)penX;
     hb_buffer_destroy(buf);
@@ -290,6 +548,12 @@ CFDictionaryRef CTRunGetAttributes(CTRunRef run)
 {
     KidoCTRun *r = KCT_BRIDGE(KidoCTRun *, run);
     return r ? KCT_BRIDGE(CFDictionaryRef, r->_attributes) : NULL;
+}
+
+CTRunStatus CTRunGetStatus(CTRunRef run)
+{
+    KidoCTRun *r = KCT_BRIDGE(KidoCTRun *, run);
+    return r ? r->_status : kCTRunStatusNoStatus;
 }
 
 CFRange CTRunGetStringRange(CTRunRef run)
@@ -409,11 +673,13 @@ void CTRunDraw(CTRunRef run, CGContextRef context, CFRange range)
                              (size_t)range.length, rgba);
 }
 
-/* --- Public CTLine C ABI --- */
+/* --- Public CTLine & CTTypesetter C ABI --- */
 
 CFTypeID CTLineGetTypeID(void) { return kKctTypeLine; }
 
-CTLineRef CTLineCreateWithAttributedString(CFAttributedStringRef attrString)
+CTLineRef KidoCTLineCreateWithRangeAndLevel(CFAttributedStringRef attrString,
+                                            CFRange range,
+                                            int forcedEmbeddingLevel)
 {
     KidoCTLine *line = [[KidoCTLine alloc] init];
     NSMutableArray *runs = [NSMutableArray array];
@@ -422,23 +688,31 @@ CTLineRef CTLineCreateWithAttributedString(CFAttributedStringRef attrString)
         NSAttributedString *nsAttr = KCT_BRIDGE(NSAttributedString *, attrString);
         NSString *str = [nsAttr string];
         NSUInteger totalLen = str.length;
-        line->_stringRange = CFRangeMake(0, (CFIndex)totalLen);
+        NSUInteger startLoc = (range.location >= 0 && (NSUInteger)range.location <= totalLen)
+                                  ? (NSUInteger)range.location
+                                  : totalLen;
+        NSUInteger sliceLen = (range.length > 0 && (NSUInteger)range.length <= totalLen - startLoc)
+                                  ? (NSUInteger)range.length
+                                  : (totalLen - startLoc);
+        NSUInteger endLoc = startLoc + sliceLen;
+        line->_stringRange = CFRangeMake((CFIndex)startLoc, (CFIndex)sliceLen);
 
-        BOOL preferJP = kct_string_has_kana(str);
+        NSString *sliceStr = (sliceLen > 0u) ? [str substringWithRange:NSMakeRange(startLoc, sliceLen)] : @"";
+        BOOL preferJP = kct_string_has_kana(sliceStr);
         CGFloat penX = 0.0;
-        NSUInteger idx = 0u;
+        NSUInteger idx = startLoc;
 
-        while (idx < totalLen) {
+        while (idx < endLoc) {
             NSRange effRange = NSMakeRange(0, 0);
             NSDictionary *attrs = [nsAttr attributesAtIndex:idx effectiveRange:&effRange];
             NSUInteger segEnd = effRange.location + effRange.length;
-            if (segEnd <= idx) segEnd = totalLen;
+            if (segEnd <= idx) segEnd = endLoc;
+            if (segEnd > endLoc) segEnd = endLoc;
 
             KidoCTFont *baseFont = kct_extract_font(attrs);
             float colorRGBA[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
             BOOL hasColor = kct_extract_color(attrs, colorRGBA);
 
-            /* Sub-itemize by actual HarfBuzz glyph coverage (EN + ZH + JA seamlessly). */
             NSUInteger subStart = idx;
             KidoCTFont *curFont = nil;
             NSUInteger pos = idx;
@@ -461,14 +735,15 @@ CTLineRef CTLineCreateWithAttributedString(CFAttributedStringRef attrString)
                                  curFont->_weightBucket == resolved->_weightBucket &&
                                  fabs(curFont->_size - resolved->_size) < 1e-3);
                 if (!curFont) {
-                    curFont = resolved; /* takes +1 */
+                    curFont = resolved;
                     subStart = cpStart;
                 } else if (!sameFont) {
                     KidoCTRun *r = kct_shape_subrun(str, NSMakeRange(subStart, cpStart - subStart),
-                                                    curFont, attrs, &penX, hasColor, colorRGBA);
+                                                    curFont, attrs, forcedEmbeddingLevel,
+                                                    &penX, hasColor, colorRGBA);
                     if (r) [runs addObject:r];
                     KCT_RELEASE(curFont);
-                    curFont = resolved; /* takes +1 */
+                    curFont = resolved;
                     subStart = cpStart;
                 } else {
                     KCT_RELEASE(resolved);
@@ -477,7 +752,8 @@ CTLineRef CTLineCreateWithAttributedString(CFAttributedStringRef attrString)
 
             if (curFont && segEnd > subStart) {
                 KidoCTRun *r = kct_shape_subrun(str, NSMakeRange(subStart, segEnd - subStart),
-                                                curFont, attrs, &penX, hasColor, colorRGBA);
+                                                curFont, attrs, forcedEmbeddingLevel,
+                                                &penX, hasColor, colorRGBA);
                 if (r) [runs addObject:r];
             }
             KCT_RELEASE(curFont);
@@ -502,6 +778,11 @@ CTLineRef CTLineCreateWithAttributedString(CFAttributedStringRef attrString)
     line->_leading = maxLead;
 
     return (CTLineRef)KCT_BRIDGE_RETAIN(line);
+}
+
+CTLineRef CTLineCreateWithAttributedString(CFAttributedStringRef attrString)
+{
+    return KidoCTLineCreateWithRangeAndLevel(attrString, CFRangeMake(0, 0), -1);
 }
 
 CFIndex CTLineGetGlyphCount(CTLineRef line)
@@ -593,13 +874,13 @@ void CTLineDraw(CTLineRef line, CGContextRef context)
     float fillRGBA[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
     KidoCGContextGetFillRGBA(context, fillRGBA);
     float ctxAlpha = (float)KidoCGContextGetAlpha(context);
-    fillRGBA[3] *= ctxAlpha;
 
     /* Primary GPU Path: route to HarfBuzz 15+ hb-gpu Slug Metal MSL when attached! */
     id sinkObj = KidoCGContextGetMetalTextSink(context);
     if (sinkObj && [sinkObj isKindOfClass:[KidoCTMetalSlugSink class]]) {
         KidoCTMetalSlugSink *sink = (KidoCTMetalSlugSink *)sinkObj;
         if (sink.renderer) {
+            float slugRGBA[4] = { fillRGBA[0], fillRGBA[1], fillRGBA[2], fillRGBA[3] * ctxAlpha };
             CGAffineTransform ctm = CGContextGetCTM(context);
             CGPoint textPos = CGContextGetTextPosition(context);
             CGPoint devPt = CGPointApplyAffineTransform(textPos, ctm);
@@ -613,7 +894,7 @@ void CTLineDraw(CTLineRef line, CGContextRef context)
                                originX:(float)devPt.x
                                originY:devY
                                  scale:scale
-                                  rgba:fillRGBA
+                                  rgba:slugRGBA
                               clipRect:devClip];
             return;
         }
@@ -623,15 +904,45 @@ void CTLineDraw(CTLineRef line, CGContextRef context)
     for (KidoCTRun *r in l->_runs) {
         if (r->_glyphCount <= 0) continue;
         float rgba[4];
-        if (r->_hasColor) {
-            rgba[0] = r->_colorRGBA[0];
-            rgba[1] = r->_colorRGBA[1];
-            rgba[2] = r->_colorRGBA[2];
-            rgba[3] = r->_colorRGBA[3] * ctxAlpha;
-        } else {
+        if (r->_hasColor)
+            memcpy(rgba, r->_colorRGBA, sizeof(rgba));
+        else
             memcpy(rgba, fillRGBA, sizeof(rgba));
-        }
         KidoCTRasterizeGlyphsCPU(context, r->_font, r->_glyphs, r->_positions,
                                  (size_t)r->_glyphCount, rgba);
     }
+}
+
+/* --- CTTypesetter --- */
+
+CFTypeID CTTypesetterGetTypeID(void) { return kKctTypeTypesetter; }
+
+CTTypesetterRef CTTypesetterCreateWithAttributedStringAndOptions(CFAttributedStringRef string,
+                                                                 CFDictionaryRef options)
+{
+    if (!string) return NULL;
+    KidoCTTypesetter *ts = [[KidoCTTypesetter alloc] init];
+    ts.attrString = KCT_BRIDGE(NSAttributedString *, string);
+    ts.forcedEmbeddingLevel = -1;
+    if (options) {
+        NSDictionary *opt = KCT_BRIDGE(NSDictionary *, options);
+        id lvl = opt[KCT_BRIDGE(NSString *, kCTTypesetterOptionForcedEmbeddingLevel)];
+        if ([lvl isKindOfClass:[NSNumber class]])
+            ts.forcedEmbeddingLevel = [(NSNumber *)lvl intValue];
+    }
+    return (CTTypesetterRef)KCT_BRIDGE_RETAIN(ts);
+}
+
+CTTypesetterRef CTTypesetterCreateWithAttributedString(CFAttributedStringRef string)
+{
+    return CTTypesetterCreateWithAttributedStringAndOptions(string, NULL);
+}
+
+CTLineRef CTTypesetterCreateLine(CTTypesetterRef typesetter, CFRange stringRange)
+{
+    KidoCTTypesetter *ts = KCT_BRIDGE(KidoCTTypesetter *, typesetter);
+    if (!ts || !ts.attrString) return NULL;
+    return KidoCTLineCreateWithRangeAndLevel(KCT_BRIDGE(CFAttributedStringRef, ts.attrString),
+                                             stringRange,
+                                             ts.forcedEmbeddingLevel);
 }

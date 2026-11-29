@@ -27,6 +27,7 @@ extern "C" {
 KAK_EXPORT extern NSAttributedStringKey const NSFontAttributeName;
 KAK_EXPORT extern NSAttributedStringKey const NSForegroundColorAttributeName;
 KAK_EXPORT extern NSAttributedStringKey const NSBackgroundColorAttributeName;
+KAK_EXPORT extern NSAttributedStringKey const NSParagraphStyleAttributeName;
 KAK_EXPORT extern NSString *const NSPasteboardTypeString;
 KAK_EXPORT extern NSString *const NSAppearanceNameAqua;
 KAK_EXPORT extern NSString *const NSAppearanceNameDarkAqua;
@@ -1025,6 +1026,243 @@ KAK_EXPORT
 - (void)sendEvent:(NSEvent *)event;
 - (void)updateWindows;
 - (void)postEvent:(NSEvent *)event atStart:(BOOL)flag;
+@end
+
+/* --- Catalyst Typography & Toolbar Compatibility (KidoAKCatalystCompat.m) --- */
+
+typedef NS_ENUM(NSUInteger, NSLineBreakMode) {
+    NSLineBreakByWordWrapping     = 0,
+    NSLineBreakByCharWrapping     = 1,
+    NSLineBreakByClipping         = 2,
+    NSLineBreakByTruncatingHead   = 3,
+    NSLineBreakByTruncatingTail   = 4,
+    NSLineBreakByTruncatingMiddle = 5,
+};
+
+typedef NS_ENUM(NSInteger, NSWritingDirection) {
+    NSWritingDirectionNatural     = -1,
+    NSWritingDirectionLeftToRight = 0,
+    NSWritingDirectionRightToLeft = 1,
+};
+
+KAK_EXPORT
+@interface NSParagraphStyle : NSObject <NSCopying, NSMutableCopying, NSCoding>
+@property (nonatomic, readonly) NSTextAlignment alignment;
+@property (nonatomic, readonly) NSLineBreakMode lineBreakMode;
+@property (nonatomic, readonly) CGFloat lineSpacing;
+@property (nonatomic, readonly) CGFloat paragraphSpacing;
+@property (nonatomic, readonly) CGFloat paragraphSpacingBefore;
+@property (nonatomic, readonly) CGFloat firstLineHeadIndent;
+@property (nonatomic, readonly) CGFloat headIndent;
+@property (nonatomic, readonly) CGFloat tailIndent;
+@property (nonatomic, readonly) CGFloat minimumLineHeight;
+@property (nonatomic, readonly) CGFloat maximumLineHeight;
+@property (nonatomic, readonly) CGFloat lineHeightMultiple;
+@property (nonatomic, readonly) CGFloat defaultTabInterval;
+@property (nonatomic, readonly) float hyphenationFactor;
+@property (nonatomic, readonly) NSWritingDirection baseWritingDirection;
+@property (nonatomic, readonly, copy) NSArray *tabStops;
++ (NSParagraphStyle *)defaultParagraphStyle;
+@end
+
+KAK_EXPORT
+@interface NSMutableParagraphStyle : NSParagraphStyle
+@property (nonatomic) NSTextAlignment alignment;
+@property (nonatomic) NSLineBreakMode lineBreakMode;
+@property (nonatomic) CGFloat lineSpacing;
+@property (nonatomic) CGFloat paragraphSpacing;
+@property (nonatomic) CGFloat paragraphSpacingBefore;
+@property (nonatomic) CGFloat firstLineHeadIndent;
+@property (nonatomic) CGFloat headIndent;
+@property (nonatomic) CGFloat tailIndent;
+@property (nonatomic) CGFloat minimumLineHeight;
+@property (nonatomic) CGFloat maximumLineHeight;
+@property (nonatomic) CGFloat lineHeightMultiple;
+@property (nonatomic) CGFloat defaultTabInterval;
+@property (nonatomic) float hyphenationFactor;
+@property (nonatomic) NSWritingDirection baseWritingDirection;
+@property (nonatomic, copy) NSArray *tabStops;
+- (void)setParagraphStyle:(NSParagraphStyle *)obj;
+@end
+
+typedef NSString *NSToolbarIdentifier;
+typedef NSString *NSToolbarItemIdentifier;
+
+typedef NS_ENUM(NSUInteger, NSToolbarDisplayMode) {
+    NSToolbarDisplayModeDefault      = 0,
+    NSToolbarDisplayModeIconAndLabel = 1,
+    NSToolbarDisplayModeIconOnly     = 2,
+    NSToolbarDisplayModeLabelOnly    = 3,
+};
+
+typedef NS_ENUM(NSUInteger, NSToolbarSizeMode) {
+    NSToolbarSizeModeDefault = 0,
+    NSToolbarSizeModeRegular = 1,
+    NSToolbarSizeModeSmall   = 2,
+};
+
+@class NSToolbar, NSToolbarItem;
+
+@protocol NSToolbarDelegate <NSObject>
+@optional
+- (NSToolbarItem *)toolbar:(NSToolbar *)toolbar
+     itemForItemIdentifier:(NSToolbarItemIdentifier)itemIdentifier
+ willBeInsertedIntoToolbar:(BOOL)flag;
+- (NSArray *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar;
+- (NSArray *)toolbarAllowedItemIdentifiers:(NSToolbar *)toolbar;
+@end
+
+KAK_EXPORT
+@interface NSToolbarItem : NSObject <NSCopying>
+@property (nonatomic, readonly, copy) NSToolbarItemIdentifier itemIdentifier;
+@property (nonatomic, readonly, assign) NSToolbar *toolbar;
+@property (nonatomic, copy) NSString *label;
+@property (nonatomic, copy) NSString *paletteLabel;
+@property (nonatomic, copy) NSString *title;
+@property (nonatomic, copy) NSString *toolTip;
+@property (nonatomic, retain) id image;
+@property (nonatomic, retain) NSView *view;
+@property (nonatomic) NSSize minSize;
+@property (nonatomic) NSSize maxSize;
+@property (nonatomic) NSInteger visibilityPriority;
+@property (nonatomic) NSInteger tag;
+@property (nonatomic, assign) id target;
+@property (nonatomic) SEL action;
+@property (nonatomic, getter=isEnabled) BOOL enabled;
+@property (nonatomic) BOOL autovalidates;
+@property (nonatomic, getter=isNavigational) BOOL navigational;
+@property (nonatomic, getter=isBordered) BOOL bordered;
+@property (nonatomic, retain) NSMenuItem *menuFormRepresentation;
+- (instancetype)initWithItemIdentifier:(NSToolbarItemIdentifier)itemIdentifier;
+- (void)validate;
+@end
+
+KAK_EXPORT
+@interface NSToolbar : NSObject
+@property (nonatomic, readonly, copy) NSToolbarIdentifier identifier;
+@property (nonatomic) NSToolbarDisplayMode displayMode;
+@property (nonatomic) NSToolbarSizeMode sizeMode;
+@property (nonatomic) BOOL showsBaselineSeparator;
+@property (nonatomic) BOOL allowsUserCustomization;
+@property (nonatomic) BOOL allowsExtensionItems;
+@property (nonatomic) BOOL autosavesConfiguration;
+@property (nonatomic, getter=isVisible) BOOL visible;
+@property (nonatomic, copy) NSToolbarItemIdentifier centeredItemIdentifier;
+@property (nonatomic, copy) NSToolbarItemIdentifier selectedItemIdentifier;
+@property (nonatomic, assign) id<NSToolbarDelegate> delegate;
+@property (nonatomic, readonly, copy) NSArray *items;
+@property (nonatomic, readonly, copy) NSArray *visibleItems;
+- (instancetype)initWithIdentifier:(NSToolbarIdentifier)identifier;
+- (void)insertItemWithItemIdentifier:(NSToolbarItemIdentifier)itemIdentifier atIndex:(NSInteger)index;
+- (void)removeItemAtIndex:(NSInteger)index;
+- (void)validateVisibleItems;
+- (NSDictionary *)configurationDictionary;
+- (void)setConfigurationFromDictionary:(NSDictionary *)configDict;
+@end
+
+typedef CGFloat UIFontWeight;
+KAK_EXPORT extern const UIFontWeight UIFontWeightUltraLight;
+KAK_EXPORT extern const UIFontWeight UIFontWeightThin;
+KAK_EXPORT extern const UIFontWeight UIFontWeightLight;
+KAK_EXPORT extern const UIFontWeight UIFontWeightRegular;
+KAK_EXPORT extern const UIFontWeight UIFontWeightMedium;
+KAK_EXPORT extern const UIFontWeight UIFontWeightSemibold;
+KAK_EXPORT extern const UIFontWeight UIFontWeightBold;
+KAK_EXPORT extern const UIFontWeight UIFontWeightHeavy;
+KAK_EXPORT extern const UIFontWeight UIFontWeightBlack;
+
+typedef NS_OPTIONS(uint32_t, UIFontDescriptorSymbolicTraits) {
+    UIFontDescriptorTraitItalic       = (1u << 0),
+    UIFontDescriptorTraitBold         = (1u << 1),
+    UIFontDescriptorTraitExpanded     = (1u << 5),
+    UIFontDescriptorTraitCondensed    = (1u << 6),
+    UIFontDescriptorTraitMonoSpace    = (1u << 10),
+    UIFontDescriptorTraitVertical     = (1u << 11),
+    UIFontDescriptorTraitUIOptimized  = (1u << 12),
+    UIFontDescriptorTraitTightLeading = (1u << 15),
+    UIFontDescriptorTraitLooseLeading = (1u << 16),
+    UIFontDescriptorClassMask         = 0xF0000000u,
+};
+
+typedef NSString *UIFontDescriptorAttributeName;
+typedef NSString *UIFontDescriptorTraitKey;
+typedef NSString *UIFontDescriptorSystemDesign;
+typedef NSString *UIFontTextStyle;
+
+KAK_EXPORT extern UIFontDescriptorAttributeName const UIFontDescriptorFamilyAttribute;
+KAK_EXPORT extern UIFontDescriptorAttributeName const UIFontDescriptorNameAttribute;
+KAK_EXPORT extern UIFontDescriptorAttributeName const UIFontDescriptorFaceAttribute;
+KAK_EXPORT extern UIFontDescriptorAttributeName const UIFontDescriptorSizeAttribute;
+KAK_EXPORT extern UIFontDescriptorAttributeName const UIFontDescriptorTraitsAttribute;
+KAK_EXPORT extern UIFontDescriptorAttributeName const UIFontDescriptorFeatureSettingsAttribute;
+
+KAK_EXPORT extern UIFontDescriptorTraitKey const UIFontSymbolicTrait;
+KAK_EXPORT extern UIFontDescriptorTraitKey const UIFontWeightTrait;
+KAK_EXPORT extern UIFontDescriptorTraitKey const UIFontWidthTrait;
+KAK_EXPORT extern UIFontDescriptorTraitKey const UIFontSlantTrait;
+
+KAK_EXPORT extern UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignDefault;
+KAK_EXPORT extern UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignRounded;
+KAK_EXPORT extern UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignSerif;
+KAK_EXPORT extern UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced;
+
+KAK_EXPORT
+@interface UIFontDescriptor : NSObject <NSCopying, NSSecureCoding>
+@property (nonatomic, readonly, copy) NSString *postscriptName;
+@property (nonatomic, readonly) CGFloat pointSize;
+@property (nonatomic, readonly) CGAffineTransform matrix;
+@property (nonatomic, readonly) UIFontDescriptorSymbolicTraits symbolicTraits;
+@property (nonatomic, readonly, copy) NSDictionary *fontAttributes;
++ (UIFontDescriptor *)fontDescriptorWithFontAttributes:(NSDictionary *)attributes;
++ (UIFontDescriptor *)fontDescriptorWithName:(NSString *)fontName size:(CGFloat)size;
++ (UIFontDescriptor *)fontDescriptorWithName:(NSString *)fontName matrix:(CGAffineTransform)matrix;
++ (UIFontDescriptor *)preferredFontDescriptorWithTextStyle:(UIFontTextStyle)style;
++ (UIFontDescriptor *)preferredFontDescriptorWithTextStyle:(UIFontTextStyle)style
+                             compatibleWithTraitCollection:(id)traitCollection;
+- (instancetype)initWithFontAttributes:(NSDictionary *)attributes;
+- (id)objectForKey:(UIFontDescriptorAttributeName)anAttribute;
+- (UIFontDescriptor *)fontDescriptorByAddingAttributes:(NSDictionary *)attributes;
+- (UIFontDescriptor *)fontDescriptorWithSymbolicTraits:(UIFontDescriptorSymbolicTraits)symbolicTraits;
+- (UIFontDescriptor *)fontDescriptorWithSize:(CGFloat)newPointSize;
+- (UIFontDescriptor *)fontDescriptorWithMatrix:(CGAffineTransform)matrix;
+- (UIFontDescriptor *)fontDescriptorWithFace:(NSString *)newFace;
+- (UIFontDescriptor *)fontDescriptorWithFamily:(NSString *)newFamily;
+- (UIFontDescriptor *)fontDescriptorWithDesign:(UIFontDescriptorSystemDesign)design;
+- (NSArray *)matchingFontDescriptorsWithMandatoryKeys:(NSSet *)mandatoryKeys;
+- (CTFontDescriptorRef)kidoCTFontDescriptorRef;
+@end
+
+KAK_EXPORT
+@interface UIFont : NSObject <NSCopying, NSSecureCoding>
+@property (nonatomic, readonly, copy) NSString *familyName;
+@property (nonatomic, readonly, copy) NSString *fontName;
+@property (nonatomic, readonly) CGFloat pointSize;
+@property (nonatomic, readonly) CGFloat ascender;
+@property (nonatomic, readonly) CGFloat descender;
+@property (nonatomic, readonly) CGFloat capHeight;
+@property (nonatomic, readonly) CGFloat xHeight;
+@property (nonatomic, readonly) CGFloat lineHeight;
+@property (nonatomic, readonly) CGFloat leading;
+@property (nonatomic, readonly) UIFontDescriptor *fontDescriptor;
++ (UIFont *)systemFontOfSize:(CGFloat)fontSize;
++ (UIFont *)systemFontOfSize:(CGFloat)fontSize weight:(UIFontWeight)weight;
++ (UIFont *)boldSystemFontOfSize:(CGFloat)fontSize;
++ (UIFont *)italicSystemFontOfSize:(CGFloat)fontSize;
++ (UIFont *)monospacedSystemFontOfSize:(CGFloat)fontSize weight:(UIFontWeight)weight;
++ (UIFont *)monospacedDigitSystemFontOfSize:(CGFloat)fontSize weight:(UIFontWeight)weight;
++ (UIFont *)preferredFontForTextStyle:(UIFontTextStyle)style;
++ (UIFont *)preferredFontForTextStyle:(UIFontTextStyle)style
+        compatibleWithTraitCollection:(id)traitCollection;
++ (UIFont *)fontWithName:(NSString *)fontName size:(CGFloat)fontSize;
++ (UIFont *)fontWithDescriptor:(UIFontDescriptor *)descriptor size:(CGFloat)pointSize;
++ (NSArray *)familyNames;
++ (NSArray *)fontNamesForFamilyName:(NSString *)familyName;
++ (CGFloat)labelFontSize;
++ (CGFloat)buttonFontSize;
++ (CGFloat)smallSystemFontSize;
++ (CGFloat)systemFontSize;
+- (UIFont *)fontWithSize:(CGFloat)fontSize;
+- (CTFontRef)kidoCTFontRef;
 @end
 
 #ifdef __cplusplus

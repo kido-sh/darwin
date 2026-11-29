@@ -15,11 +15,14 @@ enum {
     kKcgTypeImage        = 0x4B434704u,
     kKcgTypePath         = 0x4B434705u,
     kKcgTypeFont         = 0x4B434706u,
+    kKcgTypeEvent        = 0x4B434708u,
     kKcgInitPathCap      = 32u,
     kKcgMaxDim           = 16384u,
     kKcgMaxPathOps       = 1048576u,
     kKcgMaxArcSteps      = 256,
 };
+
+extern uint64_t KidoSkyLightGetCurrentModifierFlags(void);
 
 static inline bool kcg_rect_finite_core(CGRect r)
 {
@@ -65,14 +68,14 @@ bool CGRectIsEmpty(CGRect rect)
     return CGRectIsNull(rect) || rect.size.width == 0.0 || rect.size.height == 0.0;
 }
 
-CGFloat CGRectGetMinX(CGRect rect) { CGRect s = CGRectStandardize(rect); return s.origin.x; }
-CGFloat CGRectGetMidX(CGRect rect) { CGRect s = CGRectStandardize(rect); return s.origin.x + s.size.width * 0.5; }
-CGFloat CGRectGetMaxX(CGRect rect) { CGRect s = CGRectStandardize(rect); return s.origin.x + s.size.width; }
-CGFloat CGRectGetMinY(CGRect rect) { CGRect s = CGRectStandardize(rect); return s.origin.y; }
-CGFloat CGRectGetMidY(CGRect rect) { CGRect s = CGRectStandardize(rect); return s.origin.y + s.size.height * 0.5; }
-CGFloat CGRectGetMaxY(CGRect rect) { CGRect s = CGRectStandardize(rect); return s.origin.y + s.size.height; }
-CGFloat CGRectGetWidth(CGRect rect) { return fabs(rect.size.width); }
-CGFloat CGRectGetHeight(CGRect rect) { return fabs(rect.size.height); }
+CGFloat CGRectGetMinX(CGRect rect) { if (CGRectIsNull(rect)) return INFINITY; CGRect s = CGRectStandardize(rect); return s.origin.x; }
+CGFloat CGRectGetMidX(CGRect rect) { if (CGRectIsNull(rect)) return INFINITY; CGRect s = CGRectStandardize(rect); return s.origin.x + s.size.width * 0.5; }
+CGFloat CGRectGetMaxX(CGRect rect) { if (CGRectIsNull(rect)) return INFINITY; CGRect s = CGRectStandardize(rect); return s.origin.x + s.size.width; }
+CGFloat CGRectGetMinY(CGRect rect) { if (CGRectIsNull(rect)) return INFINITY; CGRect s = CGRectStandardize(rect); return s.origin.y; }
+CGFloat CGRectGetMidY(CGRect rect) { if (CGRectIsNull(rect)) return INFINITY; CGRect s = CGRectStandardize(rect); return s.origin.y + s.size.height * 0.5; }
+CGFloat CGRectGetMaxY(CGRect rect) { if (CGRectIsNull(rect)) return INFINITY; CGRect s = CGRectStandardize(rect); return s.origin.y + s.size.height; }
+CGFloat CGRectGetWidth(CGRect rect) { return CGRectIsNull(rect) ? 0.0 : fabs(rect.size.width); }
+CGFloat CGRectGetHeight(CGRect rect) { return CGRectIsNull(rect) ? 0.0 : fabs(rect.size.height); }
 
 bool CGPointEqualToPoint(CGPoint a, CGPoint b) { return a.x == b.x && a.y == b.y; }
 bool CGSizeEqualToSize(CGSize a, CGSize b) { return a.width == b.width && a.height == b.height; }
@@ -284,8 +287,13 @@ CGRect CGRectApplyAffineTransform(CGRect rect, CGAffineTransform t)
 /* --- ColorSpace --- */
 
 const CFStringRef kCGColorSpaceGenericGray = CFSTR("kCGColorSpaceGenericGray");
+const CFStringRef kCGColorSpaceGenericGrayGamma2_2 = CFSTR("kCGColorSpaceGenericGrayGamma2_2");
+const CFStringRef kCGColorSpaceLinearGray = CFSTR("kCGColorSpaceLinearGray");
+const CFStringRef kCGColorSpaceExtendedGray = CFSTR("kCGColorSpaceExtendedGray");
+const CFStringRef kCGColorSpaceExtendedLinearGray = CFSTR("kCGColorSpaceExtendedLinearGray");
 const CFStringRef kCGColorSpaceGenericRGB = CFSTR("kCGColorSpaceGenericRGB");
 const CFStringRef kCGColorSpaceSRGB = CFSTR("kCGColorSpaceSRGB");
+const CFStringRef kCGColorSpaceLinearSRGB = CFSTR("kCGColorSpaceLinearSRGB");
 const CFStringRef kCGColorSpaceDisplayP3 = CFSTR("kCGColorSpaceDisplayP3");
 const CFStringRef kCGColorSpaceExtendedSRGB = CFSTR("kCGColorSpaceExtendedSRGB");
 const CFStringRef kCGColorSpaceExtendedLinearSRGB = CFSTR("kCGColorSpaceExtendedLinearSRGB");
@@ -319,14 +327,25 @@ CGColorSpaceRef CGColorSpaceCreateDeviceRGB(void)
     return (CGColorSpaceRef)KCG_BRIDGE_RETAIN(cs);
 }
 
+static BOOL kcg_name_is_monochrome(NSString *ns)
+{
+    if (!ns) return NO;
+    return [ns isEqualToString:@"kCGColorSpaceGenericGray"] ||
+           [ns isEqualToString:@"kCGColorSpaceGenericGrayGamma2_2"] ||
+           [ns isEqualToString:@"kCGColorSpaceLinearGray"] ||
+           [ns isEqualToString:@"kCGColorSpaceExtendedGray"] ||
+           [ns isEqualToString:@"kCGColorSpaceExtendedLinearGray"] ||
+           [ns rangeOfString:@"Gray" options:NSCaseInsensitiveSearch].location != NSNotFound;
+}
+
 CGColorSpaceRef CGColorSpaceCreateWithName(CFStringRef name)
 {
     if (!name)
-        return CGColorSpaceCreateDeviceRGB();
+        return NULL;
     NSString *ns = KCG_BRIDGE(NSString *, name);
     KidoCGColorSpace *cs = [[KidoCGColorSpace alloc] init];
     cs.name = ns;
-    if ([ns isEqualToString:@"kCGColorSpaceGenericGray"]) {
+    if (kcg_name_is_monochrome(ns)) {
         cs.model = kCGColorSpaceModelMonochrome;
         cs.numComponents = 1u;
     } else {
@@ -365,6 +384,15 @@ CFStringRef CGColorSpaceGetName(CGColorSpaceRef space)
 {
     KidoCGColorSpace *cs = KCG_BRIDGE(KidoCGColorSpace *, space);
     return cs ? KCG_BRIDGE(CFStringRef, cs.name) : NULL;
+}
+
+CFPropertyListRef CGColorSpaceCopyPropertyList(CGColorSpaceRef space)
+{
+    KidoCGColorSpace *cs = KCG_BRIDGE(KidoCGColorSpace *, space);
+    if (!cs || cs.name.length == 0u)
+        return NULL;
+    return (CFPropertyListRef)CFStringCreateCopy(kCFAllocatorDefault,
+                                                 KCG_BRIDGE(CFStringRef, cs.name));
 }
 
 /* --- Color --- */
@@ -611,9 +639,10 @@ CGImageRef CGImageCreate(size_t width,
     if (width == 0u || height == 0u || width > kKcgMaxDim || height > kKcgMaxDim ||
         bitsPerComponent != 8u || !provider)
         return NULL;
+    size_t bppBytes = (bitsPerPixel == 8u) ? 1u : 4u;
     size_t minRow = 0u;
     size_t totalBytes = 0u;
-    if (__builtin_mul_overflow(width, (size_t)4u, &minRow) ||
+    if (__builtin_mul_overflow(width, bppBytes, &minRow) ||
         bytesPerRow < minRow ||
         __builtin_mul_overflow(height, bytesPerRow, &totalBytes))
         return NULL;
@@ -882,6 +911,117 @@ CGRect CGPathGetBoundingBox(CGPathRef path)
     if (minX > maxX || minY > maxY)
         return CGRectNull;
     return CGRectMake(minX, minY, maxX - minX, maxY - minY);
+}
+
+static inline void kcg_bbox_include(double v, double *ioMin, double *ioMax)
+{
+    if (!isfinite(v)) return;
+    if (v < *ioMin) *ioMin = v;
+    if (v > *ioMax) *ioMax = v;
+}
+
+static void kcg_bbox_quad_1d(double p0, double p1, double p2, double *ioMin, double *ioMax)
+{
+    kcg_bbox_include(p0, ioMin, ioMax);
+    kcg_bbox_include(p2, ioMin, ioMax);
+    double denom = p0 - 2.0 * p1 + p2;
+    if (fabs(denom) > 1e-12) {
+        double t = (p0 - p1) / denom;
+        if (t > 0.0 && t < 1.0) {
+            double mt = 1.0 - t;
+            kcg_bbox_include(mt * mt * p0 + 2.0 * mt * t * p1 + t * t * p2, ioMin, ioMax);
+        }
+    }
+}
+
+static void kcg_bbox_cubic_1d(double p0, double p1, double p2, double p3, double *ioMin, double *ioMax)
+{
+    kcg_bbox_include(p0, ioMin, ioMax);
+    kcg_bbox_include(p3, ioMin, ioMax);
+    double a = 3.0 * (-p0 + 3.0 * p1 - 3.0 * p2 + p3);
+    double b = 6.0 * (p0 - 2.0 * p1 + p2);
+    double c = 3.0 * (p1 - p0);
+    double roots[2];
+    int nroots = 0;
+    if (fabs(a) < 1e-12) {
+        if (fabs(b) > 1e-12)
+            roots[nroots++] = -c / b;
+    } else {
+        double disc = b * b - 4.0 * a * c;
+        if (disc >= 0.0) {
+            double s = sqrt(disc);
+            roots[nroots++] = (-b - s) / (2.0 * a);
+            if (s > 0.0)
+                roots[nroots++] = (-b + s) / (2.0 * a);
+        }
+    }
+    for (int i = 0; i < nroots; i++) {
+        double t = roots[i];
+        if (t > 0.0 && t < 1.0) {
+            double mt = 1.0 - t;
+            double v = mt * mt * mt * p0 +
+                       3.0 * mt * mt * t * p1 +
+                       3.0 * mt * t * t * p2 +
+                       t * t * t * p3;
+            kcg_bbox_include(v, ioMin, ioMax);
+        }
+    }
+}
+
+CGRect CGPathGetPathBoundingBox(CGPathRef path)
+{
+    KidoCGPath *p = KCG_BRIDGE(KidoCGPath *, path);
+    if (!p || p->_count == 0u)
+        return CGRectNull;
+    double minX = INFINITY, minY = INFINITY;
+    double maxX = -INFINITY, maxY = -INFINITY;
+    CGPoint cur = CGPointZero;
+    CGPoint subStart = CGPointZero;
+    BOOL hasCur = NO;
+
+    for (size_t i = 0; i < p->_count; i++) {
+        const kcg_path_op_t *op = &p->_ops[i];
+        switch (op->type) {
+        case kCGPathElementMoveToPoint:
+            cur = subStart = op->pts[0];
+            hasCur = YES;
+            kcg_bbox_include(cur.x, &minX, &maxX);
+            kcg_bbox_include(cur.y, &minY, &maxY);
+            break;
+        case kCGPathElementAddLineToPoint:
+            if (hasCur) {
+                kcg_bbox_include(cur.x, &minX, &maxX);
+                kcg_bbox_include(cur.y, &minY, &maxY);
+            }
+            cur = op->pts[0];
+            hasCur = YES;
+            kcg_bbox_include(cur.x, &minX, &maxX);
+            kcg_bbox_include(cur.y, &minY, &maxY);
+            break;
+        case kCGPathElementAddQuadCurveToPoint: {
+            CGPoint p0 = hasCur ? cur : CGPointZero;
+            kcg_bbox_quad_1d(p0.x, op->pts[0].x, op->pts[1].x, &minX, &maxX);
+            kcg_bbox_quad_1d(p0.y, op->pts[0].y, op->pts[1].y, &minY, &maxY);
+            cur = op->pts[1];
+            hasCur = YES;
+            break;
+        }
+        case kCGPathElementAddCurveToPoint: {
+            CGPoint p0 = hasCur ? cur : CGPointZero;
+            kcg_bbox_cubic_1d(p0.x, op->pts[0].x, op->pts[1].x, op->pts[2].x, &minX, &maxX);
+            kcg_bbox_cubic_1d(p0.y, op->pts[0].y, op->pts[1].y, op->pts[2].y, &minY, &maxY);
+            cur = op->pts[2];
+            hasCur = YES;
+            break;
+        }
+        case kCGPathElementCloseSubpath:
+            cur = subStart;
+            break;
+        }
+    }
+    if (minX > maxX || minY > maxY)
+        return CGRectNull;
+    return CGRectMake((CGFloat)minX, (CGFloat)minY, (CGFloat)(maxX - minX), (CGFloat)(maxY - minY));
 }
 
 void CGPathApply(CGPathRef path, void *info, CGPathApplierFunction function)
@@ -1220,4 +1360,33 @@ void KidoCGFontSetMetrics(CGFontRef font,
     f.glyphCount = glyphCount;
     if (psName) f.psName = KCG_BRIDGE(NSString *, psName);
     if (fullName) f.fullName = KCG_BRIDGE(NSString *, fullName);
+}
+
+/* --- CGEvent (Thread-Safe SkyLight / Yozora Modifier State) --- */
+
+@implementation KidoCGEvent
+- (CFTypeID)_cfTypeID { return kKcgTypeEvent; }
+@end
+
+CFTypeID CGEventGetTypeID(void) { return kKcgTypeEvent; }
+
+CGEventRef CGEventCreate(CGEventSourceRef source)
+{
+    (void)source;
+    KidoCGEvent *ev = [[KidoCGEvent alloc] init];
+    if (!ev) return NULL;
+    ev->_flags = (CGEventFlags)KidoSkyLightGetCurrentModifierFlags();
+    return (CGEventRef)KCG_BRIDGE_RETAIN(ev);
+}
+
+CGEventFlags CGEventGetFlags(CGEventRef event)
+{
+    KidoCGEvent *ev = KCG_BRIDGE(KidoCGEvent *, event);
+    return ev ? ev->_flags : 0ULL;
+}
+
+void CGEventSetFlags(CGEventRef event, CGEventFlags flags)
+{
+    KidoCGEvent *ev = KCG_BRIDGE(KidoCGEvent *, event);
+    if (ev) ev->_flags = flags;
 }

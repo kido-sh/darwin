@@ -163,8 +163,13 @@ typedef CF_ENUM(int32_t, CGColorSpaceModel) {
 };
 
 KCG_EXPORT extern const CFStringRef kCGColorSpaceGenericGray;
+KCG_EXPORT extern const CFStringRef kCGColorSpaceGenericGrayGamma2_2;
+KCG_EXPORT extern const CFStringRef kCGColorSpaceLinearGray;
+KCG_EXPORT extern const CFStringRef kCGColorSpaceExtendedGray;
+KCG_EXPORT extern const CFStringRef kCGColorSpaceExtendedLinearGray;
 KCG_EXPORT extern const CFStringRef kCGColorSpaceGenericRGB;
 KCG_EXPORT extern const CFStringRef kCGColorSpaceSRGB;
+KCG_EXPORT extern const CFStringRef kCGColorSpaceLinearSRGB;
 KCG_EXPORT extern const CFStringRef kCGColorSpaceDisplayP3;
 KCG_EXPORT extern const CFStringRef kCGColorSpaceExtendedSRGB;
 KCG_EXPORT extern const CFStringRef kCGColorSpaceExtendedLinearSRGB;
@@ -177,6 +182,7 @@ KCG_EXPORT void CGColorSpaceRelease(CGColorSpaceRef space);
 KCG_EXPORT size_t CGColorSpaceGetNumberOfComponents(CGColorSpaceRef space);
 KCG_EXPORT CGColorSpaceModel CGColorSpaceGetModel(CGColorSpaceRef space);
 KCG_EXPORT CFStringRef CGColorSpaceGetName(CGColorSpaceRef space);
+KCG_EXPORT CFPropertyListRef CGColorSpaceCopyPropertyList(CGColorSpaceRef space);
 KCG_EXPORT CFTypeID CGColorSpaceGetTypeID(void);
 #endif
 
@@ -335,6 +341,7 @@ KCG_EXPORT void CGPathRelease(CGPathRef path);
 KCG_EXPORT bool CGPathIsEmpty(CGPathRef path);
 KCG_EXPORT CGPoint CGPathGetCurrentPoint(CGPathRef path);
 KCG_EXPORT CGRect CGPathGetBoundingBox(CGPathRef path);
+KCG_EXPORT CGRect CGPathGetPathBoundingBox(CGPathRef path);
 KCG_EXPORT bool CGPathContainsPoint(CGPathRef path,
                                     const CGAffineTransform *m,
                                     CGPoint point,
@@ -492,6 +499,14 @@ KCG_EXPORT CGAffineTransform CGContextGetTextMatrix(CGContextRef c);
 KCG_EXPORT void CGContextSetTextPosition(CGContextRef c, CGFloat x, CGFloat y);
 KCG_EXPORT CGPoint CGContextGetTextPosition(CGContextRef c);
 KCG_EXPORT void CGContextSetTextDrawingMode(CGContextRef c, CGTextDrawingMode mode);
+KCG_EXPORT void CGContextSetAllowsAntialiasing(CGContextRef c, bool allowsAntialiasing);
+KCG_EXPORT void CGContextSetShouldAntialias(CGContextRef c, bool shouldAntialias);
+KCG_EXPORT void CGContextSetAllowsFontSmoothing(CGContextRef c, bool allowsFontSmoothing);
+KCG_EXPORT void CGContextSetShouldSmoothFonts(CGContextRef c, bool shouldSmoothFonts);
+KCG_EXPORT void CGContextSetAllowsFontSubpixelPositioning(CGContextRef c, bool allowsFontSubpixelPositioning);
+KCG_EXPORT void CGContextSetShouldSubpixelPositionFonts(CGContextRef c, bool shouldSubpixelPositionFonts);
+KCG_EXPORT void CGContextSetAllowsFontSubpixelQuantization(CGContextRef c, bool allowsFontSubpixelQuantization);
+KCG_EXPORT void CGContextSetShouldSubpixelQuantizeFonts(CGContextRef c, bool shouldSubpixelQuantizeFonts);
 KCG_EXPORT void CGContextSetFont(CGContextRef c, CGFontRef font);
 KCG_EXPORT void CGContextSetFontSize(CGContextRef c, CGFloat size);
 KCG_EXPORT void CGContextShowGlyphsAtPositions(CGContextRef c,
@@ -520,6 +535,32 @@ KCG_EXPORT CGColorSpaceRef CGBitmapContextGetColorSpace(CGContextRef context);
 KCG_EXPORT CGImageAlphaInfo CGBitmapContextGetAlphaInfo(CGContextRef context);
 KCG_EXPORT CGBitmapInfo CGBitmapContextGetBitmapInfo(CGContextRef context);
 KCG_EXPORT CGImageRef CGBitmapContextCreateImage(CGContextRef context);
+#endif
+
+/* --- Events (Modifiers Backed by SkyLight / Yozora Input State) --- */
+
+#if !defined(CGEVENTTYPES_H_) && !defined(KIDO_CGEVENT_DEFINED)
+#define KIDO_CGEVENT_DEFINED 1
+typedef struct __CGEvent *CGEventRef;
+typedef struct __CGEventSource *CGEventSourceRef;
+typedef CF_OPTIONS(uint64_t, CGEventFlags) {
+    kCGEventFlagMaskAlphaShift   = 0x00010000ULL,
+    kCGEventFlagMaskShift        = 0x00020000ULL,
+    kCGEventFlagMaskControl      = 0x00040000ULL,
+    kCGEventFlagMaskAlternate    = 0x00080000ULL,
+    kCGEventFlagMaskCommand      = 0x00100000ULL,
+    kCGEventFlagMaskNumericPad   = 0x00200000ULL,
+    kCGEventFlagMaskHelp         = 0x00400000ULL,
+    kCGEventFlagMaskSecondaryFn  = 0x00800000ULL,
+    kCGEventFlagMaskNonCoalesced = 0x00000100ULL,
+};
+#endif
+
+#ifndef CGEVENT_H_
+KCG_EXPORT CGEventRef CGEventCreate(CGEventSourceRef source);
+KCG_EXPORT CGEventFlags CGEventGetFlags(CGEventRef event);
+KCG_EXPORT void CGEventSetFlags(CGEventRef event, CGEventFlags flags);
+KCG_EXPORT CFTypeID CGEventGetTypeID(void);
 #endif
 
 /* --- Display Geometry Forwarding (Backed by SkyLight -> Yozora) --- */
@@ -555,6 +596,15 @@ KCG_EXPORT void KidoCGContextGetStrokeRGBA(CGContextRef c, float outRGBA[4]);
 KCG_EXPORT CGFloat KidoCGContextGetAlpha(CGContextRef c);
 KCG_EXPORT CGBlendMode KidoCGContextGetBlendMode(CGContextRef c);
 KCG_EXPORT CGRect KidoCGContextGetDeviceClipRect(CGContextRef c);
+enum {
+    kKcgTxtFlagAA          = 1u << 0,
+    kKcgTxtFlagSmooth      = 1u << 1,
+    kKcgTxtFlagSubpixPos   = 1u << 2,
+    kKcgTxtFlagSubpixQuant = 1u << 3,
+};
+
+KCG_EXPORT CGTextDrawingMode KidoCGContextGetTextDrawingMode(CGContextRef c);
+KCG_EXPORT uint32_t KidoCGContextGetTextRenderFlags(CGContextRef c);
 KCG_EXPORT void KidoCGContextBlendA8Mask(CGContextRef c,
                                          int32_t dstX,
                                          int32_t dstY,
@@ -563,6 +613,23 @@ KCG_EXPORT void KidoCGContextBlendA8Mask(CGContextRef c,
                                          const uint8_t *mask,
                                          int32_t maskStride,
                                          const float rgba[4]);
+KCG_EXPORT void KidoCGContextBlendA8MaskFlipped(CGContextRef c,
+                                                int32_t dstX,
+                                                int32_t dstY,
+                                                int32_t w,
+                                                int32_t h,
+                                                const uint8_t *mask,
+                                                int32_t maskStride,
+                                                bool flipY,
+                                                const float rgba[4]);
+KCG_EXPORT void KidoCGContextBlendBGRA32Flipped(CGContextRef c,
+                                                int32_t dstX,
+                                                int32_t dstY,
+                                                int32_t w,
+                                                int32_t h,
+                                                const uint8_t *pixels,
+                                                int32_t stride,
+                                                bool flipY);
 
 /* Internal CGFont font-data accessor for CoreText HarfBuzz integration. */
 KCG_EXPORT CFDataRef KidoCGFontCopyRawData(CGFontRef font);

@@ -59,7 +59,7 @@ stdenv.mkDerivation {
       -I${libSystem}/usr/include \
       -isystem ${corefoundation}/include"
 
-    for f in KidoAKBase KidoAKDrawing KidoAKNib KidoAKControllers KidoAKMetalHost KidoAKView KidoAKControls KidoAKStatusBar KidoAKWindow KidoAKApplication; do
+    for f in KidoAKBase KidoAKCatalystCompat KidoAKDrawing KidoAKNib KidoAKControllers KidoAKMetalHost KidoAKView KidoAKControls KidoAKStatusBar KidoAKWindow KidoAKApplication; do
       ${cc} $CFLAGS -c "src/Frameworks/AppKit/$f.m" -o "$f.o"
     done
 
@@ -78,7 +78,7 @@ stdenv.mkDerivation {
       -Wl,-fixup_chains \
       -lCoreText -lCoreGraphics -lSkyLight -lYozora -lSuisei -lIOSurface \
       -lQuartzCore -lMetal -lobjc -lFoundation -lCoreFoundation -lSystem \
-      -o AppKit KidoAKBase.o KidoAKDrawing.o KidoAKNib.o KidoAKControllers.o KidoAKMetalHost.o KidoAKView.o KidoAKControls.o KidoAKStatusBar.o KidoAKWindow.o KidoAKApplication.o
+      -o AppKit KidoAKBase.o KidoAKCatalystCompat.o KidoAKDrawing.o KidoAKNib.o KidoAKControllers.o KidoAKMetalHost.o KidoAKView.o KidoAKControls.o KidoAKStatusBar.o KidoAKWindow.o KidoAKApplication.o
 
     # Build unmodified standard macOS AppKit + CoreText + CoreGraphics + Metal demo app.
     ${cc} -x objective-c -fno-objc-arc -fblocks -O2 -DNDEBUG -Wall -Wextra -Werror \

@@ -93,6 +93,12 @@ typedef struct kcg_path_op {
 @property (nonatomic) size_t glyphCount;
 @end
 
+@interface KidoCGEvent : NSObject {
+@public
+    CGEventFlags _flags;
+}
+@end
+
 @interface KidoCGGState : NSObject <NSCopying> {
 @public
     CGAffineTransform ctm;
@@ -107,6 +113,14 @@ typedef struct kcg_path_op {
     uint8_t *clipMask;
     size_t clipMaskSize;
     CGTextDrawingMode textMode;
+    BOOL allowsAntialiasing;
+    BOOL shouldAntialias;
+    BOOL allowsFontSmoothing;
+    BOOL shouldSmoothFonts;
+    BOOL allowsSubpixelPos;
+    BOOL shouldSubpixelPos;
+    BOOL allowsSubpixelQuant;
+    BOOL shouldSubpixelQuant;
     KidoCGFont *font;
     CGFloat fontSize;
 }
@@ -120,9 +134,12 @@ typedef struct kcg_path_op {
     size_t _height;
     size_t _bitsPerComponent;
     size_t _bytesPerRow;
+    size_t _bytesPerPixel;
     KidoCGColorSpace *_colorSpace;
     CGBitmapInfo _bitmapInfo;
     BOOL _isBGRA;
+    BOOL _isGray8;
+    BOOL _isAlphaOnly;
     NSMutableArray *_gstack;
     KidoCGGState *_gstate;
     KidoCGPath *_path;

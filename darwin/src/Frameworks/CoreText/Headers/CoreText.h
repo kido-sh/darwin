@@ -25,6 +25,8 @@ extern "C" {
 #define KIDO_CT_REFS_DEFINED 1
 typedef const struct __CTFont *CTFontRef;
 typedef const struct __CTFontDescriptor *CTFontDescriptorRef;
+typedef const struct __CTFontCollection *CTFontCollectionRef;
+typedef const struct __CTTypesetter *CTTypesetterRef;
 typedef const struct __CTRun *CTRunRef;
 typedef const struct __CTLine *CTLineRef;
 typedef const struct __CTFramesetter *CTFramesetterRef;
@@ -43,6 +45,26 @@ KCT_EXPORT extern const CFStringRef kCTUnderlineStyleAttributeName;
 
 /* --- Font Enums & API --- */
 
+#ifndef __CTFONTTRAITS__
+typedef CF_OPTIONS(uint32_t, CTFontSymbolicTraits) {
+    kCTFontTraitItalic       = (1u << 0),
+    kCTFontTraitBold         = (1u << 1),
+    kCTFontTraitExpanded     = (1u << 5),
+    kCTFontTraitCondensed    = (1u << 6),
+    kCTFontTraitMonoSpace    = (1u << 10),
+    kCTFontTraitVertical     = (1u << 11),
+    kCTFontTraitUIOptimized  = (1u << 12),
+    kCTFontTraitColorGlyphs  = (1u << 13),
+    kCTFontTraitComposite    = (1u << 14),
+    kCTFontTraitClassMask    = (15u << 28),
+};
+
+KCT_EXPORT extern const CFStringRef kCTFontSymbolicTrait;
+KCT_EXPORT extern const CFStringRef kCTFontWeightTrait;
+KCT_EXPORT extern const CFStringRef kCTFontWidthTrait;
+KCT_EXPORT extern const CFStringRef kCTFontSlantTrait;
+#endif
+
 #ifndef __CTFONTDESCRIPTOR__
 typedef CF_ENUM(uint32_t, CTFontOrientation) {
     kCTFontOrientationDefault    = 0,
@@ -57,16 +79,54 @@ typedef CF_OPTIONS(uint32_t, CTFontOptions) {
 };
 
 KCT_EXPORT extern const CFStringRef kCTFontNameAttribute;
+KCT_EXPORT extern const CFStringRef kCTFontDisplayNameAttribute;
 KCT_EXPORT extern const CFStringRef kCTFontFamilyNameAttribute;
+KCT_EXPORT extern const CFStringRef kCTFontStyleNameAttribute;
+KCT_EXPORT extern const CFStringRef kCTFontTraitsAttribute;
+KCT_EXPORT extern const CFStringRef kCTFontVariationAttribute;
+KCT_EXPORT extern const CFStringRef kCTFontVariationAxesAttribute;
 KCT_EXPORT extern const CFStringRef kCTFontSizeAttribute;
+KCT_EXPORT extern const CFStringRef kCTFontCharacterSetAttribute;
+KCT_EXPORT extern const CFStringRef kCTFontFeatureSettingsAttribute;
 
 KCT_EXPORT CTFontDescriptorRef CTFontDescriptorCreateWithNameAndSize(CFStringRef name, CGFloat size);
 KCT_EXPORT CTFontDescriptorRef CTFontDescriptorCreateWithAttributes(CFDictionaryRef attributes);
+KCT_EXPORT CTFontDescriptorRef CTFontDescriptorCreateCopyWithAttributes(CTFontDescriptorRef original,
+                                                                        CFDictionaryRef attributes);
+KCT_EXPORT CTFontDescriptorRef CTFontDescriptorCreateCopyWithVariation(CTFontDescriptorRef original,
+                                                                       CFNumberRef variationIdentifier,
+                                                                       CGFloat variationValue);
 KCT_EXPORT CFTypeRef CTFontDescriptorCopyAttribute(CTFontDescriptorRef descriptor, CFStringRef attribute);
 KCT_EXPORT CFTypeID CTFontDescriptorGetTypeID(void);
 #endif
 
+#ifndef __CTFONTCOLLECTION__
+KCT_EXPORT CTFontCollectionRef CTFontCollectionCreateWithFontDescriptors(CFArrayRef queryDescriptors,
+                                                                         CFDictionaryRef options);
+KCT_EXPORT CFArrayRef CTFontCollectionCreateMatchingFontDescriptors(CTFontCollectionRef collection);
+KCT_EXPORT CFTypeID CTFontCollectionGetTypeID(void);
+#endif
+
+#ifndef __CTFONTMANAGER__
+KCT_EXPORT CTFontDescriptorRef CTFontManagerCreateFontDescriptorFromData(CFDataRef data);
+#endif
+
 #ifndef __CTFONT__
+typedef uint32_t CTFontTableTag;
+
+typedef CF_OPTIONS(uint32_t, CTFontTableOptions) {
+    kCTFontTableOptionNoOptions        = 0,
+    kCTFontTableOptionExcludeSynthetic = (1u << 0),
+};
+
+KCT_EXPORT extern const CFStringRef kCTFontVariationAxisIdentifierKey;
+KCT_EXPORT extern const CFStringRef kCTFontVariationAxisMinimumValueKey;
+KCT_EXPORT extern const CFStringRef kCTFontVariationAxisMaximumValueKey;
+KCT_EXPORT extern const CFStringRef kCTFontVariationAxisDefaultValueKey;
+KCT_EXPORT extern const CFStringRef kCTFontVariationAxisNameKey;
+KCT_EXPORT extern const CFStringRef kCTFontOpenTypeFeatureTag;
+KCT_EXPORT extern const CFStringRef kCTFontOpenTypeFeatureValue;
+
 typedef CF_ENUM(uint32_t, CTFontUIFontType) {
     kCTFontUIFontNone                     = (uint32_t)-1,
     kCTFontUIFontUser                     = 0,
@@ -122,7 +182,13 @@ KCT_EXPORT CGFloat CTFontGetXHeight(CTFontRef font);
 KCT_EXPORT unsigned CTFontGetUnitsPerEm(CTFontRef font);
 KCT_EXPORT CGRect CTFontGetBoundingBox(CTFontRef font);
 KCT_EXPORT CFIndex CTFontGetGlyphCount(CTFontRef font);
+KCT_EXPORT CTFontSymbolicTraits CTFontGetSymbolicTraits(CTFontRef font);
 
+KCT_EXPORT CTFontDescriptorRef CTFontCopyFontDescriptor(CTFontRef font);
+KCT_EXPORT CFTypeRef CTFontCopyAttribute(CTFontRef font, CFStringRef attribute);
+KCT_EXPORT CFDataRef CTFontCopyTable(CTFontRef font,
+                                     CTFontTableTag table,
+                                     CTFontTableOptions options);
 KCT_EXPORT CFStringRef CTFontCopyPostScriptName(CTFontRef font);
 KCT_EXPORT CFStringRef CTFontCopyFamilyName(CTFontRef font);
 KCT_EXPORT CFStringRef CTFontCopyFullName(CTFontRef font);
@@ -143,14 +209,27 @@ KCT_EXPORT CGRect CTFontGetBoundingRectsForGlyphs(CTFontRef font,
                                                   const CGGlyph *glyphs,
                                                   CGRect *boundingRects,
                                                   CFIndex count);
+KCT_EXPORT void CTFontDrawGlyphs(CTFontRef font,
+                                 const CGGlyph *glyphs,
+                                 const CGPoint *positions,
+                                 size_t count,
+                                 CGContextRef context);
 KCT_EXPORT CFTypeID CTFontGetTypeID(void);
 #endif
 
 /* --- CTRun API --- */
 
 #ifndef __CTRUN__
+typedef CF_OPTIONS(uint32_t, CTRunStatus) {
+    kCTRunStatusNoStatus             = 0,
+    kCTRunStatusRightToLeft          = (1u << 0),
+    kCTRunStatusNonMonotonic         = (1u << 1),
+    kCTRunStatusHasNonIdentityMatrix = (1u << 2),
+};
+
 KCT_EXPORT CFIndex CTRunGetGlyphCount(CTRunRef run);
 KCT_EXPORT CFDictionaryRef CTRunGetAttributes(CTRunRef run);
+KCT_EXPORT CTRunStatus CTRunGetStatus(CTRunRef run);
 KCT_EXPORT CFRange CTRunGetStringRange(CTRunRef run);
 KCT_EXPORT const CGGlyph *CTRunGetGlyphsPtr(CTRunRef run);
 KCT_EXPORT void CTRunGetGlyphs(CTRunRef run, CFRange range, CGGlyph *buffer);
@@ -195,6 +274,18 @@ KCT_EXPORT CGFloat CTLineGetOffsetForStringIndex(CTLineRef line,
 KCT_EXPORT CFIndex CTLineGetStringIndexForPosition(CTLineRef line, CGPoint position);
 KCT_EXPORT void CTLineDraw(CTLineRef line, CGContextRef context);
 KCT_EXPORT CFTypeID CTLineGetTypeID(void);
+#endif
+
+/* --- CTTypesetter API --- */
+
+#ifndef __CTTYPESETTER__
+KCT_EXPORT extern const CFStringRef kCTTypesetterOptionForcedEmbeddingLevel;
+
+KCT_EXPORT CTTypesetterRef CTTypesetterCreateWithAttributedString(CFAttributedStringRef string);
+KCT_EXPORT CTTypesetterRef CTTypesetterCreateWithAttributedStringAndOptions(CFAttributedStringRef string,
+                                                                            CFDictionaryRef options);
+KCT_EXPORT CTLineRef CTTypesetterCreateLine(CTTypesetterRef typesetter, CFRange stringRange);
+KCT_EXPORT CFTypeID CTTypesetterGetTypeID(void);
 #endif
 
 /* --- Kido CoreText HarfBuzz 15+ Slug Metal MSL SPI --- */

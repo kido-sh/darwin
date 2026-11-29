@@ -26,6 +26,7 @@
 , foundation
 , metal
 , quartzcore
+, gamecontroller ? null
 , security
 , systemConfiguration
 , coreServices
@@ -172,6 +173,13 @@ stdenvNoCC.mkDerivation {
       cp "${./darwin-sdk}/QuartzCore/$h" "$SDK_ROOT/System/Library/Frameworks/QuartzCore.framework/Headers/$h"
     done
 
+    #    - GameController.framework (clean-room Apache-2.0 headers)
+    ${lib.optionalString (gamecontroller != null) ''
+      mkdir -p "$SDK_ROOT/System/Library/Frameworks/GameController.framework/Headers"
+      cp -RL "${gamecontroller}/System/Library/Frameworks/GameController.framework/Versions/A/Headers/." \
+        "$SDK_ROOT/System/Library/Frameworks/GameController.framework/Headers/"
+    ''}
+
     #    - Minimal clean-room umbrella frameworks (Carbon, Cocoa)
     for fw in Carbon Cocoa; do
       mkdir -p "$SDK_ROOT/System/Library/Frameworks/$fw.framework/Headers"
@@ -207,7 +215,8 @@ stdenvNoCC.mkDerivation {
       "${baseSystem}/usr/lib/libicuuc.76.1.dylib" \
       "${baseSystem}/usr/lib/libicui18n.76.1.dylib" \
       "${baseSystem}/usr/lib/libicudata.76.1.dylib" \
-      "${baseSystem}/usr/lib/libCoreFoundation.dylib" <<'PY'
+      "${baseSystem}/usr/lib/libCoreFoundation.dylib" \
+      "${lib.optionalString (gamecontroller != null) "${gamecontroller}/System/Library/Frameworks/GameController.framework/Versions/A/GameController"}" <<'PY'
 import os, subprocess, sys
 
 sdk = sys.argv[1]
@@ -220,6 +229,7 @@ acc_exports = sys.argv[3]
     crypto_bin, ssl_bin, tls_bin, curl_bin, nghttp2_bin,
     libutil_bin, xcselect_bin, libffi_bin, libxml2_bin,
     icuuc_bin, icui18n_bin, icudata_bin, cf_bin,
+    gamectrl_bin,
 ) = sys.argv[4:]
 
 # Upgrade existing appleSdk TBDs from single-arch [ arm64-macos ] to dual-arch.
@@ -332,6 +342,13 @@ emit_tbd(
     "1195.14.4", "1.2",
     read_nm_syms(quartzcore_bin),
 )
+if gamectrl_bin and os.path.isfile(gamectrl_bin):
+    emit_tbd(
+        f"{sdk}/System/Library/Frameworks/GameController.framework/GameController.tbd",
+        "/System/Library/Frameworks/GameController.framework/Versions/A/GameController",
+        "12.0.0", "1.0.0",
+        read_nm_syms(gamectrl_bin),
+    )
 emit_reexport_tbd(
     f"{sdk}/System/Library/Frameworks/Carbon.framework/Carbon.tbd",
     "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon",

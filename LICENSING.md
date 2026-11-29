@@ -103,6 +103,7 @@ the release a directory came from and the other licenses its files carry.
 | `darwin/src/Frameworks/SkyLight/**` | `Apache-2.0` | kido's clean-room SkyLight.framework compatibility bridge onto Yozora and IOSurface |
 | `darwin/src/Frameworks/CoreGraphics/**` | `Apache-2.0` | kido's clean-room CoreGraphics.framework (Apple ABI) with Metal texture bridge |
 | `darwin/src/Frameworks/CoreText/**` | `Apache-2.0` | kido's clean-room CoreText.framework backed by HarfBuzz 15+ hb-shape, hb-gpu Slug Metal MSL, and hb-raster |
+| `darwin/src/Frameworks/GameController/**` | `Apache-2.0` | kido's clean-room GameController.framework (GCKeyboard, GCKeyboardInput, GCControllerButtonInput, GCKeyCode) |
 | `darwin/src/Frameworks/AppKit/**` | `Apache-2.0` | kido's clean-room AppKit.framework with hosted CAMetalLayer, automatic Suisei IR, demo app, and tests |
 | `darwin/src/Minato/**` | `Apache-2.0` | kido's clean-room Minato v0 native Metal multi-window desktop compositor and demo clients |
 | `darwin/src/Mio/**` | `Apache-2.0` | kido's clean-room Mio OS-level MCP JSON-RPC 2.0 server over Yozora UDS |

@@ -74,6 +74,14 @@ void KidoCGRegisterGlyphDrawCallback(KidoCGGlyphDrawCallback cb)
         clipMask = NULL;
         clipMaskSize = 0u;
         textMode = kCGTextFill;
+        allowsAntialiasing = YES;
+        shouldAntialias = YES;
+        allowsFontSmoothing = YES;
+        shouldSmoothFonts = YES;
+        allowsSubpixelPos = YES;
+        shouldSubpixelPos = YES;
+        allowsSubpixelQuant = YES;
+        shouldSubpixelQuant = YES;
         font = nil;
         fontSize = 12.0;
     }
@@ -107,6 +115,14 @@ void KidoCGRegisterGlyphDrawCallback(KidoCGGlyphDrawCallback cb)
         }
     }
     cp->textMode = textMode;
+    cp->allowsAntialiasing = allowsAntialiasing;
+    cp->shouldAntialias = shouldAntialias;
+    cp->allowsFontSmoothing = allowsFontSmoothing;
+    cp->shouldSmoothFonts = shouldSmoothFonts;
+    cp->allowsSubpixelPos = allowsSubpixelPos;
+    cp->shouldSubpixelPos = shouldSubpixelPos;
+    cp->allowsSubpixelQuant = allowsSubpixelQuant;
+    cp->shouldSubpixelQuant = shouldSubpixelQuant;
     cp->font = KCG_RETAIN(font);
     cp->fontSize = fontSize;
     return cp;
@@ -180,13 +196,36 @@ static void kcg_blend_pixel(KidoCGContext *ctx,
     float psb = sb * effA;
 
     CGImageAlphaInfo ai = (CGImageAlphaInfo)(ctx->_bitmapInfo & kCGBitmapAlphaInfoMask);
-    if (ai == kCGImageAlphaOnly) {
+    if (ctx->_isAlphaOnly) {
         uint8_t *dst = ctx->_data + (size_t)y * ctx->_bytesPerRow + (size_t)x;
         float da = (float)(*dst) / 255.0f;
-        float oa = (gs->blendMode == kCGBlendModeClear) ? 0.0f
-                 : (gs->blendMode == kCGBlendModeCopy) ? effA
+        float oa = (gs->blendMode == kCGBlendModeClear) ? (da * (1.0f - cov))
+                 : (gs->blendMode == kCGBlendModeCopy) ? (effA + da * (1.0f - cov))
                  : (effA + da * (1.0f - effA));
         *dst = kcg_u8(oa);
+        return;
+    }
+    if (ctx->_isGray8) {
+        uint8_t *dst = ctx->_data + (size_t)y * ctx->_bytesPerRow + (size_t)x;
+        float dg = (float)(*dst) / 255.0f;
+        float sgLum = kcg_clamp01(0.2126f * sr + 0.7152f * sg + 0.0722f * sb);
+        float og = 0.0f;
+        switch (gs->blendMode) {
+        case kCGBlendModeClear:
+            og = dg * (1.0f - cov);
+            break;
+        case kCGBlendModeCopy:
+            og = sgLum * effA + dg * (1.0f - cov);
+            break;
+        case kCGBlendModePlusLighter:
+            og = kcg_clamp01(sgLum * effA + dg);
+            break;
+        case kCGBlendModeNormal:
+        default:
+            og = sgLum * effA + dg * (1.0f - effA);
+            break;
+        }
+        *dst = kcg_u8(og);
         return;
     }
 
@@ -630,7 +669,10 @@ CGContextRef CGBitmapContextCreate(void *data,
         bitsPerComponent != 8u)
         return NULL;
     CGImageAlphaInfo ai = (CGImageAlphaInfo)(bitmapInfo & kCGBitmapAlphaInfoMask);
-    size_t bpp = (ai == kCGImageAlphaOnly) ? 1u : 4u;
+    BOOL isAlphaOnly = (ai == kCGImageAlphaOnly);
+    BOOL isMono = (space != NULL && CGColorSpaceGetModel(space) == kCGColorSpaceModelMonochrome);
+    BOOL isGray8 = (!isAlphaOnly && isMono && ai == kCGImageAlphaNone);
+    size_t bpp = (isAlphaOnly || isGray8) ? 1u : 4u;
     size_t minRow = 0u;
     size_t totalBytes = 0u;
     size_t pixelCount = 0u;
@@ -660,11 +702,15 @@ CGContextRef CGBitmapContextCreate(void *data,
     ctx->_height = height;
     ctx->_bitsPerComponent = bitsPerComponent;
     ctx->_bytesPerRow = bytesPerRow;
+    ctx->_bytesPerPixel = bpp;
     ctx->_colorSpace = space ? KCG_RETAIN(KCG_BRIDGE(KidoCGColorSpace *, space))
-                             : KCG_BRIDGE_TRANSFER(KidoCGColorSpace *, CGColorSpaceCreateDeviceRGB());
+                             : (isAlphaOnly ? nil : KCG_BRIDGE_TRANSFER(KidoCGColorSpace *, CGColorSpaceCreateDeviceRGB()));
     ctx->_bitmapInfo = (CGBitmapInfo)bitmapInfo;
+    ctx->_isGray8 = isGray8;
+    ctx->_isAlphaOnly = isAlphaOnly;
     uint32_t byteOrder = bitmapInfo & kCGBitmapByteOrderMask;
-    ctx->_isBGRA = (byteOrder == kCGBitmapByteOrder32Little &&
+    ctx->_isBGRA = (bpp == 4u &&
+                    byteOrder == kCGBitmapByteOrder32Little &&
                     (ai == kCGImageAlphaPremultipliedFirst ||
                      ai == kCGImageAlphaFirst ||
                      ai == kCGImageAlphaNoneSkipFirst));
@@ -697,8 +743,7 @@ CGImageRef CGBitmapContextCreateImage(CGContextRef c)
     CFDataRef cfData = CFDataCreate(kCFAllocatorDefault, ctx->_data, (CFIndex)sz);
     CGDataProviderRef prov = CGDataProviderCreateWithCFData(cfData);
     CFRelease(cfData);
-    CGImageAlphaInfo ai = (CGImageAlphaInfo)(ctx->_bitmapInfo & kCGBitmapAlphaInfoMask);
-    size_t bpp = (ai == kCGImageAlphaOnly) ? 8u : 32u;
+    size_t bpp = ctx->_bytesPerPixel * 8u;
     CGImageRef img = CGImageCreate(ctx->_width, ctx->_height, ctx->_bitsPerComponent, bpp,
                                    ctx->_bytesPerRow, KCG_BRIDGE(CGColorSpaceRef, ctx->_colorSpace),
                                    ctx->_bitmapInfo, prov, NULL, true, kCGRenderingIntentDefault);
@@ -916,7 +961,54 @@ void CGContextFillRect(CGContextRef c, CGRect rect)
         CGImageAlphaInfo ai = (CGImageAlphaInfo)(ctx->_bitmapInfo & kCGBitmapAlphaInfoMask);
         CGBlendMode bm = ctx->_gstate->blendMode;
         float effA = kcg_clamp01(rgba[3] * (float)ctx->_gstate->alpha);
-        BOOL canFastSpan = (ctx->_data != NULL && ai != kCGImageAlphaOnly &&
+        BOOL canFastSpan1 = (ctx->_data != NULL && ctx->_bytesPerPixel == 1u &&
+                             (bm == kCGBlendModeClear ||
+                              bm == kCGBlendModeCopy ||
+                              (bm == kCGBlendModeNormal && effA >= 0.999f)));
+        if (canFastSpan1) {
+            uint8_t fillByte = 0u;
+            if (bm != kCGBlendModeClear) {
+                if (ctx->_isAlphaOnly) {
+                    fillByte = kcg_u8(effA);
+                } else {
+                    float sgLum = kcg_clamp01(0.2126f * rgba[0] + 0.7152f * rgba[1] + 0.0722f * rgba[2]);
+                    fillByte = kcg_u8(sgLum * effA);
+                }
+            }
+            int32_t inX0 = (int32_t)ceil(x0);
+            int32_t inX1 = (int32_t)floor(x1);
+            int32_t inY0 = (int32_t)ceil(y0);
+            int32_t inY1 = (int32_t)floor(y1);
+            if (inX0 < ix0) inX0 = ix0;
+            if (inX1 > ix1) inX1 = ix1;
+            if (inY0 < iy0) inY0 = iy0;
+            if (inY1 > iy1) inY1 = iy1;
+
+            for (int32_t y = iy0; y < iy1; y++) {
+                if (y >= inY0 && y < inY1 && inX1 > inX0) {
+                    if (ix0 < inX0) {
+                        float cx = (float)(fmin((double)(ix0 + 1), x1) - fmax((double)ix0, x0));
+                        if (cx > 0.0f) kcg_blend_pixel(ctx, ix0, y, rgba[0], rgba[1], rgba[2], rgba[3], cx);
+                    }
+                    memset(ctx->_data + (size_t)y * ctx->_bytesPerRow + (size_t)inX0,
+                           fillByte, (size_t)(inX1 - inX0));
+                    if (inX1 < ix1) {
+                        float cx = (float)(fmin((double)(inX1 + 1), x1) - fmax((double)inX1, x0));
+                        if (cx > 0.0f) kcg_blend_pixel(ctx, inX1, y, rgba[0], rgba[1], rgba[2], rgba[3], cx);
+                    }
+                } else {
+                    float cy = (float)(fmin((double)(y + 1), y1) - fmax((double)y, y0));
+                    if (cy <= 0.0f) continue;
+                    for (int32_t x = ix0; x < ix1; x++) {
+                        float cx = (float)(fmin((double)(x + 1), x1) - fmax((double)x, x0));
+                        if (cx > 0.0f)
+                            kcg_blend_pixel(ctx, x, y, rgba[0], rgba[1], rgba[2], rgba[3], cx * cy);
+                    }
+                }
+            }
+            return;
+        }
+        BOOL canFastSpan = (ctx->_data != NULL && ctx->_bytesPerPixel == 4u &&
                             (bm == kCGBlendModeClear ||
                              bm == kCGBlendModeCopy ||
                              (bm == kCGBlendModeNormal && effA >= 0.999f)));
@@ -1195,6 +1287,54 @@ void CGContextSetTextDrawingMode(CGContextRef c, CGTextDrawingMode mode)
     if (ctx) ctx->_gstate->textMode = mode;
 }
 
+void CGContextSetAllowsAntialiasing(CGContextRef c, bool allowsAntialiasing)
+{
+    KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
+    if (ctx) ctx->_gstate->allowsAntialiasing = allowsAntialiasing ? YES : NO;
+}
+
+void CGContextSetShouldAntialias(CGContextRef c, bool shouldAntialias)
+{
+    KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
+    if (ctx) ctx->_gstate->shouldAntialias = shouldAntialias ? YES : NO;
+}
+
+void CGContextSetAllowsFontSmoothing(CGContextRef c, bool allowsFontSmoothing)
+{
+    KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
+    if (ctx) ctx->_gstate->allowsFontSmoothing = allowsFontSmoothing ? YES : NO;
+}
+
+void CGContextSetShouldSmoothFonts(CGContextRef c, bool shouldSmoothFonts)
+{
+    KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
+    if (ctx) ctx->_gstate->shouldSmoothFonts = shouldSmoothFonts ? YES : NO;
+}
+
+void CGContextSetAllowsFontSubpixelPositioning(CGContextRef c, bool allowsFontSubpixelPositioning)
+{
+    KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
+    if (ctx) ctx->_gstate->allowsSubpixelPos = allowsFontSubpixelPositioning ? YES : NO;
+}
+
+void CGContextSetShouldSubpixelPositionFonts(CGContextRef c, bool shouldSubpixelPositionFonts)
+{
+    KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
+    if (ctx) ctx->_gstate->shouldSubpixelPos = shouldSubpixelPositionFonts ? YES : NO;
+}
+
+void CGContextSetAllowsFontSubpixelQuantization(CGContextRef c, bool allowsFontSubpixelQuantization)
+{
+    KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
+    if (ctx) ctx->_gstate->allowsSubpixelQuant = allowsFontSubpixelQuantization ? YES : NO;
+}
+
+void CGContextSetShouldSubpixelQuantizeFonts(CGContextRef c, bool shouldSubpixelQuantizeFonts)
+{
+    KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
+    if (ctx) ctx->_gstate->shouldSubpixelQuant = shouldSubpixelQuantizeFonts ? YES : NO;
+}
+
 void CGContextSetFont(CGContextRef c, CGFontRef font)
 {
     KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
@@ -1271,6 +1411,185 @@ CGRect KidoCGContextGetDeviceClipRect(CGContextRef c)
     return ctx ? ctx->_gstate->clipRect : CGRectZero;
 }
 
+CGTextDrawingMode KidoCGContextGetTextDrawingMode(CGContextRef c)
+{
+    KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
+    return ctx ? ctx->_gstate->textMode : kCGTextFill;
+}
+
+uint32_t KidoCGContextGetTextRenderFlags(CGContextRef c)
+{
+    KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
+    if (!ctx)
+        return kKcgTxtFlagAA | kKcgTxtFlagSmooth | kKcgTxtFlagSubpixPos | kKcgTxtFlagSubpixQuant;
+    KidoCGGState *gs = ctx->_gstate;
+    uint32_t flags = 0u;
+    if (gs->allowsAntialiasing && gs->shouldAntialias)
+        flags |= kKcgTxtFlagAA;
+    if (gs->allowsFontSmoothing && gs->shouldSmoothFonts)
+        flags |= kKcgTxtFlagSmooth;
+    if (gs->allowsSubpixelPos && gs->shouldSubpixelPos)
+        flags |= kKcgTxtFlagSubpixPos;
+    if (gs->allowsSubpixelQuant && gs->shouldSubpixelQuant)
+        flags |= kKcgTxtFlagSubpixQuant;
+    return flags;
+}
+
+void KidoCGContextBlendA8MaskFlipped(CGContextRef c,
+                                     int32_t dstX,
+                                     int32_t dstY,
+                                     int32_t w,
+                                     int32_t h,
+                                     const uint8_t *mask,
+                                     int32_t maskStride,
+                                     bool flipY,
+                                     const float rgba[4])
+{
+    KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
+    if (!ctx || !ctx->_data || !mask || !rgba || w <= 0 || h <= 0 ||
+        w > (int32_t)kKcgMaxDim || h > (int32_t)kKcgMaxDim ||
+        maskStride <= 0 || maskStride < w)
+        return;
+
+    KidoCGGState *gs = ctx->_gstate;
+    int64_t clipX0 = (int64_t)floor(gs->clipRect.origin.x);
+    int64_t clipY0 = (int64_t)floor(gs->clipRect.origin.y);
+    int64_t clipX1 = (int64_t)ceil(gs->clipRect.origin.x + gs->clipRect.size.width);
+    int64_t clipY1 = (int64_t)ceil(gs->clipRect.origin.y + gs->clipRect.size.height);
+    if (clipX0 < 0) clipX0 = 0;
+    if (clipY0 < 0) clipY0 = 0;
+    if (clipX1 > (int64_t)ctx->_width) clipX1 = (int64_t)ctx->_width;
+    if (clipY1 > (int64_t)ctx->_height) clipY1 = (int64_t)ctx->_height;
+
+    int64_t x0 = (int64_t)dstX;
+    int64_t y0 = (int64_t)dstY;
+    int64_t x1 = x0 + (int64_t)w;
+    int64_t y1 = y0 + (int64_t)h;
+    if (x0 < clipX0) x0 = clipX0;
+    if (y0 < clipY0) y0 = clipY0;
+    if (x1 > clipX1) x1 = clipX1;
+    if (y1 > clipY1) y1 = clipY1;
+    if (x1 <= x0 || y1 <= y0)
+        return;
+
+    kcg_mark_dirty(ctx, (int32_t)x0, (int32_t)y0, (int32_t)x1, (int32_t)y1);
+    BOOL doAA = (gs->allowsAntialiasing && gs->shouldAntialias);
+
+    if (!gs->clipMask && gs->blendMode == kCGBlendModeNormal) {
+        uint32_t sa8 = kcg_u8(rgba[3] * (float)gs->alpha);
+        if (sa8 == 0u)
+            return;
+
+        if (ctx->_isGray8) {
+            uint32_t lum8 = kcg_u8(0.2126f * rgba[0] + 0.7152f * rgba[1] + 0.0722f * rgba[2]);
+            for (int64_t py = y0; py < y1; py++) {
+                int64_t srcRowIdx = flipY ? ((int64_t)h - 1 - (py - (int64_t)dstY))
+                                          : (py - (int64_t)dstY);
+                const uint8_t *mrow = mask + (size_t)srcRowIdx * (size_t)maskStride + (size_t)(x0 - (int64_t)dstX);
+                uint8_t *drow = ctx->_data + (size_t)py * ctx->_bytesPerRow + (size_t)x0;
+                size_t count = (size_t)(x1 - x0);
+                for (size_t k = 0u; k < count; k++) {
+                    uint32_t m = mrow[k];
+                    if (m == 0u) continue;
+                    if (!doAA) {
+                        if (m < 128u) continue;
+                        m = 255u;
+                    }
+                    uint32_t a = (sa8 == 255u) ? m : ((m * sa8 + 127u) / 255u);
+                    if (a == 255u) {
+                        drow[k] = (uint8_t)lum8;
+                    } else if (a > 0u) {
+                        drow[k] = (uint8_t)((lum8 * a + (uint32_t)drow[k] * (255u - a) + 127u) / 255u);
+                    }
+                }
+            }
+            return;
+        }
+
+        if (ctx->_isAlphaOnly) {
+            for (int64_t py = y0; py < y1; py++) {
+                int64_t srcRowIdx = flipY ? ((int64_t)h - 1 - (py - (int64_t)dstY))
+                                          : (py - (int64_t)dstY);
+                const uint8_t *mrow = mask + (size_t)srcRowIdx * (size_t)maskStride + (size_t)(x0 - (int64_t)dstX);
+                uint8_t *drow = ctx->_data + (size_t)py * ctx->_bytesPerRow + (size_t)x0;
+                size_t count = (size_t)(x1 - x0);
+                for (size_t k = 0u; k < count; k++) {
+                    uint32_t m = mrow[k];
+                    if (m == 0u) continue;
+                    if (!doAA) {
+                        if (m < 128u) continue;
+                        m = 255u;
+                    }
+                    uint32_t a = (sa8 == 255u) ? m : ((m * sa8 + 127u) / 255u);
+                    if (a > 0u)
+                        drow[k] = (uint8_t)(a + ((uint32_t)drow[k] * (255u - a) + 127u) / 255u);
+                }
+            }
+            return;
+        }
+
+        /* Fast integer premultiplied BGRA8 / RGBA8 glyph blend. */
+        uint32_t sr8 = kcg_u8(rgba[0]);
+        uint32_t sg8 = kcg_u8(rgba[1]);
+        uint32_t sb8 = kcg_u8(rgba[2]);
+        uint32_t c0 = ctx->_isBGRA ? sb8 : sr8;
+        uint32_t c2 = ctx->_isBGRA ? sr8 : sb8;
+        CGImageAlphaInfo ai = (CGImageAlphaInfo)(ctx->_bitmapInfo & kCGBitmapAlphaInfoMask);
+        BOOL skipAlpha = (ai == kCGImageAlphaNoneSkipFirst || ai == kCGImageAlphaNoneSkipLast);
+
+        for (int64_t py = y0; py < y1; py++) {
+            int64_t srcRowIdx = flipY ? ((int64_t)h - 1 - (py - (int64_t)dstY))
+                                      : (py - (int64_t)dstY);
+            const uint8_t *mrow = mask + (size_t)srcRowIdx * (size_t)maskStride + (size_t)(x0 - (int64_t)dstX);
+            uint8_t *drow = ctx->_data + (size_t)py * ctx->_bytesPerRow + (size_t)x0 * 4u;
+            size_t count = (size_t)(x1 - x0);
+            for (size_t k = 0u; k < count; k++) {
+                uint32_t m = mrow[k];
+                if (m == 0u) continue;
+                if (!doAA) {
+                    if (m < 128u) continue;
+                    m = 255u;
+                }
+                uint32_t a = (sa8 == 255u) ? m : ((m * sa8 + 127u) / 255u);
+                if (a == 0u) continue;
+                uint8_t *px = drow + k * 4u;
+                if (a == 255u) {
+                    px[0] = (uint8_t)c0;
+                    px[1] = (uint8_t)sg8;
+                    px[2] = (uint8_t)c2;
+                    px[3] = 255u;
+                } else {
+                    uint32_t invA = 255u - a;
+                    px[0] = (uint8_t)((c0 * a + (uint32_t)px[0] * invA + 127u) / 255u);
+                    px[1] = (uint8_t)((sg8 * a + (uint32_t)px[1] * invA + 127u) / 255u);
+                    px[2] = (uint8_t)((c2 * a + (uint32_t)px[2] * invA + 127u) / 255u);
+                    px[3] = skipAlpha ? 255u : (uint8_t)(a + ((uint32_t)px[3] * invA + 127u) / 255u);
+                }
+            }
+        }
+        return;
+    }
+
+    /* General fallback for non-normal blend modes or arbitrary path clipMask. */
+    for (int64_t py = y0; py < y1; py++) {
+        int64_t srcRowIdx = flipY ? ((int64_t)h - 1 - (py - (int64_t)dstY))
+                                  : (py - (int64_t)dstY);
+        const uint8_t *mrow = mask + (size_t)srcRowIdx * (size_t)maskStride + (size_t)(x0 - (int64_t)dstX);
+        size_t count = (size_t)(x1 - x0);
+        for (size_t k = 0u; k < count; k++) {
+            uint8_t a = mrow[k];
+            if (a == 0u) continue;
+            if (!doAA) {
+                if (a < 128u) continue;
+                a = 255u;
+            }
+            kcg_blend_pixel(ctx, (int32_t)(x0 + (int64_t)k), (int32_t)py,
+                            rgba[0], rgba[1], rgba[2], rgba[3],
+                            (float)a / 255.0f);
+        }
+    }
+}
+
 void KidoCGContextBlendA8Mask(CGContextRef c,
                               int32_t dstX,
                               int32_t dstY,
@@ -1280,22 +1599,60 @@ void KidoCGContextBlendA8Mask(CGContextRef c,
                               int32_t maskStride,
                               const float rgba[4])
 {
+    KidoCGContextBlendA8MaskFlipped(c, dstX, dstY, w, h, mask, maskStride, false, rgba);
+}
+
+void KidoCGContextBlendBGRA32Flipped(CGContextRef c,
+                                     int32_t dstX,
+                                     int32_t dstY,
+                                     int32_t w,
+                                     int32_t h,
+                                     const uint8_t *pixels,
+                                     int32_t stride,
+                                     bool flipY)
+{
     KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
-    if (!ctx || !mask || !rgba || w <= 0 || h <= 0 ||
+    if (!ctx || !ctx->_data || !pixels || w <= 0 || h <= 0 ||
         w > (int32_t)kKcgMaxDim || h > (int32_t)kKcgMaxDim ||
-        maskStride <= 0 || maskStride < w)
+        stride < w * 4)
         return;
-    kcg_mark_dirty(ctx, dstX, dstY, dstX + w, dstY + h);
-    for (int32_t row = 0; row < h; row++) {
-        int32_t py = dstY + row;
-        if (py < 0 || (size_t)py >= ctx->_height) continue;
-        const uint8_t *mrow = mask + (size_t)row * (size_t)maskStride;
-        for (int32_t col = 0; col < w; col++) {
-            uint8_t a = mrow[col];
-            if (a == 0u) continue;
-            kcg_blend_pixel(ctx, dstX + col, py,
-                            rgba[0], rgba[1], rgba[2], rgba[3],
-                            (float)a / 255.0f);
+
+    KidoCGGState *gs = ctx->_gstate;
+    int64_t clipX0 = (int64_t)floor(gs->clipRect.origin.x);
+    int64_t clipY0 = (int64_t)floor(gs->clipRect.origin.y);
+    int64_t clipX1 = (int64_t)ceil(gs->clipRect.origin.x + gs->clipRect.size.width);
+    int64_t clipY1 = (int64_t)ceil(gs->clipRect.origin.y + gs->clipRect.size.height);
+    if (clipX0 < 0) clipX0 = 0;
+    if (clipY0 < 0) clipY0 = 0;
+    if (clipX1 > (int64_t)ctx->_width) clipX1 = (int64_t)ctx->_width;
+    if (clipY1 > (int64_t)ctx->_height) clipY1 = (int64_t)ctx->_height;
+
+    int64_t x0 = (int64_t)dstX;
+    int64_t y0 = (int64_t)dstY;
+    int64_t x1 = x0 + (int64_t)w;
+    int64_t y1 = y0 + (int64_t)h;
+    if (x0 < clipX0) x0 = clipX0;
+    if (y0 < clipY0) y0 = clipY0;
+    if (x1 > clipX1) x1 = clipX1;
+    if (y1 > clipY1) y1 = clipY1;
+    if (x1 <= x0 || y1 <= y0)
+        return;
+
+    kcg_mark_dirty(ctx, (int32_t)x0, (int32_t)y0, (int32_t)x1, (int32_t)y1);
+    for (int64_t py = y0; py < y1; py++) {
+        int64_t srcRowIdx = flipY ? ((int64_t)h - 1 - (py - (int64_t)dstY))
+                                  : (py - (int64_t)dstY);
+        const uint8_t *srow = pixels + (size_t)srcRowIdx * (size_t)stride + (size_t)(x0 - (int64_t)dstX) * 4u;
+        size_t count = (size_t)(x1 - x0);
+        for (size_t k = 0u; k < count; k++) {
+            const uint8_t *sp = srow + k * 4u;
+            uint8_t sa = sp[3];
+            if (sa == 0u) continue;
+            float fa = (float)sa / 255.0f;
+            float fb = kcg_clamp01(((float)sp[0] / 255.0f) / fa);
+            float fg = kcg_clamp01(((float)sp[1] / 255.0f) / fa);
+            float fr = kcg_clamp01(((float)sp[2] / 255.0f) / fa);
+            kcg_blend_pixel(ctx, (int32_t)(x0 + (int64_t)k), (int32_t)py, fr, fg, fb, fa, 1.0f);
         }
     }
 }
@@ -1348,8 +1705,7 @@ BOOL KidoCGContextUploadDirtyToMTLTexture(CGContextRef c, id mtlTexture)
     ctx->_hasDirtyRect = NO;
     if (x1 <= x0 || y1 <= y0)
         return YES;
-    CGImageAlphaInfo ai = (CGImageAlphaInfo)(ctx->_bitmapInfo & kCGBitmapAlphaInfoMask);
-    size_t bpp = (ai == kCGImageAlphaOnly) ? 1u : 4u;
+    size_t bpp = ctx->_bytesPerPixel;
     const uint8_t *src = ctx->_data + (size_t)y0 * ctx->_bytesPerRow + (size_t)x0 * bpp;
     MTLRegion region = MTLRegionMake2D((NSUInteger)x0, (NSUInteger)y0,
                                        (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0));
@@ -1365,7 +1721,8 @@ id KidoCGContextCreateMTLTexture(CGContextRef c, id mtlDevice)
     KidoCGContext *ctx = KCG_BRIDGE(KidoCGContext *, c);
     if (!ctx || !ctx->_data || !mtlDevice) return nil;
     id<MTLDevice> dev = (id<MTLDevice>)mtlDevice;
-    MTLPixelFormat pf = ctx->_isBGRA ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm;
+    MTLPixelFormat pf = (ctx->_bytesPerPixel == 1u) ? MTLPixelFormatR8Unorm
+                      : (ctx->_isBGRA ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatRGBA8Unorm);
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
                                                                                   width:ctx->_width
                                                                                  height:ctx->_height

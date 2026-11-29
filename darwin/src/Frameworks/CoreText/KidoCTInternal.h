@@ -40,6 +40,19 @@ typedef enum kct_font_slot {
 
 @interface KidoCTFontDescriptor : NSObject
 @property (nonatomic, copy) NSDictionary *attributes;
+@property (nonatomic, copy) NSData *fontData;
+@property (nonatomic, copy) NSString *filePath;
+@property (nonatomic) uint32_t faceIndex;
+@end
+
+@interface KidoCTFontCollection : NSObject
+@property (nonatomic, copy) NSArray *queryDescriptors;
+@property (nonatomic, copy) NSDictionary *options;
+@end
+
+@interface KidoCTTypesetter : NSObject
+@property (nonatomic, copy) NSAttributedString *attrString;
+@property (nonatomic) int forcedEmbeddingLevel;
 @end
 
 @interface KidoCTFont : NSObject {
@@ -59,8 +72,18 @@ typedef enum kct_font_slot {
     CGRect _bbox;
     NSString *_psName;
     NSString *_familyName;
+    NSString *_styleName;
     NSString *_fullName;
     NSString *_filePath;
+    NSData *_fontData;
+    NSDictionary *_variations;
+    NSArray *_featureSettings;
+    NSDictionary *_extraAttributes;
+    CTFontSymbolicTraits _symbolicTraits;
+    CGFloat _weightTrait;
+    CGFloat _widthTrait;
+    CGFloat _slantTrait;
+    CFCharacterSetRef _cachedCharset;
     kct_font_slot_t _slot;
     CGFontRef _cgFont;
 }
@@ -80,6 +103,7 @@ typedef enum kct_font_slot {
     CGPoint *_positions;
     CGSize *_advances;
     CFIndex *_stringIndices;
+    CTRunStatus _status;
     CGFloat _width;
     CGFloat _ascent;
     CGFloat _descent;
@@ -103,6 +127,7 @@ typedef enum kct_font_slot {
 
 /* Internal font discovery & fallback helpers shared across CoreText. */
 KidoCTFont *KidoCTUnwrapFont(CTFontRef font);
+KidoCTFontDescriptor *KidoCTUnwrapDescriptor(CTFontDescriptorRef desc);
 KidoCTFont *KidoCTFontCreateForSlot(kct_font_slot_t slot, CGFloat size, float weight);
 KidoCTFont *KidoCTFontResolveFallback(KidoCTFont *baseFont, uint32_t cp, BOOL preferJP);
 KidoCTFont *KidoCTFontForCGFont(CGFontRef cgFont, CGFloat size);
@@ -112,3 +137,6 @@ void KidoCTRasterizeGlyphsCPU(CGContextRef ctx,
                               const CGPoint *positions,
                               size_t count,
                               const float rgba[4]);
+CTLineRef KidoCTLineCreateWithRangeAndLevel(CFAttributedStringRef attrString,
+                                            CFRange range,
+                                            int forcedEmbeddingLevel);

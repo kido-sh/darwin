@@ -60,6 +60,7 @@
         coregraphics = darwin.coreGraphicsArm64Build;
         coretext = darwin.coreTextArm64Build;
         appkit = darwin.appKitArm64Build;
+        gamecontroller = darwin.gameControllerArm64Build;
         arm64e-tests = darwin.arm64eTestsBuild;
         curl = darwin.curlArm64Build;
         libressl = darwin.libresslArm64eBuild;

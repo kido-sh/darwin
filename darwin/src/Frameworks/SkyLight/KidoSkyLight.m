@@ -74,6 +74,7 @@ typedef struct ksl_region {
 @property (nonatomic) uint32_t role;
 @property (nonatomic) uint32_t winFlags;
 @property (nonatomic) int32_t level;
+@property (nonatomic) int32_t blurRadius;
 @property (nonatomic) int backingType;
 @property (nonatomic) BOOL ordered;
 @property (nonatomic, copy) NSString *title;
@@ -140,6 +141,7 @@ typedef struct ksl_region {
 static pthread_mutex_t gKslLock = PTHREAD_MUTEX_INITIALIZER;
 static KidoSLConnection *gKslMainConn = nil;
 static uint64_t gKslConnGen = 0ULL;
+static _Atomic uint64_t gKslModFlags = 0ULL;
 static char gKslAppID[64] = "sh.kido.appkit";
 
 static void ksl_pump_handshake_unlocked(YozoraClient *cli)
@@ -823,6 +825,51 @@ CGError SLSSetWindowLevel(SLSConnectionID cid, SLSWindowID wid, int32_t level)
     return CGSSetWindowLevel(cid, wid, level);
 }
 
+CGError CGSSetWindowBackgroundBlurRadius(CGSConnectionID cid, CGSWindowID wid, int32_t radius)
+{
+    if (radius < 0)
+        radius = 0;
+    pthread_mutex_lock(&gKslLock);
+    KidoSLConnection *conn = ksl_lookup_conn_locked(cid);
+    if (!conn) {
+        pthread_mutex_unlock(&gKslLock);
+        return kCGErrorInvalidConnection;
+    }
+    KidoSLWindow *win = conn.windows[@(wid)];
+    if (!win) {
+        pthread_mutex_unlock(&gKslLock);
+        return kCGErrorIllegalArgument;
+    }
+    win.blurRadius = radius;
+    pthread_mutex_unlock(&gKslLock);
+    return kCGErrorSuccess;
+}
+
+CGError SLSSetWindowBackgroundBlurRadius(SLSConnectionID cid, SLSWindowID wid, int32_t radius)
+{
+    return CGSSetWindowBackgroundBlurRadius(cid, wid, radius);
+}
+
+int32_t KidoSkyLightGetWindowBlurRadius(CGSConnectionID cid, CGSWindowID wid)
+{
+    pthread_mutex_lock(&gKslLock);
+    KidoSLConnection *conn = ksl_lookup_conn_locked(cid);
+    KidoSLWindow *win = conn ? conn.windows[@(wid)] : nil;
+    int32_t r = win ? win.blurRadius : 0;
+    pthread_mutex_unlock(&gKslLock);
+    return r;
+}
+
+void KidoSkyLightSetCurrentModifierFlags(uint64_t flags)
+{
+    __c11_atomic_store(&gKslModFlags, flags, __ATOMIC_RELEASE);
+}
+
+uint64_t KidoSkyLightGetCurrentModifierFlags(void)
+{
+    return __c11_atomic_load(&gKslModFlags, __ATOMIC_ACQUIRE);
+}
+
 uint32_t KidoSkyLightGetYozoraWindowID(CGSConnectionID cid, CGSWindowID wid)
 {
     pthread_mutex_lock(&gKslLock);
@@ -932,6 +979,7 @@ YozoraClient *KidoSkyLightGetYozoraClient(CGSConnectionID cid)
 
 void KidoSkyLightResetForTesting(void)
 {
+    __c11_atomic_store(&gKslModFlags, 0ULL, __ATOMIC_RELEASE);
     pthread_mutex_lock(&gKslLock);
     if (gKslMainConn) {
         KSL_RELEASE(gKslMainConn);

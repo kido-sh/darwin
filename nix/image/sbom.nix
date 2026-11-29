@@ -447,6 +447,15 @@ let
       where = "/System/Library/Frameworks/UniformTypeIdentifiers.framework";
     }
     {
+      name = "GameController";
+      version = inTreeVersion;
+      spdx = "Apache-2.0";
+      purpose = "FRAMEWORK";
+      downloadLocation = "https://github.com/kido-sh/darwin";
+      supplier = "Organization: The kido authors";
+      where = "/System/Library/Frameworks/GameController.framework";
+    }
+    {
       name = "compat-stubs";
       version = inTreeVersion;
       spdx = "Apache-2.0";

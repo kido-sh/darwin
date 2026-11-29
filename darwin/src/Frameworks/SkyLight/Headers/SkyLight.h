@@ -217,6 +217,11 @@ KSL_EXPORT CGError KidoSkyLightSetWindowFlags(CGSConnectionID cid,
                                               uint32_t winFlags);
 KSL_EXPORT CGError CGSSetWindowLevel(CGSConnectionID cid, CGSWindowID wid, int32_t level);
 KSL_EXPORT CGError SLSSetWindowLevel(SLSConnectionID cid, SLSWindowID wid, int32_t level);
+KSL_EXPORT CGError CGSSetWindowBackgroundBlurRadius(CGSConnectionID cid, CGSWindowID wid, int32_t radius);
+KSL_EXPORT CGError SLSSetWindowBackgroundBlurRadius(SLSConnectionID cid, SLSWindowID wid, int32_t radius);
+KSL_EXPORT void KidoSkyLightSetCurrentModifierFlags(uint64_t flags);
+KSL_EXPORT uint64_t KidoSkyLightGetCurrentModifierFlags(void);
+KSL_EXPORT int32_t KidoSkyLightGetWindowBlurRadius(CGSConnectionID cid, CGSWindowID wid);
 KSL_EXPORT uint32_t KidoSkyLightGetYozoraWindowID(CGSConnectionID cid, CGSWindowID wid);
 KSL_EXPORT uint32_t KidoSkyLightGetYozoraSurfaceID(CGSConnectionID cid,
                                                    CGSWindowID wid,
