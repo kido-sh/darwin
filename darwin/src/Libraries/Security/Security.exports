@@ -1977,7 +1977,6 @@ _der_sizeof_number
 _der_sizeof_plist
 _der_sizeof_set
 _der_sizeof_string
-_doDumpStates
 _dummy
 _dump_crc_table
 _ensure_we_can_gen

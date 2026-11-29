@@ -42,9 +42,10 @@
 #include <corecrypto/ccsha2.h>
 
 // #define NDEBUG
-#ifndef	NDEBUG
+#ifdef	NDEBUG
 #define ASSERT(s)
 #else
+#include <assert.h>
 #define ASSERT(s)	assert(s)
 #endif
 

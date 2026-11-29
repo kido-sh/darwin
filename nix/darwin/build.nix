@@ -48,6 +48,7 @@
 , installXpcDev ? false
 , prebuiltLibSystem ? null
 , xnuKernelConfig ? "RELEASE"
+, cmakeBuildType ? "RelWithDebInfo"
 , osxArch ? "arm64"
 , extraCmakeFlags ? [ ]
 # libdyld needs compiler-rt for __isPlatformVersionAtLeast (@available's backend)
@@ -158,7 +159,7 @@ EOF
 
     cmake -S . -B build-nix -G Ninja \
       -DCMAKE_TOOLCHAIN_FILE=cmake/nix-toolchain.cmake \
-      -DCMAKE_BUILD_TYPE=Debug \
+      -DCMAKE_BUILD_TYPE=${lib.escapeShellArg cmakeBuildType} \
       -DOPENSSL_INCLUDE_DIR=${libressl.dev}/include \
       -DOPENSSL_CRYPTO_LIBRARY=${opensslCryptoLibrary} \
       -DOPENSSL_SSL_LIBRARY=${opensslSslLibrary} \

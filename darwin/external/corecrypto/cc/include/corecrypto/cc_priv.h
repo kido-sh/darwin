@@ -128,12 +128,14 @@ CC_INLINE uint32_t cc_ror(uint32_t w, int i)
 #else
 CC_INLINE uint32_t cc_rol(uint32_t w, int i)
 {
-    return ((w << (i & 0x1F)) | (w >> (0x20 - (i & 0x1F))));
+    unsigned int s = (unsigned int)i & 0x1FU;
+    return ((w << s) | (w >> ((-s) & 0x1FU)));
 }
 
 CC_INLINE uint32_t cc_ror(uint32_t w, int i)
 {
-    return ((w >> (i & 0x1F)) | (w << (0x20 - (i & 0x1F))));
+    unsigned int s = (unsigned int)i & 0x1FU;
+    return ((w >> s) | (w << ((-s) & 0x1FU)));
 }
 
 #define cc_rolc(w, i) cc_rol(w, i)
@@ -181,12 +183,14 @@ CC_INLINE uint64_t cc_ror64(uint64_t w, int i)
 #else
 CC_INLINE uint64_t cc_rol64(uint64_t w, int i)
 {
-    return ((w << (i & 0x3F)) | (w >> (0x40 - (i & 0x3F))));
+    unsigned int s = (unsigned int)i & 0x3FU;
+    return ((w << s) | (w >> ((-s) & 0x3FU)));
 }
 
 CC_INLINE uint64_t cc_ror64(uint64_t w, int i)
 {
-    return ((w >> (i & 0x3F)) | (w << (0x40 - (i & 0x3F))));
+    unsigned int s = (unsigned int)i & 0x3FU;
+    return ((w >> s) | (w << ((-s) & 0x3FU)));
 }
 
 #define cc_rol64c(w, i) cc_rol64(w, i)

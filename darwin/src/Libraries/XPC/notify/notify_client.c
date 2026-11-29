@@ -438,7 +438,6 @@ _check_canary(notify_globals_t globals) {
 	}
 }
 
-__attribute__((__pure__))
 static inline notify_globals_t
 _notify_globals(void)
 {

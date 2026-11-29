@@ -42,6 +42,17 @@ const uint64_t ccsha512_K[80];
 CC_PRIVATE
 void ccsha256_ltc_compress(ccdigest_state_t state, size_t nblocks, const void *in);
 
+#if CC_ARCH_ARM64 && CC_ENABLE_ASM && !CC_PLATFORM_LINUX && (CC_PLATFORM_XNU || CC_PLATFORM_DARWIN)
+CC_PRIVATE
+void ccsha256_arm64_sha2_compress(ccdigest_state_t state, size_t nblocks, const void *in);
+
+CC_PRIVATE
+const struct ccdigest_info ccsha256_arm64_sha2_di;
+
+CC_PRIVATE
+const struct ccdigest_info ccsha224_arm64_sha2_di;
+#endif
+
 CC_PRIVATE
 void ccsha512_ltc_compress(ccdigest_state_t state, size_t nblocks, const void *in);
 

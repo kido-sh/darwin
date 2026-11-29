@@ -38,6 +38,9 @@ if(PUREDARWIN_ARM64)
         src/ucontext/generic/makecontext.c
         src/ucontext/generic/setcontext.c
         src/ucontext/generic/swapcontext.c)
+    # memmove/memcpy, memset, bzero and memset_pattern* in AdvSIMD + DC ZVA
+    set(_libplatform_string src/string/arm64/pd_string.c)
+    set_source_files_properties(src/string/arm64/pd_string.c PROPERTIES COMPILE_OPTIONS "-O2;-fno-builtin")
 elseif(PUREDARWIN_RISCV64)
     # the OSAtomic C file is shared with arm, the fifo queue locks since there
     # is no commpage preemption free zone on riscv

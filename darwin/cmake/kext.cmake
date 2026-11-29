@@ -36,6 +36,12 @@ function(add_kext_bundle name)
     # panic trampoline instead of giving it storage.
     target_compile_options(${name} PRIVATE -fno-common)
 
+    # Kexts link against XNU's libkern KPI, not libc: at -O2 clang's
+    # LibCallSimplifier rewrites printf("...\n") to puts(), memcmp==0 to
+    # bcmp(), etc., which XNU does not export (so kc-builder binds them to
+    # the panic trampoline). Match XNU's own -fno-builtin flag.
+    target_compile_options(${name} PRIVATE -fno-builtin)
+
     # ARMv6 only performs unaligned LDR/STR when SCTLR.U is set, and this port
     # leaves it clear, so an unaligned load silently returns the aligned word
     # rotated. Packed on-disk structures must be accessed byte-wise instead.

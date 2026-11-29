@@ -456,6 +456,25 @@ commpage_init_arm_optional_features_isar0(uint64_t *commpage_bits)
 	gARM_FEAT_AES = 1;
 	gARM_FEAT_SHA256 = 1;
 	bits |= kHasARMv8Crypto;
+#else
+	/*
+	 * Generic/virtual ARM64 targets (e.g. ARM64_VIRT) do not define
+	 * __ARM_V8_CRYPTO_EXTENSIONS__; probe ID_AA64ISAR0_EL1 dynamically so
+	 * userland enables ARMv8 SHA-256 only when the CPU implements it.
+	 */
+	if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_EN) {
+		gARM_FEAT_AES = 1;
+	}
+	if ((isar0 & ID_AA64ISAR0_EL1_AES_MASK) >= ID_AA64ISAR0_EL1_AES_PMULL_EN) {
+		gARM_FEAT_PMULL = 1;
+	}
+	if ((isar0 & ID_AA64ISAR0_EL1_SHA1_MASK) >= ID_AA64ISAR0_EL1_SHA1_EN) {
+		gARM_FEAT_SHA1 = 1;
+	}
+	if ((isar0 & ID_AA64ISAR0_EL1_SHA2_MASK) >= ID_AA64ISAR0_EL1_SHA2_EN) {
+		gARM_FEAT_SHA256 = 1;
+		bits |= kHasARMv8Crypto;
+	}
 #endif /* __ARM_V8_CRYPTO_EXTENSIONS__ */
 
 	*commpage_bits |= bits;

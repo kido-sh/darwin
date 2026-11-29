@@ -7,7 +7,7 @@ pd_corecrypto_sources(_pd_cc_user_sources ${PD_CORECRYPTO_COMPONENTS})
 add_darwin_object_library(corecrypto_shared)
 target_sources(corecrypto_shared PRIVATE ${_pd_cc_user_sources})
 target_include_directories(corecrypto_shared BEFORE PUBLIC ${PD_CORECRYPTO_INCLUDE_DIRS})
-target_compile_options(corecrypto_shared PRIVATE -fPIC -Wno-error -Wno-nullability-completeness)
+target_compile_options(corecrypto_shared PRIVATE -O2 -fPIC -Wno-error -Wno-nullability-completeness)
 target_link_libraries(corecrypto_shared PRIVATE
     AvailabilityHeaders
     clang_bootstrap_headers

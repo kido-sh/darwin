@@ -34,9 +34,10 @@
 #include <corecrypto/cc_priv.h>
 #include "ccdebug.h"
 
-#ifndef	NDEBUG
+#ifdef	NDEBUG
 #define ASSERT(s)
 #else
+#include <assert.h>
 #define ASSERT(s)	assert(s)
 #endif
 

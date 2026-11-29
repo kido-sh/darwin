@@ -68,7 +68,6 @@ void _launch_init_globals(launch_globals_t globals);
 launch_globals_t _launch_globals_impl(void);
 #endif
 
-__attribute__((__pure__))
 static inline launch_globals_t
 _launch_globals(void) {
 #if _LIBLAUNCH_HAS_ALLOC_ONCE

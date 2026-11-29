@@ -16,6 +16,6 @@ target_sources(corecrypto.kext PRIVATE
 )
 # neo's headers must win over xnu's EXTERNAL_HEADERS copies
 target_include_directories(corecrypto.kext BEFORE PRIVATE ${PD_CORECRYPTO_INCLUDE_DIRS} ${PD_CORECRYPTO_ROOT}/corecrypto_kext)
-target_compile_options(corecrypto.kext PRIVATE -Wno-error -Wno-nullability-completeness)
+target_compile_options(corecrypto.kext PRIVATE -O2 -Wno-error -Wno-nullability-completeness)
 target_link_libraries(corecrypto.kext PRIVATE xnu_kernel_private_headers)
 install(TARGETS corecrypto.kext DESTINATION System/Library/Extensions COMPONENT BaseSystem)

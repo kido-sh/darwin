@@ -400,6 +400,7 @@ osfmk/kern/bootprofile.c		optional config_telemetry
 ../../../external/corecrypto/ccsha2/src/ccsha224_initial_state.c	standard
 ../../../external/corecrypto/ccsha2/src/ccsha224_ltc_di.c	standard
 ../../../external/corecrypto/ccsha2/src/ccsha256_K.c	standard
+../../../external/corecrypto/ccsha2/src/ccsha256_arm64_sha2.c	standard
 ../../../external/corecrypto/ccsha2/src/ccsha256_initial_state.c	standard
 ../../../external/corecrypto/ccsha2/src/ccsha256_ltc_compress.c	standard
 ../../../external/corecrypto/ccsha2/src/ccsha256_ltc_di.c	standard

@@ -7,6 +7,7 @@ set(CORECRYPTO_ccsha2_SOURCES
     ccsha224_initial_state.c
     ccsha224_ltc_di.c
     ccsha256_K.c
+    ccsha256_arm64_sha2.c
     ccsha256_ltc_compress.c
     ccsha256_initial_state.c
     ccsha256_ltc_di.c
