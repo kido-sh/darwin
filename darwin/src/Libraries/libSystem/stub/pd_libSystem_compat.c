@@ -1389,3 +1389,118 @@ backtrace_symbols_fd(void *const *buffer, int size, int fd)
             (void)write(fd, line, (size_t)n);
     }
 }
+
+/*
+ * corecrypto SPAKE2+ compatibility symbols (not provided in the vendored
+ * corecrypto subset). Returning non-zero error codes keeps callers failing
+ * closed while preserving dynamic symbol linkage for binaries that link
+ * optional PAKE code paths.
+ */
+struct ccspake_cp {
+    size_t ctx_size;
+    size_t w_size;
+    size_t point_size;
+};
+
+struct ccspake_mac {
+    int id;
+};
+
+static const struct ccspake_cp k_ccspake_cp_256 = { 512, 40, 65 };
+static const struct ccspake_mac k_ccspake_mac_hkdf_hmac_sha256 = { 1 };
+
+const struct ccspake_cp *
+ccspake_cp_256(void)
+{
+    return &k_ccspake_cp_256;
+}
+
+const struct ccspake_mac *
+ccspake_mac_hkdf_hmac_sha256(void)
+{
+    return &k_ccspake_mac_hkdf_hmac_sha256;
+}
+
+size_t
+ccspake_sizeof_ctx(const struct ccspake_cp *cp)
+{
+    return cp ? cp->ctx_size : k_ccspake_cp_256.ctx_size;
+}
+
+size_t
+ccspake_sizeof_w(const struct ccspake_cp *cp)
+{
+    return cp ? cp->w_size : k_ccspake_cp_256.w_size;
+}
+
+size_t
+ccspake_sizeof_point(const struct ccspake_cp *cp)
+{
+    return cp ? cp->point_size : k_ccspake_cp_256.point_size;
+}
+
+int
+ccspake_prover_init(void *ctx, const struct ccspake_cp *cp,
+    const struct ccspake_mac *mac, void *rng,
+    size_t aad_len, const uint8_t *aad,
+    size_t id_prover_len, const uint8_t *id_prover,
+    size_t id_verifier_len, const uint8_t *id_verifier,
+    size_t w0_len, const uint8_t *w0,
+    size_t w1_len, const uint8_t *w1)
+{
+    (void)ctx; (void)cp; (void)mac; (void)rng;
+    (void)aad_len; (void)aad;
+    (void)id_prover_len; (void)id_prover;
+    (void)id_verifier_len; (void)id_verifier;
+    (void)w0_len; (void)w0; (void)w1_len; (void)w1;
+    return -1;
+}
+
+int
+ccspake_verifier_init(void *ctx, const struct ccspake_cp *cp,
+    const struct ccspake_mac *mac, void *rng,
+    size_t aad_len, const uint8_t *aad,
+    size_t id_prover_len, const uint8_t *id_prover,
+    size_t id_verifier_len, const uint8_t *id_verifier,
+    size_t w0_len, const uint8_t *w0,
+    size_t L_len, const uint8_t *L)
+{
+    (void)ctx; (void)cp; (void)mac; (void)rng;
+    (void)aad_len; (void)aad;
+    (void)id_prover_len; (void)id_prover;
+    (void)id_verifier_len; (void)id_verifier;
+    (void)w0_len; (void)w0; (void)L_len; (void)L;
+    return -1;
+}
+
+int
+ccspake_kex_generate(void *ctx, size_t x_nbytes, uint8_t *x)
+{
+    (void)ctx; (void)x_nbytes; (void)x;
+    return -1;
+}
+
+int
+ccspake_kex_process(void *ctx, size_t y_nbytes, const uint8_t *y)
+{
+    (void)ctx; (void)y_nbytes; (void)y;
+    return -1;
+}
+
+int
+ccspake_mac_compute(void *ctx, size_t t_nbytes, uint8_t *t)
+{
+    (void)ctx; (void)t_nbytes; (void)t;
+    return -1;
+}
+
+int
+ccspake_mac_verify_and_get_session_key(void *ctx,
+    size_t peer_mac_len, const uint8_t *peer_mac,
+    size_t key_len, uint8_t *key)
+{
+    (void)ctx; (void)peer_mac_len; (void)peer_mac;
+    if (key != NULL && key_len > 0)
+        memset(key, 0, key_len);
+    return -1;
+}

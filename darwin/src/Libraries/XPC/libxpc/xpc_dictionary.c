@@ -85,6 +85,8 @@ nv2xpc(const nvlist_t *nv, mach_port_t (^port_deserializer)(int64_t port_id))
 				return xpc_date_create(nvlist_get_int64(nv, "date"));
 			} else if (strcmp(type, "data") == 0) {
 				return xpc_data_create(NULL, 0);
+			} else if (strcmp(type, "null") == 0) {
+				return xpc_null_create();
 			} else if (strcmp(type, "double") == 0) {
 				size_t value_size;
 				double *value = (double *)nvlist_get_binary(nv, "double", &value_size);
@@ -235,6 +237,11 @@ xpc2nv_primitive(nvlist_t *nv, const char *key, xpc_object_t value, int64_t (^po
 		xpc_api_misuse("Cannot serialize object of type shared memory");
 	} else if (xotmp->xo_xpc_type == XPC_TYPE_ERROR) {
 		xpc_api_misuse("Cannot serialize object of type error");
+	} else if (xotmp->xo_xpc_type == XPC_TYPE_NULL) {
+		inner_nv = nvlist_create_dictionary(0);
+		nvlist_add_string(inner_nv, NVLIST_XPC_TYPE, "null");
+		nvlist_add_nvlist(nv, key, inner_nv);
+		nvlist_destroy(inner_nv);
 	} else if (xotmp->xo_xpc_type == XPC_TYPE_DOUBLE) {
 		inner_nv = nvlist_create_dictionary(0);
 		nvlist_add_string(inner_nv, NVLIST_XPC_TYPE, "double");
@@ -271,11 +278,6 @@ xpc2nv(struct xpc_object *xo, int64_t (^port_serializer)(mach_port_t port))
 		nv = nvlist_create_dictionary(0);
 		debugf("nv = %p\n", nv);
 		xpc_dictionary_apply(xo, ^(const char *k, xpc_object_t v) {
-			/* Routing state for this process, not payload: a reply's send-once
-			 * reply port must not be sent back to the peer as a port. */
-			if (strcmp(k, XPC_RPORT) == 0 || strcmp(k, XPC_SEQID) == 0) {
-				return ((bool)true);
-			}
 			xpc2nv_primitive(nv, k, v, port_serializer);
 			xpc2nv_check(nv, k, v);
 			return ((bool)true);
@@ -310,7 +312,7 @@ xpc_dictionary_create(const char * const *keys, const xpc_object_t *values,
 	size_t i;
 	xpc_u val = {0};
 
-	xo = _xpc_prim_create(XPC_TYPE_DICTIONARY, val, count);
+	xo = _xpc_prim_create(XPC_TYPE_DICTIONARY, val, 0);
 	
 	for (i = 0; i < count; i++)
 		xpc_dictionary_set_value(xo, keys[i], values[i]);
@@ -322,19 +324,18 @@ xpc_object_t
 xpc_dictionary_create_reply(xpc_object_t original)
 {
 	struct xpc_object *xo, *xo_orig;
-	nvlist_t *nv;
-	xpc_u val;
 
 	xo_orig = original;
 	if ((xo_orig->xo_flags & _XPC_FROM_WIRE) == 0)
 		return (NULL);
 
 	xpc_object_t reply = xpc_dictionary_create(NULL, NULL, 0);
+	if (reply == NULL)
+		return (NULL);
 
-	mach_port_t rport = xpc_dictionary_copy_mach_send(original, XPC_RPORT);
-	if (rport != MACH_PORT_NULL) xpc_dictionary_set_mach_send(reply, XPC_RPORT, rport);
-	uint64_t seqid = xpc_dictionary_get_uint64(original, XPC_SEQID);
-	if (seqid != 0) xpc_dictionary_set_uint64(reply, XPC_SEQID, seqid);
+	xo = reply;
+	xo->xo_rport = xo_orig->xo_rport;
+	xo->xo_seqid = xo_orig->xo_seqid;
 
 	return reply;
 }

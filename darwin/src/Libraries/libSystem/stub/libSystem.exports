@@ -642,6 +642,7 @@ _xpc_release
 _xpc_get_type
 _xpc_equal
 _xpc_hash
+_xpc_copy
 _xpc_copy_description
 _xpc_null_create
 _xpc_bool_create
@@ -3036,3 +3037,15 @@ _launch_data_set_string
 _launch_get_fd
 _malloc_printf
 _malloc_zone_check
+_ccrng
+_ccspake_cp_256
+_ccspake_kex_generate
+_ccspake_kex_process
+_ccspake_mac_compute
+_ccspake_mac_hkdf_hmac_sha256
+_ccspake_mac_verify_and_get_session_key
+_ccspake_prover_init
+_ccspake_sizeof_ctx
+_ccspake_sizeof_point
+_ccspake_sizeof_w
+_ccspake_verifier_init

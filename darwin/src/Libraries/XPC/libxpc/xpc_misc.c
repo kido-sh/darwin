@@ -231,6 +231,29 @@ xpc_copy_entitlement_for_token(const char *key __unused, audit_token_t *token __
 extern kern_return_t
 mach_msg_send(mach_msg_header_t *header);
 
+/*
+ * Acquire one send right to move in an OOL ports descriptor. Fileports and
+ * forwarded endpoints only hold a send right (no receive right), so bump the
+ * existing send right with mach_port_mod_refs instead of MAKE_SEND.
+ */
+static void
+xpc_prepare_send_right(mach_port_t port)
+{
+	mach_port_type_t ptype = 0;
+	kern_return_t kr;
+
+	(void)mach_port_type(mach_task_self(), port, &ptype);
+	if (ptype & MACH_PORT_TYPE_SEND) {
+		kr = mach_port_mod_refs(mach_task_self(), port,
+		    MACH_PORT_RIGHT_SEND, 1);
+		xpc_assert(kr == KERN_SUCCESS, "mach_port_mod_refs() failed");
+	} else {
+		kr = mach_port_insert_right(mach_task_self(), port, port,
+		    MACH_MSG_TYPE_MAKE_SEND);
+		xpc_assert(kr == KERN_SUCCESS, "mach_port_insert_right() failed");
+	}
+}
+
 int
 xpc_pipe_routine_reply(xpc_object_t xobj)
 {
@@ -258,6 +281,7 @@ xpc_pipe_routine_reply(xpc_object_t xobj)
 			port_set.buffer = realloc(port_set.buffer, port_set.buffer_size * sizeof(mach_port_t));
 		}
 
+		xpc_prepare_send_right(port);
 		port_set.buffer[port_index] = port;
 		return port_index;
 	});
@@ -277,9 +301,9 @@ xpc_pipe_routine_reply(xpc_object_t xobj)
 		return EINVAL;
 	}
 
-	mach_port_t rport = xpc_dictionary_copy_mach_send(xobj, XPC_RPORT);
+	mach_port_t rport = xo->xo_rport;
 	mach_port_type_t rtype = 0;
-	xpc_assert(rport != MACH_PORT_NULL, "'%s' key not found in reply", XPC_RPORT);
+	xpc_assert(rport != MACH_PORT_NULL, "reply dictionary has no remote port");
 	/* xpc_pipe_routine sends a send-once reply right; older clients a send right. */
 	(void)mach_port_type(mach_task_self(), rport, &rtype);
 	message->header.msgh_size = (mach_msg_size_t)msg_size;
@@ -288,8 +312,8 @@ xpc_pipe_routine_reply(xpc_object_t xobj)
 	    MACH_MSG_TYPE_MAKE_SEND) | MACH_MSGH_BITS_COMPLEX;
 	message->header.msgh_remote_port = rport;
 	message->header.msgh_local_port = MACH_PORT_NULL;
-	message->id = xpc_dictionary_get_uint64(xobj, XPC_SEQID);
-	xpc_assert(message->id != 0, "'%s' key not found in reply", XPC_SEQID);
+	message->id = xo->xo_seqid;
+	xpc_assert(message->id != 0, "reply dictionary has no sequence number");
 
 	/* Designated: on LP64 size/count follow the bitfields, not the address. */
 	const mach_msg_ool_descriptor_t ool_data = {
@@ -305,7 +329,7 @@ xpc_pipe_routine_reply(xpc_object_t xobj)
 		.count = (mach_msg_size_t)port_set.port_count,
 		.deallocate = FALSE,
 		.copy = MACH_MSG_VIRTUAL_COPY,
-		.disposition = MACH_MSG_TYPE_MAKE_SEND,
+		.disposition = MACH_MSG_TYPE_MOVE_SEND,
 		.type = MACH_MSG_OOL_PORTS_DESCRIPTOR,
 	};
 
@@ -365,9 +389,7 @@ xpc_pipe_send_local(xpc_object_t xobj, mach_port_t dst, mach_port_t local,
 			port_set.buffer = realloc(port_set.buffer, port_set.buffer_size * sizeof(mach_port_t));
 		}
 
-		kern_return_t kr = mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND);
-		xpc_assert(kr == KERN_SUCCESS, "mach_port_insert_right() failed");
-
+		xpc_prepare_send_right(port);
 		port_set.buffer[port_index] = port;
 		return port_index;
 	});
@@ -441,10 +463,9 @@ xpc_pipe_receive(mach_port_t local, mach_port_t *remote, xpc_object_t *result,
 	struct xpc_message *message = &buffer.message;
 	mach_msg_header_t *request = &message->header;
 	mach_msg_audit_trailer_t *trailer;
-	struct xpc_object *xo = NULL, *xotmp;
+	struct xpc_object *xo = NULL;
 	nvlist_t *nv;
 	kern_return_t kr;
-	xpc_u val;
 
 	*result = NULL;
 	memset(&buffer, 0, sizeof(buffer));
@@ -489,15 +510,8 @@ xpc_pipe_receive(mach_port_t local, mach_port_t *remote, xpc_object_t *result,
 	if (xo->xo_audit_token != NULL)
 		memcpy(xo->xo_audit_token, &trailer->msgh_audit, sizeof(trailer->msgh_audit));
 
-	val.port = request->msgh_remote_port;
-	xotmp = _xpc_prim_create(XPC_TYPE_ENDPOINT, val, 0);
-	xpc_dictionary_set_value_nokeycheck(xo, XPC_RPORT, xotmp);
-	xpc_release(xotmp);
-
-	xotmp = xpc_uint64_create(message->id);
-	xpc_dictionary_set_value_nokeycheck(xo, XPC_SEQID, xotmp);
-	xpc_release(xotmp);
-
+	xo->xo_rport = request->msgh_remote_port;
+	xo->xo_seqid = message->id;
 	xo->xo_flags |= _XPC_FROM_WIRE;
 	*result = xo;
 	return (0);
@@ -617,8 +631,8 @@ xpc_pipe_try_receive(mach_port_t portset, xpc_object_t *requestobj, mach_port_t 
 	xo->xo_audit_token = malloc(sizeof(*auditp));
 	memcpy(xo->xo_audit_token, auditp, sizeof(*auditp));
 
-	xpc_dictionary_set_mach_send(xo, XPC_RPORT, request->msgh_remote_port);
-	xpc_dictionary_set_uint64(xo, XPC_SEQID, message->id);
+	xo->xo_rport = request->msgh_remote_port;
+	xo->xo_seqid = message->id;
 	xo->xo_flags |= _XPC_FROM_WIRE;
 	*requestobj = xo;
 	free(message);
@@ -626,6 +640,90 @@ xpc_pipe_try_receive(mach_port_t portset, xpc_object_t *requestobj, mach_port_t 
 	return (0);
 }
 
+
+static xpc_object_t
+xpc_copy_depth(xpc_object_t obj, int depth)
+{
+	struct xpc_object *xo;
+	xpc_type_t type;
+
+	if (obj == NULL || depth > 64)
+		return (NULL);
+
+	xo = (struct xpc_object *)obj;
+	type = xo->xo_xpc_type;
+
+	if (type == XPC_TYPE_DICTIONARY) {
+		xpc_object_t copy = xpc_dictionary_create(NULL, NULL, 0);
+		if (copy == NULL)
+			return (NULL);
+		xpc_dictionary_apply(obj, ^(const char *k, xpc_object_t v) {
+			xpc_object_t vc = xpc_copy_depth(v, depth + 1);
+			if (vc != NULL) {
+				xpc_dictionary_set_value(copy, k, vc);
+				xpc_release(vc);
+			}
+			return ((bool)true);
+		});
+		return (copy);
+	}
+	if (type == XPC_TYPE_ARRAY) {
+		xpc_object_t copy = xpc_array_create(NULL, 0);
+		if (copy == NULL)
+			return (NULL);
+		xpc_array_apply(obj, ^(size_t idx __unused, xpc_object_t v) {
+			xpc_object_t vc = xpc_copy_depth(v, depth + 1);
+			if (vc != NULL) {
+				xpc_array_append_value(copy, vc);
+				xpc_release(vc);
+			}
+			return ((bool)true);
+		});
+		return (copy);
+	}
+	if (type == XPC_TYPE_NULL)
+		return (xpc_null_create());
+	if (type == XPC_TYPE_BOOL)
+		return (xpc_bool_create(xpc_bool_get_value(obj)));
+	if (type == XPC_TYPE_INT64)
+		return (xpc_int64_create(xpc_int64_get_value(obj)));
+	if (type == XPC_TYPE_UINT64)
+		return (xpc_uint64_create(xpc_uint64_get_value(obj)));
+	if (type == XPC_TYPE_DOUBLE)
+		return (xpc_double_create(xpc_double_get_value(obj)));
+	if (type == XPC_TYPE_DATE)
+		return (xpc_date_create(xpc_date_get_value(obj)));
+	if (type == XPC_TYPE_STRING)
+		return (xpc_string_create(xpc_string_get_string_ptr(obj)));
+	if (type == XPC_TYPE_DATA)
+		return (xpc_data_create(xpc_data_get_bytes_ptr(obj),
+		    xpc_data_get_length(obj)));
+	if (type == XPC_TYPE_UUID)
+		return (xpc_uuid_create(xpc_uuid_get_bytes(obj)));
+	if (type == XPC_TYPE_FD) {
+		int fd = xpc_fd_dup(obj);
+		if (fd < 0)
+			return (NULL);
+		xpc_object_t res = xpc_fd_create(fd);
+		close(fd);
+		return (res);
+	}
+	if (type == XPC_TYPE_ENDPOINT) {
+		xpc_u val;
+		val.port = xo->xo_port;
+		if (MACH_PORT_VALID(val.port))
+			(void)mach_port_mod_refs(mach_task_self(), val.port,
+			    MACH_PORT_RIGHT_SEND, 1);
+		return (_xpc_prim_create(XPC_TYPE_ENDPOINT, val, 0));
+	}
+	return (NULL);
+}
+
+xpc_object_t
+xpc_copy(xpc_object_t obj)
+{
+	return (xpc_copy_depth(obj, 0));
+}
 
 int
 xpc_call_wakeup(mach_port_t rport, int retcode)

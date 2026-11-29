@@ -31,6 +31,7 @@
 #include "nv.h"
 #include <os/log.h>
 #include <os/object_private.h>
+#include <pthread.h>
 
 
 #include <sys/queue.h> // to get TAILQ_HEAD() (real header is sys/queue.h; upstream typo)
@@ -41,9 +42,6 @@
 	do { \
 		os_log(_pd_xpc_log(), msg, ##__VA_ARGS__); \
 	} while(0);
-
-#define	XPC_SEQID	"XPC sequence number"
-#define	XPC_RPORT	"XPC remote port"
 
 #define _XPC_TYPE_INVALID (&_xpc_type_int64)
 __XNU_PRIVATE_EXTERN extern XPC_TYPE(_xpc_type_invalid);
@@ -89,6 +87,14 @@ struct xpc_object {
 	 * to the handler; NULL on any object the process built itself. Borrowed,
 	 * not retained - the connection outlives the message it delivers.
 	 */
+	/*
+	 * Wire routing state for a received message or reply dictionary.
+	 * Stored out-of-band on the object rather than as dictionary entries
+	 * so xpc_dictionary_apply() and xpc_dictionary_get_count() expose
+	 * only caller-supplied payload keys.
+	 */
+	mach_port_t		xo_rport;
+	uint64_t		xo_seqid;
 	xpc_connection_t	xo_remote_connection;
 	TAILQ_ENTRY(xpc_object) xo_link;
 };
@@ -133,6 +139,7 @@ struct xpc_connection {
 	pid_t			xc_remote_pid;
 	au_asid_t		xc_remote_asid;
 	audit_token_t		xc_remote_audit_token;
+	pthread_mutex_t		xc_lock;
 	TAILQ_HEAD(, xpc_pending_call) xc_pending;
 	TAILQ_HEAD(, xpc_connection) xc_peers;
 	TAILQ_ENTRY(xpc_connection) xc_link;

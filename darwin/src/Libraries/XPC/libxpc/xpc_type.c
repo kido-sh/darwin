@@ -160,6 +160,8 @@ _xpc_prim_create_flags(xpc_type_t type, xpc_u value, size_t size, uint16_t flags
 	xo->xo_flags = flags;
 	xo->xo_u = value;
 	xo->xo_audit_token = NULL;
+	xo->xo_rport = MACH_PORT_NULL;
+	xo->xo_seqid = 0;
 
 	if (type == XPC_TYPE_DICTIONARY)
 		TAILQ_INIT(&xo->xo_dict);
@@ -335,8 +337,9 @@ xpc_data_create(const void *bytes, size_t length)
 {
 	xpc_u val;
 
-	val.ptr = (uintptr_t)malloc(length);
-	memcpy((void *)val.ptr, bytes, length);
+	val.ptr = (uintptr_t)malloc(length > 0 ? length : 1);
+	if (length > 0 && bytes != NULL)
+		memcpy((void *)val.ptr, bytes, length);
 	return _xpc_prim_create(XPC_TYPE_DATA, val, length);
 }
 
