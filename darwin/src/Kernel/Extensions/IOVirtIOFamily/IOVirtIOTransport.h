@@ -12,6 +12,92 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
+// Single-register non-writeback MMIO helpers for VirtIO PCI BARs.
+// Prevents -O2 from emitting post-index or paired loads/stores (ISV=0 / NISV)
+// that hypervisors (macOS HVF / Linux ARM64 KVM) silently drop or reject.
+static inline uint8_t
+virtioMMIORead8(volatile uint8_t *base, uint32_t off)
+{
+    volatile uint8_t *addr = base + off;
+#if defined(__arm64__)
+    uint32_t val;
+    __asm__ volatile ("ldrb %w0, [%1]" : "=r"(val) : "r"(addr) : "memory");
+    return (uint8_t)val;
+#else
+    return *addr;
+#endif
+}
+
+static inline uint16_t
+virtioMMIORead16(volatile uint8_t *base, uint32_t off)
+{
+    volatile uint16_t *addr = (volatile uint16_t *)(base + off);
+#if defined(__arm64__)
+    uint32_t val;
+    __asm__ volatile ("ldrh %w0, [%1]" : "=r"(val) : "r"(addr) : "memory");
+    return (uint16_t)val;
+#else
+    return *addr;
+#endif
+}
+
+static inline uint32_t
+virtioMMIORead32(volatile uint8_t *base, uint32_t off)
+{
+    volatile uint32_t *addr = (volatile uint32_t *)(base + off);
+#if defined(__arm64__)
+    uint32_t val;
+    __asm__ volatile ("ldr %w0, [%1]" : "=r"(val) : "r"(addr) : "memory");
+    return val;
+#else
+    return *addr;
+#endif
+}
+
+static inline void
+virtioMMIOWrite8(volatile uint8_t *base, uint32_t off, uint8_t val)
+{
+    volatile uint8_t *addr = base + off;
+#if defined(__arm64__)
+    __asm__ volatile ("strb %w0, [%1]" :: "r"((uint32_t)val), "r"(addr) : "memory");
+#else
+    *addr = val;
+#endif
+}
+
+static inline void
+virtioMMIOWrite16(volatile uint8_t *base, uint32_t off, uint16_t val)
+{
+    volatile uint16_t *addr = (volatile uint16_t *)(base + off);
+#if defined(__arm64__)
+    __asm__ volatile ("strh %w0, [%1]" :: "r"((uint32_t)val), "r"(addr) : "memory");
+#else
+    *addr = val;
+#endif
+}
+
+static inline void
+virtioMMIOWrite32(volatile uint8_t *base, uint32_t off, uint32_t val)
+{
+    volatile uint32_t *addr = (volatile uint32_t *)(base + off);
+#if defined(__arm64__)
+    __asm__ volatile ("str %w0, [%1]" :: "r"(val), "r"(addr) : "memory");
+#else
+    *addr = val;
+#endif
+}
+
+static inline void
+virtioMMIOWrite64(volatile uint8_t *base, uint32_t off, uint64_t val)
+{
+    volatile uint64_t *addr = (volatile uint64_t *)(base + off);
+#if defined(__arm64__)
+    __asm__ volatile ("str %0, [%1]" :: "r"(val), "r"(addr) : "memory");
+#else
+    *addr = val;
+#endif
+}
+
 // One split virtqueue: descriptor table + avail ring + used ring, each a
 // separate physically-contiguous allocation.
 struct VirtQueue {

@@ -83,7 +83,7 @@ VirtioFSDevice::start(IOService *provider)
     volatile uint8_t *cfg = fTransport.deviceConfig();
     char tag[37] = {};
     for (unsigned i = 0; cfg && i < 36 && i < fTransport.deviceConfigLength(); i++)
-        tag[i] = (char)cfg[i];
+        tag[i] = (char)virtioMMIORead8(cfg, i);
 
     if (!tag[0] || !fTransport.negotiateFeatures(features) || !setupQueues() || !setupSlots() ||
         !setupInterrupt()) {
@@ -251,7 +251,8 @@ VirtioFSDevice::drainLocked(unsigned q)
 
     if (fDead)
         return;
-    uint16_t pending = (uint16_t)(((volatile VRingUsedHdr *)vq->used)->idx - vq->lastUsedIdx);
+    uint16_t pending = (uint16_t)(__atomic_load_n(&((volatile VRingUsedHdr *)vq->used)->idx, __ATOMIC_ACQUIRE) -
+                                  vq->lastUsedIdx);
     if (pending > vq->queueSize - vq->numFree) {
         failLocked(true);
         return;
@@ -269,12 +270,12 @@ VirtioFSDevice::drainLocked(unsigned q)
             putSlotLocked(slot);
         } else if (slot->async) {
             slot->used = used;
-            __atomic_store_n(&slot->replied, true, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot->replied, true, __ATOMIC_RELEASE);
             slot->next = fReaped;
             fReaped = slot;
         } else {
             slot->used = used;
-            __atomic_store_n(&slot->replied, true, __ATOMIC_RELAXED);
+            __atomic_store_n(&slot->replied, true, __ATOMIC_RELEASE);
             IOLockWakeup(fLock, slot, true);
         }
     }
@@ -336,7 +337,7 @@ VirtioFSDevice::pauseLocked(void *event, bool reap)
 static bool
 slotReplied(void *slot)
 {
-    return __atomic_load_n(&((VirtioFSSlot *)slot)->replied, __ATOMIC_RELAXED);
+    return __atomic_load_n(&((VirtioFSSlot *)slot)->replied, __ATOMIC_ACQUIRE);
 }
 
 void
@@ -355,8 +356,9 @@ VirtioFSDevice::spinLocked(virtiofs_poll_t done, void *arg, uint32_t datalen)
     bool ready = true;
     while (ready && !done(arg) && !fDead && mach_absolute_time() < limit) {
         unlockAndReap();
-        while (!(ready = used->idx != __atomic_load_n(&vq->lastUsedIdx, __ATOMIC_RELAXED)) && !done(arg) &&
-               mach_absolute_time() < limit)
+        while (!(ready = __atomic_load_n(&used->idx, __ATOMIC_ACQUIRE) !=
+                         __atomic_load_n(&vq->lastUsedIdx, __ATOMIC_RELAXED)) &&
+               !done(arg) && mach_absolute_time() < limit)
             __builtin_arm_yield();
         IOLockLock(fLock);
         if (ready)

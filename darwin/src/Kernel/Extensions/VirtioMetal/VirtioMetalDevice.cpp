@@ -63,7 +63,7 @@ struct VirtioMetalSlot {
 static inline uint32_t
 mmioRead32(volatile uint8_t *base, unsigned off)
 {
-    return OSReadLittleInt32((const void *)base, off);
+    return virtioMMIORead32(base, off);
 }
 
 static inline uint64_t
@@ -522,7 +522,8 @@ VirtioMetalDevice::drainLocked()
     uint16_t head = 0;
     bool freed = false;
 
-    uint16_t pending = (uint16_t)(((volatile VRingUsedHdr *)vq->used)->idx - vq->lastUsedIdx);
+    uint16_t pending = (uint16_t)(__atomic_load_n(&((volatile VRingUsedHdr *)vq->used)->idx, __ATOMIC_ACQUIRE) -
+                                  vq->lastUsedIdx);
     if (pending > vq->queueSize - vq->numFree) {
         failLocked(true);
         return;

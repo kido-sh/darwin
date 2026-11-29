@@ -126,7 +126,7 @@ bool IOVirtIONet::readMACAddress()
         return false;
 
     for (int i = 0; i < 6; i++)
-        fMACAddress.bytes[i] = cfg[i];
+        fMACAddress.bytes[i] = virtioMMIORead8(cfg, (uint32_t)i);
     return true;
 }
 

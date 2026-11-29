@@ -52,13 +52,13 @@ enum {
     kCommonCfgLength           = 56,
 };
 
-static inline void w8(volatile uint8_t *p, uint8_t v)   { *p = v; }
-static inline void w16(volatile uint8_t *p, uint16_t v) { *(volatile uint16_t *)p = v; }
-static inline void w32(volatile uint8_t *p, uint32_t v) { *(volatile uint32_t *)p = v; }
-static inline void w64(volatile uint8_t *p, uint64_t v) { *(volatile uint64_t *)p = v; }
-static inline uint8_t  r8(volatile uint8_t *p)  { return *p; }
-static inline uint16_t r16(volatile uint8_t *p) { return *(volatile uint16_t *)p; }
-static inline uint32_t r32(volatile uint8_t *p) { return *(volatile uint32_t *)p; }
+static inline void w8(volatile uint8_t *p, uint8_t v)   { virtioMMIOWrite8(p, 0, v); }
+static inline void w16(volatile uint8_t *p, uint16_t v) { virtioMMIOWrite16(p, 0, v); }
+static inline void w32(volatile uint8_t *p, uint32_t v) { virtioMMIOWrite32(p, 0, v); }
+static inline void w64(volatile uint8_t *p, uint64_t v) { virtioMMIOWrite64(p, 0, v); }
+static inline uint8_t  r8(volatile uint8_t *p)  { return virtioMMIORead8(p, 0); }
+static inline uint16_t r16(volatile uint8_t *p) { return virtioMMIORead16(p, 0); }
+static inline uint32_t r32(volatile uint8_t *p) { return virtioMMIORead32(p, 0); }
 
 // Standard PCI BAR sizing dance: disable decode, write all-ones, read
 // back the size mask, restore. Needed because QEMU frequently mis-tags
@@ -418,7 +418,7 @@ IOVirtIOTransport::addDescChain(VirtQueue *vq, const VirtIOChainEntry *entries, 
     if (vq->stalled) {
         volatile VRingUsedHdr *uh = (volatile VRingUsedHdr *)vq->used;
         OSSynchronizeIO();
-        vq->lastUsedIdx = uh->idx;
+        vq->lastUsedIdx = __atomic_load_n(&uh->idx, __ATOMIC_ACQUIRE);
         vq->stalled = false;
     }
 
@@ -442,11 +442,12 @@ IOVirtIOTransport::addDescChain(VirtQueue *vq, const VirtIOChainEntry *entries, 
     (void)prev;
     vq->nextFreeDesc = (uint16_t)(vq->nextFreeDesc + count);
 
-    VRingAvailHdr *ah = (VRingAvailHdr *)vq->avail;
-    uint16_t *ring = (uint16_t *)((uint8_t *)vq->avail + sizeof(VRingAvailHdr));
-    ring[ah->idx % vq->queueSize] = head;
+    volatile VRingAvailHdr *ah = (volatile VRingAvailHdr *)vq->avail;
+    volatile uint16_t *ring = (volatile uint16_t *)((uint8_t *)vq->avail + sizeof(VRingAvailHdr));
+    uint16_t curIdx = __atomic_load_n(&ah->idx, __ATOMIC_RELAXED);
+    ring[curIdx % vq->queueSize] = head;
     OSSynchronizeIO();
-    ah->idx = (uint16_t)(ah->idx + 1);
+    __atomic_store_n(&ah->idx, (uint16_t)(curIdx + 1), __ATOMIC_RELEASE);
     OSSynchronizeIO();
 
     return head;
@@ -465,7 +466,7 @@ IOVirtIOTransport::pollForCompletion(VirtQueue *vq, unsigned timeoutMs, uint32_t
 {
     volatile VRingUsedHdr *uh = (volatile VRingUsedHdr *)vq->used;
 
-    if (uh->idx == vq->lastUsedIdx) {
+    if (__atomic_load_n(&uh->idx, __ATOMIC_ACQUIRE) == vq->lastUsedIdx) {
         if (timeoutMs == 0)
             return false; // non-blocking: nothing ready yet
 
@@ -474,7 +475,7 @@ IOVirtIOTransport::pollForCompletion(VirtQueue *vq, unsigned timeoutMs, uint32_t
         // first so cache-hot completions are picked up in microseconds, and
         // only then fall back to sleeping.
         unsigned spun = 0;
-        while (uh->idx == vq->lastUsedIdx && spun < kSpinPollUsecs) {
+        while (__atomic_load_n(&uh->idx, __ATOMIC_ACQUIRE) == vq->lastUsedIdx && spun < kSpinPollUsecs) {
             IODelay(1);
             spun++;
         }
@@ -482,7 +483,7 @@ IOVirtIOTransport::pollForCompletion(VirtQueue *vq, unsigned timeoutMs, uint32_t
         // IOSleep(1) really waits for the next scheduler tick, which under emulation is several
         // milliseconds per request. Sleep in 100 us slices on the precise timer instead
         uint64_t waitedUs = 0;
-        while (uh->idx == vq->lastUsedIdx) {
+        while (__atomic_load_n(&uh->idx, __ATOMIC_ACQUIRE) == vq->lastUsedIdx) {
             delay_for_interval(100, kMicrosecondScale);
             waitedUs += 100;
             if (waitedUs >= (uint64_t)timeoutMs * 1000) {
@@ -495,8 +496,8 @@ IOVirtIOTransport::pollForCompletion(VirtQueue *vq, unsigned timeoutMs, uint32_t
     OSSynchronizeIO();
 
     if (outLen || outId) {
-        VRingUsedElem *ring = (VRingUsedElem *)((uint8_t *)vq->used + sizeof(VRingUsedHdr));
-        VRingUsedElem *elem = &ring[vq->lastUsedIdx % vq->queueSize];
+        volatile VRingUsedElem *ring = (volatile VRingUsedElem *)((uint8_t *)vq->used + sizeof(VRingUsedHdr));
+        volatile VRingUsedElem *elem = &ring[vq->lastUsedIdx % vq->queueSize];
         if (outLen) *outLen = elem->len;
         if (outId)  *outId  = (uint16_t)elem->id;
     }
@@ -542,11 +543,12 @@ IOVirtIOTransport::addDescChainFree(VirtQueue *vq, const VirtIOChainEntry *entri
     }
     vq->numFree = (uint16_t)(vq->numFree - count);
 
-    VRingAvailHdr *ah = (VRingAvailHdr *)vq->avail;
-    uint16_t *ring = (uint16_t *)((uint8_t *)vq->avail + sizeof(VRingAvailHdr));
-    ring[ah->idx % vq->queueSize] = head;
+    volatile VRingAvailHdr *ah = (volatile VRingAvailHdr *)vq->avail;
+    volatile uint16_t *ring = (volatile uint16_t *)((uint8_t *)vq->avail + sizeof(VRingAvailHdr));
+    uint16_t curIdx = __atomic_load_n(&ah->idx, __ATOMIC_RELAXED);
+    ring[curIdx % vq->queueSize] = head;
     OSSynchronizeIO();
-    ah->idx = (uint16_t)(ah->idx + 1);
+    __atomic_store_n(&ah->idx, (uint16_t)(curIdx + 1), __ATOMIC_RELEASE);
     OSSynchronizeIO();
 
     return head;

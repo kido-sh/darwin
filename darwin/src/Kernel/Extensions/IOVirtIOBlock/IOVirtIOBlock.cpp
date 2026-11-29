@@ -27,7 +27,7 @@ enum {
 static uint32_t
 cfgRead32(volatile uint8_t *cfg, unsigned off)
 {
-    return OSReadLittleInt32((void *)cfg, off);
+    return virtioMMIORead32(cfg, off);
 }
 
 static uint64_t
