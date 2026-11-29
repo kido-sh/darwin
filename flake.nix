@@ -43,6 +43,12 @@
         yozora = darwin.yozoraArm64Build;
         minato = darwin.minatoArm64Build;
         mio = darwin.mioArm64Build;
+        harfbuzz = darwin.harfbuzzArm64Build;
+        desktop-fonts = darwin.desktopFontsBuild;
+        skylight = darwin.skyLightArm64Build;
+        coregraphics = darwin.coreGraphicsArm64Build;
+        coretext = darwin.coreTextArm64Build;
+        appkit = darwin.appKitArm64Build;
         arm64e-tests = darwin.arm64eTestsBuild;
         curl = darwin.curlArm64Build;
         libressl = darwin.libresslArm64eBuild;

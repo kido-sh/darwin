@@ -222,6 +222,32 @@ let
     "src/Frameworks/Yozora"
     "src/Frameworks/Suisei/suisei_ir.h"
   ];
+  skyLightSource = sourceWith "kido-skylight-source" [
+    "src/Frameworks/SkyLight"
+    "src/Frameworks/Yozora/YozoraClient.h"
+    "src/Frameworks/Yozora/yozora_proto.h"
+    "src/Frameworks/Suisei/suisei_ir.h"
+    "src/Frameworks/IOSurface/IOSurface.h"
+  ];
+  coreGraphicsSource = sourceWith "kido-coregraphics-source" [
+    "src/Frameworks/CoreGraphics"
+    "src/Frameworks/Metal/kmtl_proto.h"
+  ];
+  coreTextSource = sourceWith "kido-coretext-source" [
+    "src/Frameworks/CoreText"
+    "src/Frameworks/CoreGraphics/Headers"
+  ];
+  appKitSource = sourceWith "kido-appkit-source" [
+    "src/Frameworks/AppKit"
+    "src/Frameworks/CoreText/Headers"
+    "src/Frameworks/CoreGraphics/Headers"
+    "src/Frameworks/SkyLight/Headers"
+    "src/Frameworks/Yozora/YozoraClient.h"
+    "src/Frameworks/Yozora/yozora_proto.h"
+    "src/Frameworks/Suisei/suisei_ir.h"
+    "src/Frameworks/IOSurface/IOSurface.h"
+    "src/Frameworks/Metal/kmtl_proto.h"
+  ];
   minatoSource = sourceWith "kido-minato-source" [
     "src/Minato"
     "src/Mio/MioJSON.h"
@@ -244,8 +270,11 @@ let
 
 in {
   inherit
+    appKitSource
     coreFoundationSource
+    coreGraphicsSource
     coreServicesSource
+    coreTextSource
     foundationSource
     ioSurfaceSource
     iokitCFSource
@@ -259,6 +288,7 @@ in {
     objcSource
     quartzCoreSource
     securitySource
+    skyLightSource
     suiseiSource
     swVersSource
     symptomReporterSource

@@ -20,8 +20,11 @@ let
     inherit pkgs sourceWith sourceWithExtraFilter frameworkHeadersOnly libSystemSourcePaths;
   };
   inherit (sources)
+    appKitSource
     coreFoundationSource
+    coreGraphicsSource
     coreServicesSource
+    coreTextSource
     foundationSource
     ioSurfaceSource
     iokitCFSource
@@ -35,6 +38,7 @@ let
     objcSource
     quartzCoreSource
     securitySource
+    skyLightSource
     suiseiSource
     swVersSource
     symptomReporterSource
@@ -297,6 +301,50 @@ let
     foundation = foundationArm64Build;
     suisei = suiseiArm64Build;
     yozora = yozoraArm64Build;
+  };
+  harfbuzzArm64Build = mkArm64Build ./third-party/harfbuzz {
+    inherit appleSdk;
+  };
+  desktopFontsBuild = pkgs.callPackage ./apple/desktop-fonts.nix { };
+  skyLightArm64Build = mkArm64Build ./apple/skylight.nix {
+    src = skyLightSource;
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    iosurface = ioSurfaceArm64Build;
+    suisei = suiseiArm64Build;
+    yozora = yozoraArm64Build;
+  };
+  coreGraphicsArm64Build = mkArm64Build ./apple/coregraphics.nix {
+    src = coreGraphicsSource;
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    metal = metalArm64Build;
+    skylight = skyLightArm64Build;
+  };
+  coreTextArm64Build = mkArm64Build ./apple/coretext.nix {
+    src = coreTextSource;
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    metal = metalArm64Build;
+    coregraphics = coreGraphicsArm64Build;
+    harfbuzz = harfbuzzArm64Build;
+  };
+  appKitArm64Build = mkArm64Build ./apple/appkit.nix {
+    src = appKitSource;
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    metal = metalArm64Build;
+    quartzcore = quartzCoreArm64Build;
+    iosurface = ioSurfaceArm64Build;
+    suisei = suiseiArm64Build;
+    yozora = yozoraArm64Build;
+    skylight = skyLightArm64Build;
+    coregraphics = coreGraphicsArm64Build;
+    coretext = coreTextArm64Build;
   };
   xcselectArm64eBuild = mkArm64Build ./apple/xcselect.nix {
     src = xcselectSource;
@@ -595,14 +643,19 @@ let
 in
 {
   inherit
+    appKitArm64Build
     arm64eTestsBuild
     kernelSource
     certificatesBundleBuild
     compatStubsArm64eBuild
+    coreGraphicsArm64Build
     coreServicesArm64Build
+    coreTextArm64Build
     curlArm64Build
+    desktopFontsBuild
     expatArm64eBuild
     foundationArm64Build
+    harfbuzzArm64Build
     iconvArm64eBuild
     kernelArm64VirtBuild
     kextsArm64Build
@@ -625,6 +678,7 @@ in
     nghttp2Arm64eBuild
     quartzCoreArm64Build
     ioSurfaceArm64Build
+    skyLightArm64Build
     suiseiArm64Build
     yozoraArm64Build
     securityArm64Build
