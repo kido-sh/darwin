@@ -108,6 +108,17 @@
     return [_names count] > 0 ? [_names objectAtIndex:0] : nil;
 }
 
+- (NSString *)localizedName {
+    NSString *hostName = [self name];
+    if (hostName == nil) {
+        return nil;
+    }
+    if ([hostName hasSuffix:@".local"] && [hostName length] > 6) {
+        return [hostName substringToIndex:[hostName length] - 6];
+    }
+    return hostName;
+}
+
 - (NSArray *)names {
     return _names;
 }

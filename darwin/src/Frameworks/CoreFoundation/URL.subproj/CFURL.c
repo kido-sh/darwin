@@ -5450,11 +5450,23 @@ CONST_STRING_DECL(kCFURLUbiquitousItemDownloadingStatusCurrent, "NSURLUbiquitous
 #if !DEPLOYMENT_RUNTIME_SWIFT
 
 // Foundation's names for the keys, which CoreFoundation exports on macOS
+CONST_STRING_DECL(NSURLContentModificationDateKey, "NSURLContentModificationDateKey");
+CONST_STRING_DECL(NSURLCreationDateKey, "NSURLCreationDateKey");
+CONST_STRING_DECL(NSURLFileAllocatedSizeKey, "NSURLFileAllocatedSizeKey");
+CONST_STRING_DECL(NSURLFileSizeKey, "NSURLFileSizeKey");
 CONST_STRING_DECL(NSURLIsAliasFileKey, "NSURLIsAliasFileKey");
 CONST_STRING_DECL(NSURLIsDirectoryKey, "NSURLIsDirectoryKey");
+CONST_STRING_DECL(NSURLIsExecutableKey, "NSURLIsExecutableKey");
+CONST_STRING_DECL(NSURLIsHiddenKey, "NSURLIsHiddenKey");
+CONST_STRING_DECL(NSURLIsPackageKey, "NSURLIsPackageKey");
 CONST_STRING_DECL(NSURLIsReadableKey, "NSURLIsReadableKey");
+CONST_STRING_DECL(NSURLIsRegularFileKey, "NSURLIsRegularFileKey");
 CONST_STRING_DECL(NSURLIsSymbolicLinkKey, "NSURLIsSymbolicLinkKey");
+CONST_STRING_DECL(NSURLIsWritableKey, "NSURLIsWritableKey");
+CONST_STRING_DECL(NSURLNameKey, "NSURLNameKey");
+CONST_STRING_DECL(NSURLPathKey, "NSURLPathKey");
 CONST_STRING_DECL(NSURLTagNamesKey, "NSURLTagNamesKey");
+CONST_STRING_DECL(NSURLTotalFileSizeKey, "NSURLTotalFileSizeKey");
 CONST_STRING_DECL(NSURLVolumeIdentifierKey, "NSURLVolumeIdentifierKey");
 
 CONST_STRING_DECL(kCFURLKeysOfUnsetValuesKey, "NSURLKeysOfUnsetValuesKey");

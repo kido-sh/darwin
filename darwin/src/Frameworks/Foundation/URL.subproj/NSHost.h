@@ -23,6 +23,7 @@
 + (NSHost *)hostWithAddress:(NSString *)address;
 
 - (NSString *)name;
+- (NSString *)localizedName;
 - (NSArray *)names;
 - (NSString *)address;
 - (NSArray *)addresses;
