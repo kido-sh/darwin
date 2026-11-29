@@ -49,6 +49,7 @@ typedef struct minato_telemetry {
 @property (nonatomic) uint32_t clientWinID;
 @property (nonatomic) uint32_t surfaceID;
 @property (nonatomic) pid_t peerPID;
+@property (nonatomic) uid_t peerEUID;
 @property (nonatomic, copy) NSString *appID;
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic) yz_rect_t logicalBounds;

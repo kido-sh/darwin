@@ -32,6 +32,9 @@
 - (BOOL)renderFrameWithCompositor:(MinatoCompositor *)compositor
                   outPresentNsOut:(uint64_t *)outPresentNs;
 
+/* Evict cached SHM/IOSurface entries associated with a destroyed window. */
+- (void)invalidateSurfaceForWindow:(MinatoWindow *)window;
+
 /* Wait for last submitted GPU command buffer. */
 - (void)waitIdle;
 

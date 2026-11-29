@@ -438,6 +438,18 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
         [super setTitle:@""];
         return;
     }
+    if (!_menu)
+        _menu = [[NSMenu alloc] initWithTitle:@""];
+    if (_pullsDown) {
+        if (_menu.numberOfItems > 0)
+            [_menu itemAtIndex:0].title = title;
+        else
+            [_menu addItemWithTitle:title action:NULL keyEquivalent:@""];
+        [super setTitle:title];
+        [self setNeedsDisplay:YES];
+        if (self.window) [self.window kidoPublishSemanticTree];
+        return;
+    }
     NSInteger idx = [_menu indexOfItemWithTitle:title];
     if (idx >= 0) {
         [self selectItemAtIndex:idx];
@@ -613,7 +625,8 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
 
     NSRect textBox = NSMakeRect(8.0, 2.0, fmax(4.0, self.bounds.size.width - badgeW - 12.0),
                                 fmax(4.0, self.bounds.size.height - 4.0));
-    KidoAKDrawCTText(ctx, self.titleOfSelectedItem ?: @"", self.font,
+    NSString *shownTitle = _pullsDown ? (self.title ?: self.titleOfSelectedItem) : self.titleOfSelectedItem;
+    KidoAKDrawCTText(ctx, shownTitle ?: @"", self.font,
                      self.isEnabled ? [NSColor labelColor] : [NSColor secondaryLabelColor],
                      textBox, NSTextAlignmentLeft);
 }

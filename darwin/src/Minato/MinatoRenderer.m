@@ -35,9 +35,13 @@
 @end
 
 enum {
-    kMnrMaxInBatch   = 64u,
-    kMnrShadowPadPx  = 24,
-    kMnrCornerRadPx  = 11,
+    kMnrMaxInBatch       = 64u,
+    kMnrShadowPadPx      = 24,
+    kMnrCornerRadPx      = 11,
+    kMnrMaxDimPx         = 16384u,
+    kMnrShmMaxEntries    = 64u,
+    kMnrShmMaxPerPeer    = 16u,
+    kMnrShmMaxTotalBytes = 256u * 1024u * 1024u,
 };
 
 typedef struct {
@@ -393,12 +397,40 @@ static void mnr_png_chunk(NSMutableData *out, const char type[4], const uint8_t 
     [out appendBytes:crcBytes length:4];
 }
 
+static BOOL mnr_write_all_fd(int fd, const uint8_t *buf, size_t len)
+{
+    size_t done = 0u;
+    while (done < len) {
+        ssize_t nw = write(fd, buf + done, len - done);
+        if (nw < 0) {
+            if (errno == EINTR)
+                continue;
+            return NO;
+        }
+        if (nw == 0)
+            return NO;
+        done += (size_t)nw;
+    }
+    return YES;
+}
+
 static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w, uint32_t h, uint32_t bpr)
 {
-    if (!path || !bgra || w == 0 || h == 0)
+    if (!path || !path[0] || !bgra || w == 0u || h == 0u ||
+        w > kMnrMaxDimPx || h > kMnrMaxDimPx ||
+        (uint64_t)bpr < (uint64_t)w * 4ULL) {
         return NO;
-    size_t rowBytes = 1u + (size_t)w * 4u;
-    size_t rawLen = rowBytes * (size_t)h;
+    }
+    struct stat targetSt;
+    if (lstat(path, &targetSt) == 0 && S_ISLNK(targetSt.st_mode))
+        return NO;
+
+    uint64_t rowBytes64 = 1ULL + (uint64_t)w * 4ULL;
+    uint64_t rawLen64 = rowBytes64 * (uint64_t)h;
+    if (rawLen64 > (uint64_t)(256u * 1024u * 1024u))
+        return NO;
+    size_t rowBytes = (size_t)rowBytes64;
+    size_t rawLen = (size_t)rawLen64;
     uint8_t *raw = (uint8_t *)malloc(rawLen);
     if (!raw)
         return NO;
@@ -455,19 +487,48 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
     mnr_png_chunk(png, "IDAT", (const uint8_t *)zbuf.bytes, (uint32_t)zbuf.length);
     mnr_png_chunk(png, "IEND", NULL, 0u);
 
-    FILE *fp = fopen(path, "wb");
-    if (!fp)
+    static _Atomic uint64_t gPngNonce = 0ULL;
+    char tmpPath[1024];
+    int fd = -1;
+    for (int attempt = 0; attempt < 4; attempt++) {
+        uint64_t seq = atomic_fetch_add_explicit(&gPngNonce, 1ULL, memory_order_relaxed) + 1ULL;
+        int n = snprintf(tmpPath, sizeof(tmpPath), "%s.tmp.%ld.%llu",
+                         path, (long)getpid(), (unsigned long long)seq);
+        if (n <= 0 || (size_t)n >= sizeof(tmpPath))
+            return NO;
+        fd = open(tmpPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0)
+            break;
+        if (errno != EEXIST)
+            break;
+    }
+    if (fd < 0)
         return NO;
-    size_t nw = fwrite(png.bytes, 1, png.length, fp);
-    fclose(fp);
-    return nw == png.length;
+
+    BOOL wrote = mnr_write_all_fd(fd, (const uint8_t *)png.bytes, png.length);
+    if (close(fd) != 0)
+        wrote = NO;
+    if (!wrote) {
+        unlink(tmpPath);
+        return NO;
+    }
+    if (lstat(path, &targetSt) == 0 && S_ISLNK(targetSt.st_mode)) {
+        unlink(tmpPath);
+        return NO;
+    }
+    if (rename(tmpPath, path) != 0) {
+        unlink(tmpPath);
+        return NO;
+    }
+    return YES;
 }
 
 @interface MinatoShmSurfaceEntry : NSObject {
 @public
     yz_shm_surf_reader_t _reader;
     id<MTLTexture> _texture;
-    uint64_t _uploadedSeq;
+    uint32_t _clientID;
+    size_t _bufBytes;
 }
 @end
 
@@ -506,6 +567,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
     id<MTLTexture> _fallbackTex;
     NSMutableDictionary *_importCache; /* NSData(16B IOSurface token) -> id<MTLTexture> */
     NSMutableDictionary *_shmCache;    /* NSData(16B SHM token) -> MinatoShmSurfaceEntry */
+    size_t _shmTotalBytes;
     id<MTLCommandBuffer> _lastCB;
     BOOL _headlessMode;
     uint32_t _physWidth;
@@ -699,6 +761,61 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
     return resp.count;
 }
 
+- (void)removeShmEntryForKey:(NSData *)tokKey
+{
+    if (!tokKey)
+        return;
+    MinatoShmSurfaceEntry *entry = _shmCache[tokKey];
+    if (!entry)
+        return;
+    if (_shmTotalBytes >= entry->_bufBytes)
+        _shmTotalBytes -= entry->_bufBytes;
+    else
+        _shmTotalBytes = 0u;
+    [_shmCache removeObjectForKey:tokKey];
+}
+
+- (void)invalidateSurfaceForWindow:(MinatoWindow *)window
+{
+    if (!window || !window.hasSurface)
+        return;
+    const uint8_t *tok = [window surfaceTokenBytes];
+    if (!tok)
+        return;
+    NSData *tokKey = [NSData dataWithBytes:tok length:YZ_TOKEN_LEN];
+    if (yz_token_is_shm(tok))
+        [self removeShmEntryForKey:tokKey];
+    else
+        [_importCache removeObjectForKey:tokKey];
+}
+
+- (void)sweepStaleSurfaceCachesForWindows:(NSArray *)windows statusItems:(NSArray *)statusItems
+{
+    NSMutableSet *liveTokens = [NSMutableSet setWithCapacity:windows.count + statusItems.count];
+    for (MinatoWindow *w in windows) {
+        if (w.hasSurface)
+            [liveTokens addObject:[NSData dataWithBytes:[w surfaceTokenBytes] length:YZ_TOKEN_LEN]];
+    }
+    for (MinatoWindow *si in statusItems) {
+        if (si.hasSurface)
+            [liveTokens addObject:[NSData dataWithBytes:[si surfaceTokenBytes] length:YZ_TOKEN_LEN]];
+    }
+    if (_shmCache.count > 0u) {
+        NSArray *keys = [_shmCache allKeys];
+        for (NSData *k in keys) {
+            if (![liveTokens containsObject:k])
+                [self removeShmEntryForKey:k];
+        }
+    }
+    if (_importCache.count > 0u) {
+        NSArray *keys = [_importCache allKeys];
+        for (NSData *k in keys) {
+            if (![liveTokens containsObject:k])
+                [_importCache removeObjectForKey:k];
+        }
+    }
+}
+
 - (void)syncImportedTexturesForWindows:(NSArray *)windows
 {
     BOOL hasIOSurf = [(id)_device respondsToSelector:@selector(kidoSupportsIOSurface)] &&
@@ -712,19 +829,34 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
             NSData *tokKey = [NSData dataWithBytes:tok length:YZ_TOKEN_LEN];
             MinatoShmSurfaceEntry *entry = _shmCache[tokKey];
             if (!entry) {
-                MinatoShmSurfaceEntry *ne = [[MinatoShmSurfaceEntry alloc] init];
-                if (yz_shm_reader_open(&ne->_reader, tok)) {
-                    if (_shmCache.count >= 64u)
-                        [_shmCache removeAllObjects];
-                    _shmCache[tokKey] = ne;
-                    entry = ne;
+                NSUInteger peerCount = 0u;
+                for (NSData *k in _shmCache) {
+                    MinatoShmSurfaceEntry *existing = _shmCache[k];
+                    if (existing && existing->_clientID == w.clientID)
+                        peerCount++;
                 }
-                MNR_RELEASE(ne);
+                if (_shmCache.count < kMnrShmMaxEntries && peerCount < kMnrShmMaxPerPeer) {
+                    MinatoShmSurfaceEntry *ne = [[MinatoShmSurfaceEntry alloc] init];
+                    if (yz_shm_reader_open(&ne->_reader, tok, w.peerEUID)) {
+                        size_t needBytes = ne->_reader.buf_size;
+                        if (needBytes <= (size_t)kMnrShmMaxTotalBytes &&
+                            _shmTotalBytes <= (size_t)kMnrShmMaxTotalBytes - needBytes) {
+                            ne->_clientID = w.clientID;
+                            ne->_bufBytes = needBytes;
+                            _shmTotalBytes += needBytes;
+                            _shmCache[tokKey] = ne;
+                            entry = ne;
+                        } else {
+                            yz_shm_reader_close(&ne->_reader);
+                        }
+                    }
+                    MNR_RELEASE(ne);
+                }
             }
             if (entry) {
                 uint64_t curSeq = 0ULL;
-                const uint8_t *px = yz_shm_reader_pixels(&entry->_reader, &curSeq);
-                if (px && (!entry->_texture || curSeq != entry->_uploadedSeq)) {
+                bool updated = false;
+                if (yz_shm_reader_sync(&entry->_reader, &curSeq, &updated)) {
                     if (!entry->_texture) {
                         MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
                                                                                                       width:entry->_reader.width
@@ -733,13 +865,13 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
                         td.storageMode = MTLStorageModeShared;
                         td.usage = MTLTextureUsageShaderRead;
                         entry->_texture = [_device newTextureWithDescriptor:td];
+                        updated = true;
                     }
-                    if (entry->_texture) {
+                    if (entry->_texture && updated && entry->_reader.buf) {
                         [entry->_texture replaceRegion:MTLRegionMake2D(0, 0, entry->_reader.width, entry->_reader.height)
                                            mipmapLevel:0
-                                             withBytes:px
+                                             withBytes:entry->_reader.buf
                                            bytesPerRow:entry->_reader.bytes_per_row];
-                        entry->_uploadedSeq = curSeq;
                     }
                 }
                 if (entry->_texture) {
@@ -1037,6 +1169,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
 
         MNR_RELEASE(_lastCB);
         _lastCB = MNR_RETAIN(cb);
+        [self sweepStaleSurfaceCachesForWindows:windows statusItems:statusItems];
 
         if (outPresentNs)
             *outPresentNs = mnr_uptime_ns();
@@ -1054,8 +1187,14 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
 
     uint32_t w = (uint32_t)_headlessTex.width;
     uint32_t h = (uint32_t)_headlessTex.height;
-    uint32_t bpr = ((w * 4u) + 255u) & ~255u;
-    size_t total = (size_t)bpr * (size_t)h;
+    if (w == 0u || h == 0u || w > kMnrMaxDimPx || h > kMnrMaxDimPx)
+        return NO;
+    uint64_t bpr64 = (((uint64_t)w * 4ULL) + 255ULL) & ~255ULL;
+    uint64_t total64 = bpr64 * (uint64_t)h;
+    if (bpr64 > (uint64_t)UINT32_MAX || total64 > (uint64_t)kMnrShmMaxTotalBytes)
+        return NO;
+    uint32_t bpr = (uint32_t)bpr64;
+    size_t total = (size_t)total64;
 
     id<MTLBuffer> readBuf = [_device newBufferWithLength:total options:MTLResourceStorageModeShared];
     if (!readBuf)

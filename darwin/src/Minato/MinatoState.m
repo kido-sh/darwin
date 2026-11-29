@@ -542,6 +542,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
             w.clientID = peer.clientID;
             w.clientWinID = ws.windowID;
             w.peerPID = peer.peerPID;
+            w.peerEUID = peer.peerEUID;
             w.appID = peer.appID ?: @"sh.kido.client";
             w.visible = YES;
             [_windows addObject:w];

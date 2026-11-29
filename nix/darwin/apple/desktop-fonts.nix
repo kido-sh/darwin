@@ -30,6 +30,21 @@ let
     url = "https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/Sans/SubsetOTF/JP/NotoSansJP-Regular.otf";
     hash = "sha256-3/cjulnVfRNnZKBLmy0DIFVE9814WnEUQtbS0IWsUHM=";
   };
+  interOfl = fetchurl {
+    name = "Inter-OFL.txt";
+    url = "https://raw.githubusercontent.com/google/fonts/${googleFontsRev}/ofl/inter/OFL.txt";
+    hash = "sha256-W5MhpCmM/razQ1QWShw6/D2xFFaZhMUCubNdmI/VjFc=";
+  };
+  jetbrainsMonoOfl = fetchurl {
+    name = "JetBrainsMono-OFL.txt";
+    url = "https://raw.githubusercontent.com/google/fonts/${googleFontsRev}/ofl/jetbrainsmono/OFL.txt";
+    hash = "sha256-sv5eiYdZTp/9HSylKi9dc+uDNSQ4k8XWJUta1pJpWR0=";
+  };
+  notoCjkOfl = fetchurl {
+    name = "NotoSansCJK-OFL.txt";
+    url = "https://raw.githubusercontent.com/notofonts/noto-cjk/Sans2.004/LICENSE";
+    hash = "sha256-anP5VBwt50FYwOfPawpY73dPWngL8ZHy1+ycxT7+K/I=";
+  };
 in
 stdenv.mkDerivation {
   pname = "kido-desktop-fonts";
@@ -39,11 +54,14 @@ stdenv.mkDerivation {
 
   installPhase = ''
     runHook preInstall
-    mkdir -p "$out/System/Library/Fonts"
+    mkdir -p "$out/System/Library/Fonts" "$out/usr/share/doc/kido-desktop-fonts"
     cp ${inter} "$out/System/Library/Fonts/Inter.ttf"
     cp ${jetbrainsMono} "$out/System/Library/Fonts/JetBrainsMono.ttf"
     cp ${notoSansSC} "$out/System/Library/Fonts/NotoSansSC-Regular.otf"
     cp ${notoSansJP} "$out/System/Library/Fonts/NotoSansJP-Regular.otf"
+    cp ${interOfl} "$out/usr/share/doc/kido-desktop-fonts/Inter-OFL.txt"
+    cp ${jetbrainsMonoOfl} "$out/usr/share/doc/kido-desktop-fonts/JetBrainsMono-OFL.txt"
+    cp ${notoCjkOfl} "$out/usr/share/doc/kido-desktop-fonts/NotoSansCJK-OFL.txt"
     runHook postInstall
   '';
 

@@ -71,9 +71,10 @@ stdenv.mkDerivation {
 
   installPhase = ''
     runHook preInstall
-    mkdir -p "$out/usr/lib" "$dev/usr/include/harfbuzz" "$dev/usr/lib"
+    mkdir -p "$out/usr/lib" "$out/usr/share/doc/harfbuzz" "$dev/usr/include/harfbuzz" "$dev/usr/lib"
     cp build/libharfbuzz.0.dylib "$out/usr/lib/libharfbuzz.0.dylib"
     ln -sf libharfbuzz.0.dylib "$out/usr/lib/libharfbuzz.dylib"
+    cp COPYING "$out/usr/share/doc/harfbuzz/COPYING"
     ln -sf "$out/usr/lib/libharfbuzz.0.dylib" "$dev/usr/lib/libharfbuzz.0.dylib"
     ln -sf libharfbuzz.0.dylib "$dev/usr/lib/libharfbuzz.dylib"
     cp src/hb.h src/hb-blob.h src/hb-buffer.h src/hb-common.h src/hb-deprecated.h \

@@ -195,10 +195,17 @@ EOF
     minatoArm64Build
     mioArm64Build
   ];
+  desktopNotices = pkgs.runCommand "kido-desktop-notices" { } ''
+    cp -a ${notices} $out
+    chmod -R u+w $out
+    mkdir -p $out/usr/share/doc/kido-desktop-fonts $out/usr/share/doc/harfbuzz
+    cp ${desktopFontsBuild}/usr/share/doc/kido-desktop-fonts/* $out/usr/share/doc/kido-desktop-fonts/
+    cp ${harfbuzzArm64Build}/usr/share/doc/harfbuzz/COPYING $out/usr/share/doc/harfbuzz/COPYING
+  '';
   desktopRootfs = pkgs.callPackage ./rootfs.nix {
     baseSystem = containerBaseSystemArm64;
     extraPackages = desktopExtraPackages;
-    inherit notices;
+    notices = desktopNotices;
   };
   mkDisk = rfs: pkgs.callPackage ./disk.nix {
     rootfs = rfs;

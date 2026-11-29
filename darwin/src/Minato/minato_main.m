@@ -8,10 +8,13 @@
 #import "MinatoRenderer.h"
 #import "MinatoState.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t gMinatoStop = 0;
@@ -59,7 +62,8 @@ int main(int argc, char **argv)
                 sockPath = [NSString stringWithUTF8String:argv[++i]];
             } else if (strcmp(argv[i], "--size") == 0 && i + 1 < argc) {
                 int w = 0, h = 0;
-                if (sscanf(argv[++i], "%dx%d", &w, &h) != 2 || w < 160 || h < 120) {
+                if (sscanf(argv[++i], "%dx%d", &w, &h) != 2 ||
+                    w < 160 || h < 120 || w > 16384 || h > 16384) {
                     print_usage();
                     return 2;
                 }
@@ -92,15 +96,29 @@ int main(int argc, char **argv)
             }
         }
 
-        signal(SIGINT, minato_on_signal);
-        signal(SIGTERM, minato_on_signal);
-        signal(SIGUSR1, minato_on_usr1);
-        signal(SIGPIPE, SIG_IGN);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sigemptyset(&sa.sa_mask);
+        sa.sa_handler = minato_on_signal;
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGTERM, &sa, NULL);
+        sa.sa_handler = minato_on_usr1;
+        sigaction(SIGUSR1, &sa, NULL);
+        sa.sa_handler = SIG_IGN;
+        sigaction(SIGPIPE, &sa, NULL);
 
         MinatoCompositor *comp = [[MinatoCompositor alloc] initWithSocketPath:sockPath
                                                                  logicalWidth:logW
                                                                 logicalHeight:logH
                                                                      scale120:scale120];
+        if (comp.physWidth > 16384u || comp.physHeight > 16384u) {
+            fprintf(stderr, "minato: physical size %ux%u exceeds 16384 limit\n",
+                    comp.physWidth, comp.physHeight);
+#if !__has_feature(objc_arc)
+            [comp release];
+#endif
+            return 2;
+        }
         NSError *err = nil;
         if (![comp start:&err]) {
             fprintf(stderr, "minato: failed to start Yozora server at %s: %s\n",
@@ -116,9 +134,15 @@ int main(int argc, char **argv)
         if (!renderer) {
             fprintf(stderr, "minato: failed to init Metal renderer: %s\n",
                     err ? err.localizedDescription.UTF8String : "error");
-            [comp stop];
+            comp.onWindowDestroyed = nil;
+        [comp stop];
             return 1;
         }
+
+        __unsafe_unretained MinatoRenderer *weakRenderer = renderer;
+        comp.onWindowDestroyed = ^(MinatoWindow *win) {
+            [weakRenderer invalidateSurfaceForWindow:win];
+        };
 
         printf("minato: ready socket=%s dev=%s mode=%s logical=%ux%u phys=%ux%u scale_120=%u vsync=%d\n",
                sockPath.UTF8String,
@@ -130,10 +154,26 @@ int main(int argc, char **argv)
         fflush(stdout);
 
         if (readyFile.length > 0) {
-            FILE *rf = fopen(readyFile.fileSystemRepresentation, "wb");
-            if (rf) {
-                fprintf(rf, "%s\n", sockPath.UTF8String);
-                fclose(rf);
+            const char *rpath = readyFile.fileSystemRepresentation;
+            struct stat rst;
+            if (!(lstat(rpath, &rst) == 0 && S_ISLNK(rst.st_mode))) {
+                int rfd = open(rpath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+                if (rfd >= 0) {
+                    NSString *line = [NSString stringWithFormat:@"%@\n", sockPath];
+                    const char *bytes = line.UTF8String;
+                    size_t len = bytes ? strlen(bytes) : 0u;
+                    size_t done = 0u;
+                    while (done < len) {
+                        ssize_t nw = write(rfd, bytes + done, len - done);
+                        if (nw < 0) {
+                            if (errno == EINTR) continue;
+                            break;
+                        }
+                        if (nw == 0) break;
+                        done += (size_t)nw;
+                    }
+                    close(rfd);
+                }
             }
         }
 
@@ -211,6 +251,7 @@ int main(int argc, char **argv)
                (unsigned long long)rendered, totalSec, overallFps, tm.p50_frame_ms, tm.p99_frame_ms);
         fflush(stdout);
 
+        comp.onWindowDestroyed = nil;
         [comp stop];
 #if !__has_feature(objc_arc)
         [renderer release];

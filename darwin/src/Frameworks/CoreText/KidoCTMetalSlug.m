@@ -205,12 +205,25 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
         _atlasUploaded = _atlasCursor;
 }
 
+- (void)cacheSlugFailureForKey:(NSString *)cacheKey
+{
+    pthread_mutex_lock(&gSlugPsoLock);
+    if (!gSlugPsoCache)
+        gSlugPsoCache = [[NSMutableDictionary alloc] init];
+    gSlugPsoCache[cacheKey] = [NSNull null];
+    pthread_mutex_unlock(&gSlugPsoLock);
+}
+
 - (BOOL)buildPipelineWithPixelFormat:(MTLPixelFormat)pf
 {
     MTLPixelFormat usePf = pf ? pf : MTLPixelFormatBGRA8Unorm;
     NSString *cacheKey = [NSString stringWithFormat:@"%p_%lu", (__bridge void *)_device, (unsigned long)usePf];
     pthread_mutex_lock(&gSlugPsoLock);
-    id<MTLRenderPipelineState> cached = gSlugPsoCache ? gSlugPsoCache[cacheKey] : nil;
+    id cached = gSlugPsoCache ? gSlugPsoCache[cacheKey] : nil;
+    if (cached == [NSNull null]) {
+        pthread_mutex_unlock(&gSlugPsoLock);
+        return NO;
+    }
     if (cached) {
         _pso = KCT_RETAIN(cached);
         pthread_mutex_unlock(&gSlugPsoLock);
@@ -222,16 +235,20 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
     const char *vd = hb_gpu_draw_shader_source(HB_GPU_SHADER_STAGE_VERTEX, HB_GPU_SHADER_LANG_MSL);
     const char *fc = hb_gpu_shader_source(HB_GPU_SHADER_STAGE_FRAGMENT, HB_GPU_SHADER_LANG_MSL);
     const char *fd = hb_gpu_draw_shader_source(HB_GPU_SHADER_STAGE_FRAGMENT, HB_GPU_SHADER_LANG_MSL);
-    if (!vc || !fc || !fd)
+    if (!vc || !fc || !fd) {
+        [self cacheSlugFailureForKey:cacheKey];
         return NO;
+    }
 
     NSString *src = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n%s\n%s\n%s\n%s\n%@",
                      vc, vd ? vd : "", fc, fd, kKidoSlugWrapperMSL];
     NSError *err = nil;
     id<MTLLibrary> lib = [_device newLibraryWithSource:src options:nil error:&err];
     if (!lib) {
-        fprintf(stderr, "CoreText Slug MSL compile failed: %s\n",
-                err ? err.localizedDescription.UTF8String : "unknown");
+        if (getenv("KIDO_CORETEXT_DEBUG"))
+            fprintf(stderr, "CoreText Slug MSL compile failed: %s\n",
+                    err ? err.localizedDescription.UTF8String : "unknown");
+        [self cacheSlugFailureForKey:cacheKey];
         return NO;
     }
     id<MTLFunction> vs = [lib newFunctionWithName:@"kido_slug_vs"];
@@ -242,6 +259,7 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
         KCT_RELEASE(vs);
         KCT_RELEASE(fs);
         KCT_RELEASE(lib);
+        [self cacheSlugFailureForKey:cacheKey];
         return NO;
     }
     MTLRenderPipelineDescriptor *desc = [[MTLRenderPipelineDescriptor alloc] init];
@@ -260,8 +278,10 @@ bool KidoCTVerifyHarfBuzzSlugShader(void)
     KCT_RELEASE(fs);
     KCT_RELEASE(lib);
     if (!_pso) {
-        fprintf(stderr, "CoreText Slug PSO failed: %s\n",
-                err ? err.localizedDescription.UTF8String : "unknown");
+        if (getenv("KIDO_CORETEXT_DEBUG"))
+            fprintf(stderr, "CoreText Slug PSO failed: %s\n",
+                    err ? err.localizedDescription.UTF8String : "unknown");
+        [self cacheSlugFailureForKey:cacheKey];
         return NO;
     }
 

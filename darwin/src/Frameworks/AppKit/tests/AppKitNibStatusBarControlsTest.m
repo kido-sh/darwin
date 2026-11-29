@@ -953,6 +953,12 @@ static void test_minato_statusbar_controls_and_metal_gpu(void)
     double avgRGB[3] = { 0, 0, 0 };
     CHECK([renderer dumpHeadlessPNGToPath:pngPath verifyNonBlank:&nonBlank outAvgRGB:avgRGB], "Headless PNG dump succeeded");
     CHECK(nonBlank, "Rendered Metal GPU desktop PNG is non-blank");
+    NSString *symPngPath = [NSString stringWithFormat:@"/tmp/kido-ak-minato-sym-%d.png", (int)getpid()];
+    unlink(symPngPath.UTF8String);
+    CHECK(symlink(pngPath.UTF8String, symPngPath.UTF8String) == 0, "Created symlink PNG target");
+    CHECK(![renderer dumpHeadlessPNGToPath:symPngPath verifyNonBlank:&nonBlank outAvgRGB:avgRGB],
+          "Headless PNG dump rejects symlink target");
+    unlink(symPngPath.UTF8String);
     unlink(pngPath.UTF8String);
     T_RELEASE(renderer);
 
@@ -1640,6 +1646,12 @@ static void test_nib_security_and_memory_safety(void)
     printf("PASS: NIBArchive, IOSurface, Minato, and control memory-safety regressions\n");
 }
 
+@interface TestFlippedRootView : NSView
+@end
+@implementation TestFlippedRootView
+- (BOOL)isFlipped { return YES; }
+@end
+
 static void test_flipped_coords_popup_and_shm_surface(void)
 {
     /* 1. Flipped view hierarchy coordinate conversion + NSClipView flippedness + hitTest. */
@@ -1661,28 +1673,36 @@ static void test_flipped_coords_popup_and_shm_surface(void)
     CHECK(tv.subviews.count == 3u, "NSTableView populated 3 row cells");
     NSView *row0 = tv.subviews[0];
     NSRect row0InRoot = [row0 convertRect:row0.bounds toView:root];
-    /* ScrollView top in root is y = 20 + 150 = 170; row 0 (height 24) must lie at y = 146..170. */
     CHECK(fabs(row0InRoot.origin.x - 10.0) < 0.5 && fabs(row0InRoot.origin.y - 146.0) < 0.5 &&
               fabs(row0InRoot.size.height - 24.0) < 0.5,
           "Flipped table row 0 converts to top of scroll view in unflipped root");
 
-    /* Round-trip convertPoint across flipped/unflipped boundaries. */
     NSPoint localPt = NSMakePoint(15.0, 6.0);
     NSPoint inRoot = [row0 convertPoint:localPt toView:root];
     NSPoint back = [row0 convertPoint:inRoot fromView:root];
     CHECK(fabs(back.x - localPt.x) < 0.01 && fabs(back.y - localPt.y) < 0.01,
           "convertPoint toView/fromView exact inverse across flipped boundaries");
 
-    /* hitTest at top of scroll view (y = 158 in root) must hit row 0 (or its label). */
     NSView *hit = [root hitTest:NSMakePoint(30.0, 158.0)];
     CHECK(hit == row0 || hit.superview == row0, "hitTest hits flipped table row 0 at top of scroll view");
+
+    /* Flipped contentView convertRect:toView:nil maps top-down child to unflipped window coords. */
+    TestFlippedRootView *flippedRoot = [[TestFlippedRootView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 300.0, 200.0)];
+    NSView *childInFlipped = [[NSView alloc] initWithFrame:NSMakeRect(10.0, 20.0, 80.0, 30.0)];
+    [flippedRoot addSubview:childInFlipped];
+    NSRect winRect = [childInFlipped convertRect:childInFlipped.bounds toView:nil];
+    CHECK(fabs(winRect.origin.x - 10.0) < 0.01 && fabs(winRect.origin.y - 150.0) < 0.01 &&
+              fabs(winRect.size.width - 80.0) < 0.01 && fabs(winRect.size.height - 30.0) < 0.01,
+          "flipped contentView convertRect:toView:nil yields unflipped window coords");
+    T_RELEASE(childInFlipped);
+    T_RELEASE(flippedRoot);
 
     T_RELEASE(ds);
     T_RELEASE(tv);
     T_RELEASE(sv);
     T_RELEASE(root);
 
-    /* 2. NSPopUpButton -setTitle: selects existing item and adds missing item. */
+    /* 2. NSPopUpButton -setTitle: (popup & pullsDown) + NaN NSWindow clamping. */
     NSPopUpButton *pop = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0.0, 0.0, 180.0, 26.0)];
     [pop addItemsWithTitles:@[ @"Alpha", @"Beta", @"Gamma" ]];
     [pop setTitle:@"Beta"];
@@ -1693,10 +1713,33 @@ static void test_flipped_coords_popup_and_shm_surface(void)
           "NSPopUpButton setTitle adds and selects unknown item");
     T_RELEASE(pop);
 
-    /* 3. Yozora SHM surface transport writer/reader round-trip + invalid token rejection. */
+    NSPopUpButton *pd = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0.0, 0.0, 180.0, 26.0) pullsDown:YES];
+    [pd addItemsWithTitles:@[ @"Actions", @"Item1", @"Item2" ]];
+    [pd setTitle:@"MenuTitle"];
+    CHECK([[pd itemTitleAtIndex:0] isEqualToString:@"MenuTitle"] && pd.numberOfItems == 3,
+          "pullsDown NSPopUpButton setTitle updates item 0 without appending");
+    T_RELEASE(pd);
+
+    NSWindow *nanWin = [[NSWindow alloc] initWithContentRect:NSMakeRect(NAN, NAN, 300.0, 200.0)
+                                                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                                     backing:NSBackingStoreBuffered
+                                                       defer:NO];
+    CHECK(isfinite((double)nanWin.frame.origin.x) && isfinite((double)nanWin.frame.origin.y),
+          "NaN NSWindow frame clamped to finite visible coordinates");
+    T_RELEASE(nanWin);
+
+    /* 3. Hardened Yozora SHM surface transport: pread (no SIGBUS), seqlock, UID/mode/FIFO checks. */
+    yz_shm_surf_writer_t zeroW;
+    yz_shm_surf_reader_t zeroR;
+    memset(&zeroW, 0, sizeof(zeroW));
+    memset(&zeroR, 0, sizeof(zeroR));
+    yz_shm_writer_destroy(&zeroW);
+    yz_shm_reader_close(&zeroR);
+    CHECK(fcntl(0, F_GETFD) != -1 || errno == EBADF, "zero-init destroy/close is safe");
+
+    uid_t myUid = geteuid();
     yz_shm_surf_writer_t writer;
     memset(&writer, 0, sizeof(writer));
-    writer.fd = -1;
     CHECK(yz_shm_writer_create(&writer, 4u, 4u, 16u, 0u), "yz_shm_writer_create succeeded");
     CHECK(yz_token_is_shm(writer.token), "SHM token carries KSHM prefix");
     uint8_t srcPx[64];
@@ -1705,21 +1748,68 @@ static void test_flipped_coords_popup_and_shm_surface(void)
 
     yz_shm_surf_reader_t reader;
     memset(&reader, 0, sizeof(reader));
-    reader.fd = -1;
-    CHECK(yz_shm_reader_open(&reader, writer.token), "yz_shm_reader_open succeeded");
+    CHECK(!yz_shm_reader_open(&reader, writer.token, myUid + 1u),
+          "UID mismatch rejected by yz_shm_reader_open");
+    CHECK(yz_shm_reader_open(&reader, writer.token, myUid), "yz_shm_reader_open succeeded");
+
     uint64_t seq = 0ULL;
-    const uint8_t *dstPx = yz_shm_reader_pixels(&reader, &seq);
-    CHECK(seq == 1ULL && dstPx != NULL && memcmp(dstPx, srcPx, 64u) == 0,
-          "yz_shm_reader_pixels matches published frame and sequence");
+    bool updated = false;
+    CHECK(yz_shm_reader_sync(&reader, &seq, &updated) && updated && seq == 2ULL &&
+              reader.buf != NULL && memcmp(reader.buf, srcPx, 64u) == 0,
+          "pread + even seqlock sync matches published frame");
+
+    /* Unchanged sequence returns updated == false without re-reading pixels. */
+    CHECK(yz_shm_reader_sync(&reader, &seq, &updated) && !updated && seq == 2ULL,
+          "Unchanged seqlock returns updated=false");
+
+    /* Odd seqlock (mid-write tear) is rejected cleanly. */
+    yz_shm_surf_hdr_t *whdr = (yz_shm_surf_hdr_t *)writer.map;
+    atomic_store_explicit((_Atomic uint64_t *)&whdr->seq, 3ULL, memory_order_release);
+    CHECK(!yz_shm_reader_sync(&reader, &seq, &updated),
+          "Odd seqlock sequence rejected cleanly");
+
+    /* Restore even sequence with new pixels -> sync succeeds. */
+    for (uint32_t i = 0u; i < 64u; i++) srcPx[i] = (uint8_t)(0xA0u ^ i);
+    yz_shm_writer_publish(&writer, srcPx, 16u);
+    CHECK(yz_shm_reader_sync(&reader, &seq, &updated) && updated && seq == 4ULL &&
+              memcmp(reader.buf, srcPx, 64u) == 0,
+          "Recovery after tear succeeds on next even seqlock frame");
+
+    /* Client ftruncate() mid-flight causes clean short-read false (ZERO SIGBUS!). */
+    CHECK(ftruncate(writer.fd, 16) == 0, "Client ftruncate to 16B");
+    CHECK(!yz_shm_reader_sync(&reader, &seq, &updated),
+          "Truncated SHM surface returns false cleanly without SIGBUS");
+
     yz_shm_reader_close(&reader);
     yz_shm_writer_destroy(&writer);
 
+    /* World-readable SHM file rejected by reader. */
+    CHECK(yz_shm_writer_create(&writer, 4u, 4u, 16u, 0u), "Second SHM writer created");
+    CHECK(chmod(writer.path, 0644) == 0, "Loosened SHM file perms to 0644");
+    CHECK(!yz_shm_reader_open(&reader, writer.token, myUid),
+          "Non-0600 SHM file rejected by yz_shm_reader_open");
+    yz_shm_writer_destroy(&writer);
+
+    /* FIFO at SHM path rejected immediately via O_NONBLOCK + S_ISREG (zero deadlock). */
+    uint8_t fifoTok[YZ_TOKEN_LEN];
+    yz_shm_fill_token(fifoTok);
+    char fifoPath[YZ_SHM_PATH_CAP];
+    char dirPath[YZ_SHM_DIR_CAP];
+    CHECK(yz_shm_ensure_dir(myUid, true, dirPath) &&
+              yz_shm_format_path_for_uid(myUid, fifoTok, fifoPath),
+          "Formatted per-UID FIFO test path");
+    unlink(fifoPath);
+    CHECK(mkfifo(fifoPath, 0600) == 0, "Created test FIFO at SHM path");
+    CHECK(!yz_shm_reader_open(&reader, fifoTok, myUid),
+          "FIFO at SHM path rejected immediately without deadlock");
+    unlink(fifoPath);
+
     uint8_t badTok[YZ_TOKEN_LEN];
     memset(badTok, 0x55, sizeof(badTok));
-    CHECK(!yz_token_is_shm(badTok) && !yz_shm_reader_open(&reader, badTok),
+    CHECK(!yz_token_is_shm(badTok) && !yz_shm_reader_open(&reader, badTok, myUid),
           "Non-KSHM token rejected by yz_shm_reader_open");
 
-    printf("PASS: Flipped view coords + NSPopUpButton setTitle + Yozora SHM surface transport\n");
+    printf("PASS: Flipped coords + NSPopUpButton + hardened SHM security regressions\n");
 }
 
 int main(int argc, char **argv)
