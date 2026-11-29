@@ -20,6 +20,7 @@
 - (id)newCommandQueue;
 - (id)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error;
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor;
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(void *)iosurface plane:(NSUInteger)plane;
 - (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)descriptor;
 - (id)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)descriptor;
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
@@ -287,6 +288,82 @@ mockRPC(void *ctx, io_connect_t conn, const struct kmtl_uc_call *call, struct km
         resp->extra_len = (uint32_t)rr->data_len;
         break;
     }
+    case KMTL_OP_EXPORT_IOSURFACE: {
+        struct kmtl_iosurface_info info;
+        memset(&info, 0, sizeof(info));
+        for (uint32_t i = 0; i < KMTL_IOSURFACE_TOKEN_LEN; i++)
+            info.token[i] = (uint8_t)(0x50u + i);
+        info.width = 64u;
+        info.height = 64u;
+        info.pixel_format = (uint32_t)MTLPixelFormatBGRA8Unorm;
+        info.bytes_per_row = 256u;
+        info.texture_type = (uint32_t)MTLTextureType2D;
+        info.storage_mode = KMTL_STORAGE_MODE_PRIVATE;
+        info.usage = (uint32_t)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+        memcpy((void *)(uintptr_t)call->out_ptr, &info, sizeof(info));
+        resp->status = KMTL_OK;
+        resp->handle = call->req.handle;
+        resp->extra_len = (uint32_t)sizeof(info);
+        break;
+    }
+    case KMTL_OP_IMPORT_IOSURFACE: {
+        const struct kmtl_iosurface_import_req *ir =
+            (const struct kmtl_iosurface_import_req *)(uintptr_t)call->in_ptr;
+        uint8_t expected[KMTL_IOSURFACE_TOKEN_LEN];
+        for (uint32_t i = 0; i < KMTL_IOSURFACE_TOKEN_LEN; i++)
+            expected[i] = (uint8_t)(0x50u + i);
+        if (call->in_len != sizeof(*ir) || memcmp(ir->token, expected, sizeof(expected)) != 0) {
+            resp->status = KMTL_ERR_INVALID_HANDLE;
+            break;
+        }
+        struct kmtl_iosurface_info info;
+        memset(&info, 0, sizeof(info));
+        memcpy(info.token, expected, sizeof(expected));
+        info.width = 64u;
+        info.height = 64u;
+        info.pixel_format = (uint32_t)MTLPixelFormatBGRA8Unorm;
+        info.bytes_per_row = 256u;
+        info.texture_type = (uint32_t)MTLTextureType2D;
+        info.storage_mode = KMTL_STORAGE_MODE_PRIVATE;
+        info.usage = (uint32_t)(MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+        memcpy((void *)(uintptr_t)call->out_ptr, &info, sizeof(info));
+        resp->status = KMTL_OK;
+        resp->handle = ++m->nextHandle;
+        resp->arg0 = 16384ULL;
+        resp->arg1 = 1ULL | (1ULL << 32);
+        resp->extra_len = (uint32_t)sizeof(info);
+        break;
+    }
+    case KMTL_OP_POLL_INPUT: {
+        kmtl_input_poll_resp_t pr;
+        memset(&pr, 0, sizeof(pr));
+        pr.caps.tier = KMTL_INPUT_TIER_RAW_HID;
+        pr.caps.source_max_hz = 0u;
+        pr.caps.ring_capacity = 2048u;
+        pr.caps.cap_flags = KMTL_INPUT_CAP_REL_PTR | KMTL_INPUT_CAP_SCROLL;
+        kmtl_input_event_t evs[2];
+        memset(evs, 0, sizeof(evs));
+        evs[0].timestamp_ns = 1000000ULL;
+        evs[0].type = KMTL_IN_EV_KEY_DOWN;
+        evs[0].code = 12u;
+        evs[0].flags = KMTL_INPUT_FLAG_RAW;
+        evs[1].timestamp_ns = 1500000ULL;
+        evs[1].type = KMTL_IN_EV_PTR_MOVE;
+        evs[1].dx_q16 = 65536;
+        evs[1].flags = KMTL_INPUT_FLAG_RAW;
+        uint32_t cnt = (call->req.arg0 >= 2u) ? 2u : (uint32_t)call->req.arg0;
+        pr.count = cnt;
+        pr.pending = 2u - cnt;
+        uint8_t *out = (uint8_t *)(uintptr_t)call->out_ptr;
+        memcpy(out, &pr, sizeof(pr));
+        if (cnt > 0)
+            memcpy(out + sizeof(pr), evs, cnt * sizeof(kmtl_input_event_t));
+        resp->status = KMTL_OK;
+        resp->arg0 = cnt;
+        resp->arg1 = pr.pending;
+        resp->extra_len = (uint32_t)(sizeof(pr) + cnt * sizeof(kmtl_input_event_t));
+        break;
+    }
     case KMTL_OP_COMMIT_COMMAND_BUFFER: {
         m->commitCount++;
         free(m->lastStream);
@@ -425,7 +502,8 @@ main(void)
 
         gMock.slots[0] = makeSlot(0, "Kido Virtual GPU (Graphics)",
                                   KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_MULTI_DEVICE |
-                                  KMTL_FEAT_GRAPHICS | KMTL_FEAT_COMPLETION_PAGE);
+                                  KMTL_FEAT_GRAPHICS | KMTL_FEAT_COMPLETION_PAGE |
+                                  KMTL_FEAT_IOSURFACE | KMTL_FEAT_INPUT);
         gMock.slots[1] = makeSlot(1, "H200 Compute-Only", KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_MULTI_DEVICE);
         gMock.slotCount = 2;
 
@@ -852,6 +930,51 @@ main(void)
         [evQ release];
 
         [llq release];
+
+        /* 7. Cross-Process IOSurface & Raw Input SPI on KidoMTLDevice. */
+        assert([gfxDev kidoSupportsIOSurface]);
+        assert([gfxDev kidoSupportsInput]);
+        assert(![computeDev kidoSupportsIOSurface]);
+        assert(![computeDev kidoSupportsInput]);
+
+        kmtl_iosurf_abi_t surfA;
+        memset(&surfA, 0, sizeof(surfA));
+        surfA.magic = KMTL_IOSURF_MAGIC;
+        surfA.version = KMTL_IOSURF_VER;
+        surfA.width = 64u;
+        surfA.height = 64u;
+        surfA.pixel_format = 0x42475241u;
+        surfA.bytes_per_row = 256u;
+        surfA.bytes_per_elem = 4u;
+
+        MTLTextureDescriptor *ioTD = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                        width:64
+                                                                                       height:64
+                                                                                    mipmapped:NO];
+        assert([computeDev newTextureWithDescriptor:ioTD iosurface:&surfA plane:0] == nil);
+        KidoMTLTexture *ioTexA = [gfxDev newTextureWithDescriptor:ioTD iosurface:&surfA plane:0];
+        assert(ioTexA != nil);
+        assert(surfA.has_token == 1u);
+        assert([ioTexA iosurface] == &surfA && [ioTexA iosurfacePlane] == 0);
+
+        kmtl_iosurf_abi_t surfB = surfA;
+        KidoMTLTexture *ioTexB = [gfxDev newTextureWithDescriptor:ioTD iosurface:&surfB plane:0];
+        assert(ioTexB != nil && [ioTexB kidoHandle] != [ioTexA kidoHandle]);
+        assert([ioTexB iosurface] == &surfB);
+
+        uint8_t badTok[KMTL_IOSURFACE_TOKEN_LEN] = { 0xFFu };
+        assert([gfxDev kidoImportIOSurfaceToken:badTok usage:MTLTextureUsageShaderRead outInfo:NULL] == nil);
+        [ioTexB release];
+        [ioTexA release];
+
+        kmtl_input_event_t inEvs[4];
+        kmtl_input_poll_resp_t inResp;
+        memset(&inResp, 0, sizeof(inResp));
+        assert([gfxDev kidoPollInputEvents:inEvs maxCount:4 outResp:&inResp]);
+        assert(inResp.caps.tier == KMTL_INPUT_TIER_RAW_HID && inResp.caps.source_max_hz == 0u);
+        assert(inResp.count == 2u && inResp.pending == 0u);
+        assert(inEvs[0].type == KMTL_IN_EV_KEY_DOWN && inEvs[0].code == 12u);
+        assert(inEvs[1].type == KMTL_IN_EV_PTR_MOVE && inEvs[1].dx_q16 == 65536);
 
         [gq release];
         [indBuf release];

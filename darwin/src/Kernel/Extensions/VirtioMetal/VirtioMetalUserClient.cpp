@@ -61,6 +61,11 @@ validateOpcodePayloadBounds(uint32_t opcode, uint32_t inLen, uint32_t outCap)
         return inLen == sizeof(struct kmtl_surface_desc) && outCap <= kMaxErrorOutBytes;
     case KMTL_OP_PRESENT_DRAWABLE:
         return inLen == sizeof(struct kmtl_present_req) && outCap <= kMaxErrorOutBytes;
+    case KMTL_OP_EXPORT_IOSURFACE:
+    case KMTL_OP_POLL_INPUT:
+        return inLen == 0 && outCap <= kMaxErrorOutBytes;
+    case KMTL_OP_IMPORT_IOSURFACE:
+        return inLen == sizeof(struct kmtl_iosurface_import_req) && outCap <= kMaxErrorOutBytes;
     case KMTL_OP_TEXTURE_REPLACE_REGION:
         return inLen >= sizeof(struct kmtl_tex_region_req) &&
                inLen <= KMTL_MAX_IN_PAYLOAD &&

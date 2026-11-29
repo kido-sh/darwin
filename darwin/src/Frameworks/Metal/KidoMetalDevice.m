@@ -1670,6 +1670,8 @@ MTLRemoveDeviceObserver(id observer)
 - (BOOL)supportsBFloat16 { return (_info.flags & KMTL_FEAT_BFLOAT16) != 0; }
 - (BOOL)kidoSupportsGraphics { return (_info.flags & KMTL_FEAT_GRAPHICS) != 0; }
 - (BOOL)kidoSupportsDisplay { return (_info.flags & KMTL_FEAT_DISPLAY) != 0; }
+- (BOOL)kidoSupportsIOSurface { return (_info.flags & KMTL_FEAT_IOSURFACE) != 0; }
+- (BOOL)kidoSupportsInput { return (_info.flags & KMTL_FEAT_INPUT) != 0; }
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isHeadless { return (_info.flags & KMTL_FEAT_DISPLAY) == 0; }
 - (BOOL)isRemovable { return (_slotFlags & KMTL_SLOT_FLAG_REMOVABLE) != 0; }
@@ -2715,6 +2717,151 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
         *outPresentedTimeNs = resp.arg0;
     if (outStateFlags)
         *outStateFlags = KidoLo32(resp.arg1);
+    return YES;
+}
+
+/* --- Cross-Process IOSurface & Raw Input SPI --- */
+
+- (BOOL)kidoExportTexture:(id)texture outInfo:(struct kmtl_iosurface_info *)outInfo
+{
+    if (![self kidoSupportsIOSurface] || ![texture isKindOfClass:[KidoMTLTexture class]])
+        return NO;
+    KidoMTLTexture *tex = (KidoMTLTexture *)texture;
+    uint64_t handle = [tex kidoHandle];
+    if (handle == 0)
+        return NO;
+
+    struct kmtl_iosurface_info info;
+    memset(&info, 0, sizeof(info));
+
+    struct kmtl_req_hdr req;
+    struct kmtl_resp_hdr resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.opcode = KMTL_OP_EXPORT_IOSURFACE;
+    req.handle = handle;
+
+    kern_return_t kr = [self rpc:&req
+                           inBuf:NULL
+                           inLen:0
+                            resp:&resp
+                          outBuf:&info
+                          outCap:(uint32_t)sizeof(info)];
+    if (kr != KERN_SUCCESS || resp.status != KMTL_OK || resp.extra_len < sizeof(info))
+        return NO;
+
+    if (outInfo)
+        *outInfo = info;
+    return YES;
+}
+
+- (id)kidoImportIOSurfaceToken:(const uint8_t *)token
+                         usage:(MTLTextureUsage)usage
+                       outInfo:(struct kmtl_iosurface_info *)outInfo
+{
+    if (![self kidoSupportsIOSurface] || !token)
+        return nil;
+
+    struct kmtl_iosurface_import_req ir;
+    memset(&ir, 0, sizeof(ir));
+    memcpy(ir.token, token, KMTL_IOSURFACE_TOKEN_LEN);
+    ir.usage_override = (uint32_t)usage;
+
+    struct kmtl_iosurface_info info;
+    memset(&info, 0, sizeof(info));
+
+    struct kmtl_req_hdr req;
+    struct kmtl_resp_hdr resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.opcode = KMTL_OP_IMPORT_IOSURFACE;
+
+    kern_return_t kr = [self rpc:&req
+                           inBuf:&ir
+                           inLen:(uint32_t)sizeof(ir)
+                            resp:&resp
+                          outBuf:&info
+                          outCap:(uint32_t)sizeof(info)];
+    if (kr != KERN_SUCCESS || resp.status != KMTL_OK || resp.handle == 0)
+        return nil;
+
+    if (outInfo && resp.extra_len >= sizeof(info))
+        *outInfo = info;
+
+    MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
+    desc.textureType = info.texture_type ? (MTLTextureType)info.texture_type : MTLTextureType2D;
+    desc.pixelFormat = info.pixel_format ? (MTLPixelFormat)info.pixel_format : MTLPixelFormatBGRA8Unorm;
+    desc.width = info.width > 0 ? info.width : 1;
+    desc.height = info.height > 0 ? info.height : 1;
+    desc.depth = 1;
+    desc.mipmapLevelCount = KidoLo32(resp.arg1) ? KidoLo32(resp.arg1) : 1;
+    desc.sampleCount = KidoHi32(resp.arg1) ? KidoHi32(resp.arg1) : 1;
+    desc.arrayLength = 1;
+    desc.storageMode = (MTLStorageMode)info.storage_mode;
+    desc.usage = info.usage ? (MTLTextureUsage)info.usage : (usage ? usage : MTLTextureUsageShaderRead);
+
+    id tex = [[KidoMTLTexture alloc] initWithDevice:self
+                                             handle:resp.handle
+                                      allocatedSize:resp.arg0
+                                         descriptor:desc
+                                             parent:nil
+                                      relativeLevel:0
+                                      relativeSlice:0];
+    [desc release];
+    if (!tex) {
+        struct kmtl_req_hdr dreq;
+        struct kmtl_resp_hdr dresp;
+        memset(&dreq, 0, sizeof(dreq));
+        memset(&dresp, 0, sizeof(dresp));
+        dreq.opcode = KMTL_OP_DESTROY_TEXTURE;
+        dreq.handle = resp.handle;
+        [self rpc:&dreq inBuf:NULL inLen:0 resp:&dresp outBuf:NULL outCap:0];
+    }
+    return tex;
+}
+
+- (BOOL)kidoPollInputEvents:(kmtl_input_event_t *)outEvents
+                   maxCount:(uint32_t)maxCount
+                    outResp:(kmtl_input_poll_resp_t *)outResp
+{
+    if (![self kidoSupportsInput])
+        return NO;
+
+    uint32_t capped = maxCount > KMTL_MAX_INPUT_BATCH ? KMTL_MAX_INPUT_BATCH : maxCount;
+    if (!outEvents)
+        capped = 0;
+
+    uint8_t buf[sizeof(kmtl_input_poll_resp_t) + KMTL_MAX_INPUT_BATCH * sizeof(kmtl_input_event_t)];
+    uint32_t outCap = (uint32_t)(sizeof(kmtl_input_poll_resp_t) + (size_t)capped * sizeof(kmtl_input_event_t));
+
+    struct kmtl_req_hdr req;
+    struct kmtl_resp_hdr resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.opcode = KMTL_OP_POLL_INPUT;
+    req.arg0 = capped;
+
+    kern_return_t kr = [self rpc:&req
+                           inBuf:NULL
+                           inLen:0
+                            resp:&resp
+                          outBuf:buf
+                          outCap:outCap];
+    if (kr != KERN_SUCCESS || resp.status != KMTL_OK || resp.extra_len < sizeof(kmtl_input_poll_resp_t))
+        return NO;
+
+    kmtl_input_poll_resp_t pr;
+    memcpy(&pr, buf, sizeof(pr));
+    uint32_t availEv = (uint32_t)((resp.extra_len - sizeof(pr)) / sizeof(kmtl_input_event_t));
+    if (pr.count > capped)
+        pr.count = capped;
+    if (pr.count > availEv)
+        pr.count = availEv;
+
+    if (outEvents && pr.count > 0)
+        memcpy(outEvents, buf + sizeof(pr), (size_t)pr.count * sizeof(kmtl_input_event_t));
+    if (outResp)
+        *outResp = pr;
     return YES;
 }
 

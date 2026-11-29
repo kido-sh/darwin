@@ -547,7 +547,14 @@ KidoPixelFormatBlockInfo(MTLPixelFormat fmt, uint32_t *outBW, uint32_t *outBH, u
 - (MTLTextureUsage)usage { return _usage; }
 - (BOOL)allowGPUOptimizedContents { return _allowGPUOptimizedContents; }
 - (BOOL)isFramebufferOnly { return _framebufferOnly; }
-- (BOOL)isShareable { return NO; }
+- (BOOL)isShareable { return _iosurface != NULL; }
+- (void *)iosurface { return _iosurface; }
+- (NSUInteger)iosurfacePlane { return _iosurfacePlane; }
+- (void)kidoSetIOSurface:(void *)surface plane:(NSUInteger)plane
+{
+    _iosurface = surface;
+    _iosurfacePlane = plane;
+}
 - (BOOL)isSparse { return NO; }
 - (BOOL)isAliasable { return NO; }
 - (void)makeAliasable {}
@@ -1005,6 +1012,47 @@ KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteg
         dreq.handle = resp.handle;
         [self rpc:&dreq inBuf:NULL inLen:0 resp:&dresp outBuf:NULL outCap:0];
     }
+    return tex;
+}
+
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor
+                     iosurface:(void *)iosurface
+                         plane:(NSUInteger)plane
+{
+    if (![self kidoSupportsIOSurface] || !descriptor || !iosurface)
+        return nil;
+
+    kmtl_iosurf_abi_t *abi = (kmtl_iosurf_abi_t *)iosurface;
+    if (abi->magic != KMTL_IOSURF_MAGIC || abi->version != KMTL_IOSURF_VER)
+        return nil;
+
+    if (abi->has_token != 0) {
+        struct kmtl_iosurface_info info;
+        memset(&info, 0, sizeof(info));
+        KidoMTLTexture *imported = [self kidoImportIOSurfaceToken:abi->token
+                                                            usage:descriptor.usage
+                                                          outInfo:&info];
+        if (!imported)
+            return nil;
+        [imported kidoSetIOSurface:iosurface plane:plane];
+        return imported;
+    }
+
+    KidoMTLTexture *tex = [self newTextureWithDescriptor:descriptor];
+    if (!tex)
+        return nil;
+
+    struct kmtl_iosurface_info info;
+    memset(&info, 0, sizeof(info));
+    if (![self kidoExportTexture:tex outInfo:&info]) {
+        [tex release];
+        return nil;
+    }
+
+    memcpy(abi->token, info.token, KMTL_IOSURFACE_TOKEN_LEN);
+    abi->bytes_per_row = info.bytes_per_row;
+    abi->has_token = 1u;
+    [tex kidoSetIOSurface:iosurface plane:plane];
     return tex;
 }
 

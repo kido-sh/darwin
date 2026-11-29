@@ -27,7 +27,22 @@ enum {
     KMTL_BIND_NONE      = 0u,
     KMTL_BIND_BUF       = 1u,
     KMTL_BIND_BYTES     = 2u,
+    KMTL_IOSURF_MAGIC   = 0x4B494F53u,
+    KMTL_IOSURF_VER     = 1u,
 };
+
+/* Non-circular ABI prefix matching IOSurface.framework's kido_iosurface_abi_t. */
+typedef struct kmtl_iosurf_abi {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t width;
+    uint32_t height;
+    uint32_t pixel_format;
+    uint32_t bytes_per_row;
+    uint32_t bytes_per_elem;
+    uint32_t has_token;
+    uint8_t token[KMTL_IOSURFACE_TOKEN_LEN];
+} kmtl_iosurf_abi_t;
 
 static inline size_t
 KidoAlign8(size_t n)
@@ -1537,6 +1552,8 @@ void KidoMetalResetRegistryForTesting(void);
 - (BOOL)supportsBFloat16;
 - (BOOL)kidoSupportsGraphics;
 - (BOOL)kidoSupportsDisplay;
+- (BOOL)kidoSupportsIOSurface;
+- (BOOL)kidoSupportsInput;
 - (uint64_t)kidoCreateSurfaceWithWidth:(uint32_t)width
                                 height:(uint32_t)height
                            pixelFormat:(MTLPixelFormat)pixelFormat
@@ -1565,6 +1582,13 @@ void KidoMetalResetRegistryForTesting(void);
                         minDurationNs:(uint64_t)minDurationNs
                    outPresentedTimeNs:(uint64_t *)outPresentedTimeNs
                         outStateFlags:(uint32_t *)outStateFlags;
+- (BOOL)kidoExportTexture:(id)texture outInfo:(struct kmtl_iosurface_info *)outInfo;
+- (id)kidoImportIOSurfaceToken:(const uint8_t *)token
+                         usage:(MTLTextureUsage)usage
+                       outInfo:(struct kmtl_iosurface_info *)outInfo;
+- (BOOL)kidoPollInputEvents:(kmtl_input_event_t *)outEvents
+                   maxCount:(uint32_t)maxCount
+                    outResp:(kmtl_input_poll_resp_t *)outResp;
 @end
 
 KMTL_EXPORT
@@ -1709,6 +1733,8 @@ KMTL_EXPORT
     MTLTextureSwizzleChannels _swizzle;
     NSUInteger _parentRelativeLevel;
     NSUInteger _parentRelativeSlice;
+    void *_iosurface;
+    NSUInteger _iosurfacePlane;
     NSString *_label;
 }
 - (instancetype)initWithDevice:(KidoMTLDevice *)device
@@ -1735,6 +1761,9 @@ KMTL_EXPORT
 - (MTLPixelFormat)pixelFormat;
 - (MTLStorageMode)storageMode;
 - (MTLTextureUsage)usage;
+- (void *)iosurface;
+- (NSUInteger)iosurfacePlane;
+- (void)kidoSetIOSurface:(void *)surface plane:(NSUInteger)plane;
 @end
 
 @interface KidoMTLSamplerState : NSObject <MTLSamplerState> {
