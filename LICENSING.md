@@ -99,6 +99,8 @@ the release a directory came from and the other licenses its files carry.
 | `darwin/src/Frameworks/IOSurface/**` | `Apache-2.0` | kido's clean-room IOSurface.framework with 128-bit VirtioMetal token sharing |
 | `darwin/src/Frameworks/Suisei/**` | `Apache-2.0` | kido's clean-room Suisei.framework Semantic UI IR and MCP YAML codec |
 | `darwin/src/Frameworks/Yozora/**` | `Apache-2.0` | kido's clean-room Yozora.framework open window and compositor protocol |
+| `darwin/src/Minato/**` | `Apache-2.0` | kido's clean-room Minato v0 native Metal multi-window desktop compositor and demo clients |
+| `darwin/src/Mio/**` | `Apache-2.0` | kido's clean-room Mio OS-level MCP JSON-RPC 2.0 server over Yozora UDS |
 | `darwin/src/Userspace/{diskdev_cmds,killall,ping,pkill,ps,shell_cmds,system_cmds,text_cmds}/**` | `APSL-2.0` | Apple's diskdev_cmds-757, shell_cmds-216.60.1, text_cmds-106, adv_cmds-174.0.1, network_cmds-606.140.1, system_cmds-880.120.1. Most files carry `BSD-2-Clause`, `BSD-3-Clause`, `BSD-4-Clause` or `BSD-4-Clause-UC`; also `APSL-1.0`, `ISC`, `LicenseRef-Public-Domain`. PureDarwin's files are `BSD-2-Clause` or `MPL-2.0 OR BSD-2-Clause` |
 | `darwin/src/Userspace/gpt/**` | `BSD-2-Clause` | NetBSD's gpt. Also `BSD-3-Clause`, `BSD-4-Clause` |
 | `darwin/src/Userspace/{doubleagentd,ext4tool,ext4util,mdnsd,netsetup,kido-dmesg-save,sh}/**` | `BSD-2-Clause` | PureDarwin. Also `MPL-2.0 OR BSD-2-Clause` |

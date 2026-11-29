@@ -81,7 +81,9 @@ enum {
     YZC_RELEASE(_onIMEPreedit);
     YZC_RELEASE(_onIMECommit);
     YZC_RELEASE(_onAppearance);
+    YZC_RELEASE(_onWindowConfig);
     YZC_RELEASE(_onSemanticAction);
+    YZC_RELEASE(_onSemanticReply);
     YZC_SUPER_DEALLOC();
 }
 
@@ -285,6 +287,16 @@ enum {
         break;
     }
 
+    case YZ_DOM_WINDOW: {
+        if (hdr.op == YZ_OP_WIN_CONFIG && hdr.payload_len == sizeof(yz_win_config_t)) {
+            yz_win_config_t cfg;
+            memcpy(&cfg, pay, sizeof(cfg));
+            if (_onWindowConfig)
+                _onWindowConfig(hdr.obj_id, cfg);
+        }
+        break;
+    }
+
     case YZ_DOM_SEMANTIC: {
         if (hdr.op == YZ_OP_SEM_ACTION && hdr.payload_len >= sizeof(yz_sem_action_t)) {
             yz_sem_action_t act;
@@ -297,6 +309,11 @@ enum {
                                                                  encoding:NSUTF8StringEncoding]);
                 }
                 _onSemanticAction(act, val);
+            }
+        } else if (hdr.op == YZ_OP_SEM_REPLY) {
+            if (_onSemanticReply) {
+                NSData *rdata = (hdr.payload_len > 0) ? [NSData dataWithBytes:pay length:hdr.payload_len] : [NSData data];
+                _onSemanticReply(hdr.obj_id, rdata);
             }
         }
         break;
@@ -491,6 +508,17 @@ enum {
 {
     return [self sendFrameDomain:YZ_DOM_SEMANTIC op:YZ_OP_SEM_RESULT flags:0
                            objID:result.window_id payload:&result payloadLen:sizeof(result)];
+}
+
+- (uint32_t)sendSemanticQuery:(NSData *)payload
+{
+    uint32_t reqID = _nextObjID++;
+    const void *bytes = (payload && payload.length > 0) ? payload.bytes : NULL;
+    uint32_t len = payload ? (uint32_t)payload.length : 0u;
+    if (![self sendFrameDomain:YZ_DOM_SEMANTIC op:YZ_OP_SEM_QUERY flags:0
+                         objID:reqID payload:bytes payloadLen:len])
+        return 0;
+    return reqID;
 }
 
 @end

@@ -326,7 +326,12 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
     YZ_RELEASE(_socketPath);
     YZ_RELEASE(_peers);
     YZ_RELEASE(_onSurfaceCommit);
+    YZ_RELEASE(_onSurfaceDestroy);
+    YZ_RELEASE(_onWindowChange);
+    YZ_RELEASE(_onPeerDisconnect);
     YZ_RELEASE(_onSemanticDiff);
+    YZ_RELEASE(_onSemanticResult);
+    YZ_RELEASE(_onSemanticQuery);
     YZ_SUPER_DEALLOC();
 }
 
@@ -459,6 +464,8 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
             peer->_surfaces[sk] = st;
         } else if (hdr.op == YZ_OP_SURF_DESTROY) {
             [peer->_surfaces removeObjectForKey:sk];
+            if (_onSurfaceDestroy)
+                _onSurfaceDestroy(peer, hdr.obj_id);
         } else if (hdr.op == YZ_OP_SURF_ATTACH && hdr.payload_len == sizeof(yz_surf_attach_t)) {
             YozoraSurfaceState *st = peer->_surfaces[sk];
             if (st) {
@@ -493,14 +500,22 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
             memcpy(&cfg, pay, sizeof(cfg));
             ws.config = cfg;
             peer->_windows[wk] = ws;
+            if (_onWindowChange)
+                _onWindowChange(peer, ws, hdr.op);
         } else if (hdr.op == YZ_OP_WIN_DESTROY) {
+            YozoraWindowState *old = YZ_RETAIN(peer->_windows[wk]);
             [peer->_windows removeObjectForKey:wk];
+            if (old && _onWindowChange)
+                _onWindowChange(peer, old, hdr.op);
+            YZ_RELEASE(old);
         } else if (hdr.op == YZ_OP_WIN_TITLE) {
             YozoraWindowState *ws = peer->_windows[wk];
             if (ws) {
                 ws.title = YZ_AUTORELEASE([[NSString alloc] initWithBytes:pay
                                                                    length:hdr.payload_len
                                                                  encoding:NSUTF8StringEncoding]);
+                if (_onWindowChange)
+                    _onWindowChange(peer, ws, hdr.op);
             }
         }
         break;
@@ -556,6 +571,12 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
         } else if (hdr.op == YZ_OP_SEM_RESULT && hdr.payload_len == sizeof(yz_sem_result_t)) {
             memcpy(&peer->_lastSemanticResult, pay, sizeof(yz_sem_result_t));
             peer->_hasSemanticResult = YES;
+            if (_onSemanticResult)
+                _onSemanticResult(peer, peer->_lastSemanticResult);
+        } else if (hdr.op == YZ_OP_SEM_QUERY) {
+            NSData *qdata = (hdr.payload_len > 0) ? [NSData dataWithBytes:pay length:hdr.payload_len] : [NSData data];
+            if (_onSemanticQuery)
+                _onSemanticQuery(peer, hdr.obj_id, qdata);
         }
         break;
     }
@@ -637,8 +658,13 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
                 [p flushTx];
             if (rev & (POLLIN | POLLHUP | POLLERR))
                 handled += [self drainPeer:p];
-            if (p->_closed)
+            if (p->_closed) {
+                YozoraPeer *closing = YZ_RETAIN(p);
                 [_peers removeObjectForKey:keys[i]];
+                if (_onPeerDisconnect)
+                    _onPeerDisconnect(closing);
+                YZ_RELEASE(closing);
+            }
         }
     }
     free(pfds);
@@ -711,6 +737,12 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
                                       objID:0 payload:&appear payloadLen:sizeof(appear)];
 }
 
+- (BOOL)sendWindowConfig:(yz_win_config_t)cfg windowID:(uint32_t)winID toPeer:(YozoraPeer *)peer
+{
+    return peer && [peer enqueueFrameDomain:YZ_DOM_WINDOW op:YZ_OP_WIN_CONFIG flags:0
+                                      objID:winID payload:&cfg payloadLen:sizeof(cfg)];
+}
+
 - (BOOL)sendSemanticAction:(yz_sem_action_t)act value:(NSString *)val toPeer:(YozoraPeer *)peer
 {
     if (!peer) return NO;
@@ -721,6 +753,15 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
         [buf appendBytes:utf8.bytes length:act.value_len];
     return [peer enqueueFrameDomain:YZ_DOM_SEMANTIC op:YZ_OP_SEM_ACTION flags:0
                               objID:act.window_id payload:buf.bytes payloadLen:(uint32_t)buf.length];
+}
+
+- (BOOL)sendSemanticReply:(NSData *)payload reqID:(uint32_t)reqID toPeer:(YozoraPeer *)peer
+{
+    if (!peer) return NO;
+    const void *bytes = (payload && payload.length > 0) ? payload.bytes : NULL;
+    uint32_t len = payload ? (uint32_t)payload.length : 0u;
+    return [peer enqueueFrameDomain:YZ_DOM_SEMANTIC op:YZ_OP_SEM_REPLY flags:0
+                              objID:reqID payload:bytes payloadLen:len];
 }
 
 @end

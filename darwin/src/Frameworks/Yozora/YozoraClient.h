@@ -24,7 +24,9 @@
 @property (nonatomic, copy) void (^onIMEPreedit)(uint32_t winID, NSString *text, uint32_t cursor, uint16_t candCount);
 @property (nonatomic, copy) void (^onIMECommit)(uint32_t winID, NSString *text);
 @property (nonatomic, copy) void (^onAppearance)(yz_appear_t appear);
+@property (nonatomic, copy) void (^onWindowConfig)(uint32_t winID, yz_win_config_t config);
 @property (nonatomic, copy) void (^onSemanticAction)(yz_sem_action_t act, NSString *value);
+@property (nonatomic, copy) void (^onSemanticReply)(uint32_t reqID, NSData *payload);
 
 - (instancetype)initWithAppID:(NSString *)appID;
 - (BOOL)connectToPath:(NSString *)socketPath error:(NSError **)errorOut;
@@ -69,4 +71,5 @@
 /* Semantic (Suisei IR) domain. */
 - (BOOL)pushSemanticDiff:(SuiseiDiff *)diff;
 - (BOOL)replySemanticResult:(yz_sem_result_t)result;
+- (uint32_t)sendSemanticQuery:(NSData *)payload;
 @end

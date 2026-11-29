@@ -212,6 +212,29 @@ let
     "src/Frameworks/QuartzCore"
     "src/Frameworks/Metal/kmtl_proto.h"
   ];
+  ioSurfaceSource = sourceWith "kido-iosurface-source" [
+    "src/Frameworks/IOSurface"
+  ];
+  suiseiSource = sourceWith "kido-suisei-source" [
+    "src/Frameworks/Suisei"
+  ];
+  yozoraSource = sourceWith "kido-yozora-source" [
+    "src/Frameworks/Yozora"
+    "src/Frameworks/Suisei/suisei_ir.h"
+  ];
+  minatoSource = sourceWith "kido-minato-source" [
+    "src/Minato"
+    "src/Mio/MioJSON.h"
+    "src/Frameworks/Metal/kmtl_proto.h"
+    "src/Frameworks/IOSurface/IOSurface.h"
+    "src/Frameworks/Suisei/suisei_ir.h"
+    "src/Frameworks/Yozora"
+  ];
+  mioSource = sourceWith "kido-mio-source" [
+    "src/Mio"
+    "src/Frameworks/Suisei/suisei_ir.h"
+    "src/Frameworks/Yozora"
+  ];
   xcselectSource = sourceWith "kido-xcselect-source" [
     "src/Libraries/xcselect"
   ];
@@ -224,20 +247,25 @@ in {
     coreFoundationSource
     coreServicesSource
     foundationSource
+    ioSurfaceSource
     iokitCFSource
     kernelSource
     kextsOnlySource
     libSystemSource
     libcxxDylibSource
     metalSource
+    minatoSource
+    mioSource
     objcSource
     quartzCoreSource
     securitySource
+    suiseiSource
     swVersSource
     symptomReporterSource
     systemConfigurationSource
     userlandSource
     xcselectSource
     xnuHeadersSource
+    yozoraSource
     ;
 }

@@ -414,12 +414,12 @@ static BOOL str_eq_or_nil(NSString *a, NSString *b)
         empty.windowID = _windowID;
         empty.sinceRev = sinceRev;
         empty.rev = _rev;
-        empty.ops = @[];
+        empty.ops = [NSArray array];
         return empty;
     }
     NSDictionary *base = (sinceRev > 0) ? _historyByRev[@(sinceRev)] : nil;
     uint64_t effSince = base ? sinceRev : 0ULL;
-    return [self computeDiffFrom:(base ?: @{}) to:_committedNodes sinceRev:effSince rev:_rev];
+    return [self computeDiffFrom:(base ?: [NSDictionary dictionary]) to:_committedNodes sinceRev:effSince rev:_rev];
 }
 
 - (BOOL)applyDiff:(SuiseiDiff *)diff
@@ -481,6 +481,18 @@ static BOOL str_eq_or_nil(NSString *a, NSString *b)
     char buf[SUISEI_TAG_MAX];
     suisei_format_tag(semID, NULL, 0u, buf);
     return [NSString stringWithUTF8String:buf];
+}
+
+- (uint64_t)semIDForTag:(NSString *)tag
+{
+    if (tag.length == 0)
+        return 0ULL;
+    for (NSNumber *k in _liveOrder) {
+        NSString *t = _tagCache[k];
+        if (t && [t isEqualToString:tag])
+            return k.unsignedLongLongValue;
+    }
+    return 0ULL;
 }
 
 - (suisei_status_t)validateActionTarget:(uint64_t)semID

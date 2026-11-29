@@ -57,7 +57,12 @@
 @property (nonatomic) yz_appear_t appearance;
 
 @property (nonatomic, copy) void (^onSurfaceCommit)(YozoraPeer *peer, YozoraSurfaceState *surface);
+@property (nonatomic, copy) void (^onSurfaceDestroy)(YozoraPeer *peer, uint32_t surfaceID);
+@property (nonatomic, copy) void (^onWindowChange)(YozoraPeer *peer, YozoraWindowState *window, uint16_t op);
+@property (nonatomic, copy) void (^onPeerDisconnect)(YozoraPeer *peer);
 @property (nonatomic, copy) void (^onSemanticDiff)(YozoraPeer *peer, SuiseiDocument *doc, SuiseiDiff *diff);
+@property (nonatomic, copy) void (^onSemanticResult)(YozoraPeer *peer, yz_sem_result_t result);
+@property (nonatomic, copy) void (^onSemanticQuery)(YozoraPeer *peer, uint32_t reqID, NSData *payload);
 
 - (instancetype)initWithSocketPath:(NSString *)path;
 - (BOOL)start:(NSError **)errorOut;
@@ -82,5 +87,7 @@
                 toPeer:(YozoraPeer *)peer;
 - (BOOL)sendIMECommit:(NSString *)text windowID:(uint32_t)winID toPeer:(YozoraPeer *)peer;
 - (BOOL)sendAppearance:(yz_appear_t)appear toPeer:(YozoraPeer *)peer;
+- (BOOL)sendWindowConfig:(yz_win_config_t)cfg windowID:(uint32_t)winID toPeer:(YozoraPeer *)peer;
 - (BOOL)sendSemanticAction:(yz_sem_action_t)act value:(NSString *)val toPeer:(YozoraPeer *)peer;
+- (BOOL)sendSemanticReply:(NSData *)payload reqID:(uint32_t)reqID toPeer:(YozoraPeer *)peer;
 @end

@@ -38,6 +38,11 @@
         compat-stubs = darwin.compatStubsArm64eBuild;
         metal = darwin.metalArm64Build;
         quartzcore = darwin.quartzCoreArm64Build;
+        iosurface = darwin.ioSurfaceArm64Build;
+        suisei = darwin.suiseiArm64Build;
+        yozora = darwin.yozoraArm64Build;
+        minato = darwin.minatoArm64Build;
+        mio = darwin.mioArm64Build;
         arm64e-tests = darwin.arm64eTestsBuild;
         curl = darwin.curlArm64Build;
         libressl = darwin.libresslArm64eBuild;

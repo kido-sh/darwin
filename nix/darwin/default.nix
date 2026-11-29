@@ -23,21 +23,26 @@ let
     coreFoundationSource
     coreServicesSource
     foundationSource
+    ioSurfaceSource
     iokitCFSource
     kernelSource
     kextsOnlySource
     libSystemSource
     libcxxDylibSource
     metalSource
+    minatoSource
+    mioSource
     objcSource
     quartzCoreSource
     securitySource
+    suiseiSource
     swVersSource
     symptomReporterSource
     systemConfigurationSource
     userlandSource
     xcselectSource
     xnuHeadersSource
+    yozoraSource
     ;
   sourceWithExtraFilter = name: prefixes: extraFilter:
     lib.cleanSourceWith {
@@ -256,6 +261,42 @@ let
     corefoundation = coreFoundationArm64Build;
     foundation = foundationArm64Build;
     metal = metalArm64Build;
+  };
+  ioSurfaceArm64Build = mkArm64Build ./apple/iosurface.nix {
+    src = ioSurfaceSource;
+    corefoundation = coreFoundationArm64Build;
+  };
+  suiseiArm64Build = mkArm64Build ./apple/suisei.nix {
+    src = suiseiSource;
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+  };
+  yozoraArm64Build = mkArm64Build ./apple/yozora.nix {
+    src = yozoraSource;
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    suisei = suiseiArm64Build;
+  };
+  minatoArm64Build = mkArm64Build ./apple/minato.nix {
+    src = minatoSource;
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    metal = metalArm64Build;
+    quartzcore = quartzCoreArm64Build;
+    iosurface = ioSurfaceArm64Build;
+    suisei = suiseiArm64Build;
+    yozora = yozoraArm64Build;
+  };
+  mioArm64Build = mkArm64Build ./apple/mio.nix {
+    src = mioSource;
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    suisei = suiseiArm64Build;
+    yozora = yozoraArm64Build;
   };
   xcselectArm64eBuild = mkArm64Build ./apple/xcselect.nix {
     src = xcselectSource;
@@ -578,9 +619,14 @@ in
     liblzmaDylibArm64eBuild
     libutilArm64eBuild
     metalArm64Build
+    minatoArm64Build
+    mioArm64Build
     ncursesDylibArm64Build
     nghttp2Arm64eBuild
     quartzCoreArm64Build
+    ioSurfaceArm64Build
+    suiseiArm64Build
+    yozoraArm64Build
     securityArm64Build
     sqliteDylibArm64eBuild
     splitBaseSystemArm64VirtMinimalRelease

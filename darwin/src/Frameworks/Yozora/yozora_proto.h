@@ -162,13 +162,17 @@ enum yz_density {
     YZ_DENSITY_COZY = 2,
 };
 
-/* Semantic domain ops (carries Suisei IR deltas & actions). */
+/* Semantic domain ops (carries Suisei IR deltas, actions, and Mio control RPC). */
 enum yz_semantic_op {
     YZ_OP_SEM_DIFF = 1,
     YZ_OP_SEM_ACTION = 2,
     YZ_OP_SEM_RESULT = 3,
     YZ_OP_SEM_SUBSCRIBE = 4,
+    YZ_OP_SEM_QUERY = 5,
+    YZ_OP_SEM_REPLY = 6,
 };
+
+#define YZ_CAP_MIO (1u << 8)
 
 /* --- Fixed-size 8-byte-aligned Wire Structs --- */
 

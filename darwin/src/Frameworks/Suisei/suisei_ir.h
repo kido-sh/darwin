@@ -194,6 +194,7 @@ const char *suisei_role_name(uint32_t role);
 - (SuiseiNode *)nodeForID:(uint64_t)semID;
 - (NSArray *)allNodes;
 - (NSString *)shortTagForID:(uint64_t)semID;
+- (uint64_t)semIDForTag:(NSString *)tag;
 - (suisei_status_t)validateActionTarget:(uint64_t)semID
                                  action:(uint32_t)action
                             expectedRev:(uint64_t)expectedRev;
