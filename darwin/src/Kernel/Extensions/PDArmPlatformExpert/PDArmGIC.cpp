@@ -94,22 +94,22 @@ static volatile uint8_t *gGicrCpu[GIC_MAX_CPUS];
 static inline uint32_t
 d_read(uint32_t off)
 {
-	return *(volatile uint32_t *)(gGicd + off);
+	return pd_gic_read32(gGicd, off);
 }
 static inline void
 d_write(uint32_t off, uint32_t val)
 {
-	*(volatile uint32_t *)(gGicd + off) = val;
+	pd_gic_write32(gGicd, off, val);
 }
 static inline uint32_t
 r_read(uint32_t off)
 {
-	return *(volatile uint32_t *)(gGicr + off);
+	return pd_gic_read32(gGicr, off);
 }
 static inline void
 r_write(uint32_t off, uint32_t val)
 {
-	*(volatile uint32_t *)(gGicr + off) = val;
+	pd_gic_write32(gGicr, off, val);
 }
 
 static volatile uint8_t *
@@ -132,7 +132,7 @@ map_phys(IOPhysicalAddress phys, IOByteCount size, IOMemoryMap **outMap)
 static inline void
 c_write(uint32_t off, uint32_t val)
 {
-	*(volatile uint32_t *)(gGicc + off) = val;
+	pd_gic_write32(gGicc, off, val);
 }
 
 // SGI/PPI enables, groups and priorities are banked per CPU in a GICv2 distributor
@@ -142,8 +142,8 @@ gic2_cpu_setup(void)
 	d_write(GIC2_D_ICENABLER0, 0xffffffffu);
 	d_write(GIC2_D_IGROUPR0, d_read(GIC2_D_IGROUPR0) &
 	    ~((1u << GIC_TIMER_PPI) | (1u << GIC_IPI_SGI)));
-	((volatile uint8_t *)(gGicd + GIC2_D_IPRIORITYR))[GIC_TIMER_PPI] = 0x00;
-	((volatile uint8_t *)(gGicd + GIC2_D_IPRIORITYR))[GIC_IPI_SGI] = 0x00;
+	pd_gic_write8(gGicd, GIC2_D_IPRIORITYR + GIC_TIMER_PPI, 0x00);
+	pd_gic_write8(gGicd, GIC2_D_IPRIORITYR + GIC_IPI_SGI, 0x00);
 	c_write(GIC2_C_PMR, 0xff);
 	c_write(GIC2_C_CTLR, GIC2_C_CTLR_VAL);
 }
@@ -154,8 +154,8 @@ static bool
 sun50i_cpu_setup(void)
 {
 	d_write(GIC2_D_ISENABLER0, (1u << GIC_IPI_SGI) | (1u << GIC_TIMER_PPI));
-	((volatile uint8_t *)(gGicd + GIC2_D_IPRIORITYR))[GIC_TIMER_PPI] = 0x80;
-	((volatile uint8_t *)(gGicd + GIC2_D_IPRIORITYR))[GIC_IPI_SGI] = 0x80;
+	pd_gic_write8(gGicd, GIC2_D_IPRIORITYR + GIC_TIMER_PPI, 0x80);
+	pd_gic_write8(gGicd, GIC2_D_IPRIORITYR + GIC_IPI_SGI, 0x80);
 	c_write(GIC2_C_PMR, 0xf0);
 	c_write(GIC2_C_CTLR, 1);
 	return true;
@@ -333,7 +333,7 @@ gicr_frame(uint64_t mpidr)
 	}
 	// GICR_TYPER.Last ends the walk; a vendor tree can size the region short of its last frame
 	while (off + GIC_GICR_TYPER + sizeof(uint64_t) <= round_page_64(gGicrSize)) {
-		uint64_t typer = *(volatile uint64_t *)(gGicrAll + off + GIC_GICR_TYPER);
+		uint64_t typer = pd_gic_read64(gGicrAll + off, GIC_GICR_TYPER);
 		if ((uint32_t)(typer >> 32) == want) {
 			return gGicrAll + off;
 		}
@@ -471,8 +471,8 @@ PDArmGIC_init(void)
 	}
 	r_write(GICR_IGRPMODR0, r_read(GICR_IGRPMODR0) &
 	    ~((1u << GIC_TIMER_PPI) | (1u << GIC_IPI_SGI)));
-	((volatile uint8_t *)(gGicr + GICR_IPRIORITYR))[GIC_TIMER_PPI] = 0x00;
-	((volatile uint8_t *)(gGicr + GICR_IPRIORITYR))[GIC_IPI_SGI] = 0x00;
+	pd_gic_write8(gGicr, GICR_IPRIORITYR + GIC_TIMER_PPI, 0x00);
+	pd_gic_write8(gGicr, GICR_IPRIORITYR + GIC_IPI_SGI, 0x00);
 
 	/* System register access and priority mask are safe now; delivery is not. */
 	gic_cpuif_setup(false);
@@ -525,13 +525,13 @@ PDArmGIC_enable(void)
 static inline uint32_t
 rc_read(unsigned int cpu, uint32_t off)
 {
-	return *(volatile uint32_t *)(gGicrCpu[cpu] + off);
+	return pd_gic_read32(gGicrCpu[cpu], off);
 }
 
 static inline void
 rc_write(unsigned int cpu, uint32_t off, uint32_t val)
 {
-	*(volatile uint32_t *)(gGicrCpu[cpu] + off) = val;
+	pd_gic_write32(gGicrCpu[cpu], off, val);
 }
 #endif
 
@@ -604,8 +604,8 @@ PDArmGIC_init_cpu(unsigned int cpu)
 	}
 	rc_write(cpu, GICR_IGRPMODR0, rc_read(cpu, GICR_IGRPMODR0) &
 	    ~((1u << GIC_TIMER_PPI) | (1u << GIC_IPI_SGI)));
-	((volatile uint8_t *)(gGicrCpu[cpu] + GICR_IPRIORITYR))[GIC_TIMER_PPI] = 0x00;
-	((volatile uint8_t *)(gGicrCpu[cpu] + GICR_IPRIORITYR))[GIC_IPI_SGI] = 0x00;
+	pd_gic_write8(gGicrCpu[cpu], GICR_IPRIORITYR + GIC_TIMER_PPI, 0x00);
+	pd_gic_write8(gGicrCpu[cpu], GICR_IPRIORITYR + GIC_IPI_SGI, 0x00);
 
 	gic_cpuif_setup(false);
 	return true;

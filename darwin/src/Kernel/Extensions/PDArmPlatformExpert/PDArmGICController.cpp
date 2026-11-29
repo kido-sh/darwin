@@ -47,8 +47,11 @@ private:
 	// /arm-io/gic's phandle name, the interrupt parent device tree nubs list, when the loader has one
 	const OSSymbol   *fDTName;
 
-	void dwrite(uint32_t off, uint32_t val) { *(volatile uint32_t *)(fGicd + off) = val; }
-	uint32_t dread(uint32_t off) { return *(volatile uint32_t *)(fGicd + off); }
+	void dwrite(uint32_t off, uint32_t val) { pd_gic_write32(fGicd, off, val); }
+	uint32_t dread(uint32_t off) { return pd_gic_read32(fGicd, off); }
+	void dwrite8(uint32_t off, uint8_t val) { pd_gic_write8(fGicd, off, val); }
+	uint8_t dread8(uint32_t off) { return pd_gic_read8(fGicd, off); }
+	void dwrite64(uint32_t off, uint64_t val) { pd_gic_write64(fGicd, off, val); }
 
 public:
 	void watchLine(uint32_t v);
@@ -69,7 +72,7 @@ PDArmGICController::watchLine(uint32_t v)
 	IOLog("PDArmGIC: watch %u ctlr 0x%x en %d pend %d act %d grp %d cfg 0x%x target 0x%x prio 0x%x handled %d\n", v,
 	    dread(0), (dread(GICD_ISENABLER + w) & b) != 0, (dread(0x200 + w) & b) != 0, (dread(0x300 + w) & b) != 0,
 	    (dread(GICD_IGROUPR + w) & b) != 0, (dread(0xc00 + (v / 16) * 4) >> ((v % 16) * 2)) & 3,
-	    fV2 ? fGicd[GICD_ITARGETSR + v] : 0, fGicd[GICD_IPRIORITYR + v], vectors[v].interruptRegistered);
+	    fV2 ? dread8(GICD_ITARGETSR + v) : 0, dread8(GICD_IPRIORITYR + v), vectors[v].interruptRegistered);
 }
 
 static void
@@ -122,11 +125,11 @@ PDArmGICController::initGIC(volatile uint8_t *gicd, bool v2)
 	// every spi goes to the boot cpu, the one running this
 	__asm__ volatile ("mrs %0, MPIDR_EL1" : "=r"(mpidr));
 	fRoute = ((mpidr >> 32) & 0xff) << 32 | (mpidr & 0xffffff);
-	// ITARGETSR0 reads back the calling cpu's own interface bit. every spi is Group 1 from the start, as a per-vector
-	// read-modify-write races drivers enabling neighbours and a Group 0 spi is an fiq the timer path swallows.
-	// on a gicv3 too: without firmware (a direct kernel boot) the spis are still in their reset Group 0
+	// ITARGETSR0 reads back the calling cpu's own interface bit. Try to place every spi in Group 1 so
+	// QEMU/hardware GICv2 delivers them as IRQs; KVM GICv2 leaves GICD_IGROUPR as RAZ/WI (Group 0),
+	// which sleh_fiq() dispatches via pd_gic_spi[] on GICC_IAR.
 	if (v2) {
-		fRoute = fGicd[GICD_ITARGETSR];
+		fRoute = dread8(GICD_ITARGETSR);
 	}
 	for (uint32_t w = 1; w < fLines / 32; w++)
 		dwrite(GICD_IGROUPR + w * 4, 0xffffffffu);
@@ -248,11 +251,11 @@ PDArmGICController::enableVector(IOInterruptVectorNumber v, IOInterruptVector *)
 {
 	if (v < 32 || v >= fLines)
 		return;
-	fGicd[GICD_IPRIORITYR + v] = kSPIPriority;
+	dwrite8(GICD_IPRIORITYR + v, kSPIPriority);
 	if (fV2) {
-		fGicd[GICD_ITARGETSR + v] = (uint8_t)fRoute;
+		dwrite8(GICD_ITARGETSR + v, (uint8_t)fRoute);
 	} else {
-		*(volatile uint64_t *)(fGicd + GICD_IROUTER + v * 8) = fRoute;
+		dwrite64(GICD_IROUTER + v * 8, fRoute);
 	}
 	__asm__ volatile ("dsb sy" ::: "memory");
 	dwrite(GICD_ISENABLER + (v / 32) * 4, 1u << (v % 32));

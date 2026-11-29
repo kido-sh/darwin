@@ -4139,10 +4139,29 @@ STARTUP(KMEM, STARTUP_RANK_LAST, pd_sun50i_gic_startup);
 static vm_offset_t pd_gicv2_cpuif;
 #define PD_GICV2_GICC_AIAR  0x020
 #define PD_GICV2_GICC_AEOIR 0x024
-// the gicv3 distributor, for masking spis nobody services
+// the gic distributor, for masking spis nobody services
 static vm_offset_t pd_gicd;
 #define PD_GICD_TYPER       0x0004
 #define PD_GICD_ICENABLER   0x0180
+#define PD_GIC_MAX_INTID    1020u
+
+/*
+ * Single-register non-writeback MMIO helpers for GIC registers so -O2 never
+ * emits post-index instructions (ISV=0 / NISV) under Linux ARM64 KVM.
+ */
+static inline uint32_t
+pd_gic_mmio_read32(vm_offset_t addr)
+{
+	uint32_t val;
+	__asm__ volatile ("ldr %w0, [%1]" : "=r"(val) : "r"(addr) : "memory");
+	return val;
+}
+
+static inline void
+pd_gic_mmio_write32(vm_offset_t addr, uint32_t val)
+{
+	__asm__ volatile ("str %w0, [%1]" :: "r"(val), "r"(addr) : "memory");
+}
 #endif
 
 // the spi each cpu's sleh_irq is servicing, for the gic interrupt controller in iokit (0: none)
@@ -4194,7 +4213,7 @@ sleh_irq(arm_saved_state_t *state)
 		}
 		// a level spi with no handler would fire again on every eoi
 		if (intid >= 32 && intid < GIC_SPURIOUS_IRQ && pd_gicd && cdp->interrupt_handler == NULL)
-			*(volatile uint32_t *)(pd_gicd + PD_GICD_ICENABLER + (intid / 32) * 4) = 1u << (intid % 32);
+			pd_gic_mmio_write32(pd_gicd + PD_GICD_ICENABLER + (intid / 32) * 4, 1u << (intid % 32));
 		// a serviced spi ends after its handler, once the device has dropped the line
 		if (intid >= 32 && intid < GIC_SPURIOUS_IRQ && cdp->interrupt_handler != NULL) {
 			spi_iar = iar;
@@ -4204,15 +4223,15 @@ sleh_irq(arm_saved_state_t *state)
 			__builtin_arm_isb(ISB_SY);
 		}
 	} else {
-		// GICv2: spis are Group 1 irqs, acknowledged and ended through the aliased registers
-		uint32_t iar = *(volatile uint32_t *)(pd_gicv2_cpuif + PD_GICV2_GICC_AIAR);
+		// GICv2: Group 1 spis arrive as irqs, acknowledged and ended via aliased registers
+		uint32_t iar = pd_gic_mmio_read32(pd_gicv2_cpuif + PD_GICV2_GICC_AIAR);
 		uint32_t intid = iar & 0x3ff;
 
-		if (intid >= 32 && intid < GIC_SPURIOUS_IRQ && cdp->interrupt_handler != NULL) {
+		if (intid >= 32 && intid < PD_GIC_MAX_INTID && cdp->interrupt_handler != NULL) {
 			spi_iar = iar;
 			pd_gic_spi[cdp->cpu_number] = intid;
-		} else if (intid < GIC_SPURIOUS_IRQ) {
-			*(volatile uint32_t *)(pd_gicv2_cpuif + PD_GICV2_GICC_AEOIR) = iar;
+		} else if (intid < PD_GIC_MAX_INTID) {
+			pd_gic_mmio_write32(pd_gicv2_cpuif + PD_GICV2_GICC_AEOIR, iar);
 		}
 	}
 #endif /* HAS_GICV3_FIQ */
@@ -4299,7 +4318,7 @@ sleh_irq(arm_saved_state_t *state)
 	if (spi_iar != 0) {
 		pd_gic_spi[cdp->cpu_number] = 0;
 		if (pd_gicv2_cpuif) {
-			*(volatile uint32_t *)(pd_gicv2_cpuif + PD_GICV2_GICC_AEOIR) = (uint32_t)spi_iar;
+			pd_gic_mmio_write32(pd_gicv2_cpuif + PD_GICV2_GICC_AEOIR, (uint32_t)spi_iar);
 		} else {
 			__builtin_arm_wsr64("ICC_EOIR1_EL1", spi_iar);
 			__builtin_arm_isb(ISB_SY);
@@ -4322,6 +4341,7 @@ sleh_irq(arm_saved_state_t *state)
 #if HAS_GICV3_FIQ
 // QEMU virt under KVM on a GICv2 host (Pi 5): no ICC_* system registers, so the
 // Group 0 acknowledge/EOI goes through the memory-mapped CPU interface instead
+#define PD_GICV2_GICD_PHYS  0x08000000ULL
 #define PD_GICV2_GICC_PHYS  0x08010000ULL
 #define PD_GICV2_GICC_IAR   0x00C
 #define PD_GICV2_GICC_EOIR  0x010
@@ -4329,9 +4349,12 @@ sleh_irq(arm_saved_state_t *state)
 static void
 pd_gicv2_startup(void)
 {
-	DTEntry gic;
+	DTEntry armio, gic;
+	void const *prop;
 	char const *compat;
 	unsigned int size;
+	uint64_t gicd_phys = PD_GICV2_GICD_PHYS;
+	uint64_t gicc_phys = PD_GICV2_GICC_PHYS;
 
 	// HVF emulates a GICv3 but reports ID_AA64PFR0_EL1.GIC = 0: the tree's gic-v3 wins
 	if (SecureDTLookupEntry(NULL, "/arm-io/gic", &gic) == kSuccess &&
@@ -4341,7 +4364,21 @@ pd_gicv2_startup(void)
 	}
 	// ID_AA64PFR0_EL1.GIC: 0 means no GICv3 system register interface
 	if (((__builtin_arm_rsr64("ID_AA64PFR0_EL1") >> 24) & 0xf) == 0) {
-		pd_gicv2_cpuif = ml_io_map(PD_GICV2_GICC_PHYS, 0x2000);
+		if (SecureDTLookupEntry(NULL, "/arm-io", &armio) == kSuccess &&
+		    SecureDTLookupEntry(NULL, "/arm-io/gic", &gic) == kSuccess &&
+		    SecureDTGetProperty(armio, "ranges", &prop, &size) == kSuccess && size >= 16) {
+			uint64_t base = ((const uint64_t *)prop)[1];
+			if (SecureDTGetProperty(gic, "reg", &prop, &size) == kSuccess &&
+			    size >= 4 * sizeof(uint64_t)) {
+				const uint64_t *r = (const uint64_t *)prop;
+				gicd_phys = base + r[0];
+				gicc_phys = base + r[2];
+			}
+		}
+		pd_gicv2_cpuif = ml_io_map(gicc_phys, 0x2000);
+		if (!pd_gicd) {
+			pd_gicd = ml_io_map(gicd_phys, 0x10000);
+		}
 	}
 }
 STARTUP(KMEM, STARTUP_RANK_LAST, pd_gicv2_startup);
@@ -4369,9 +4406,9 @@ pd_gicd_startup(void)
 		return;
 
 	pd_gicd = ml_io_map(base + ((const uint64_t *)prop)[0], 0x10000);
-	lines = (*(volatile uint32_t *)(pd_gicd + PD_GICD_TYPER) & 0x1f) + 1;
+	lines = (pd_gic_mmio_read32(pd_gicd + PD_GICD_TYPER) & 0x1f) + 1;
 	for (uint64_t n = 1; n < lines; n++) {
-		*(volatile uint32_t *)(pd_gicd + PD_GICD_ICENABLER + n * 4) = 0xffffffffu;
+		pd_gic_mmio_write32(pd_gicd + PD_GICD_ICENABLER + n * 4, 0xffffffffu);
 	}
 }
 STARTUP(KMEM, STARTUP_RANK_LAST, pd_gicd_startup);
@@ -4380,7 +4417,7 @@ static inline uint64_t
 pd_gic_ack0(void)
 {
 	if (pd_gicv2_cpuif) {
-		return *(volatile uint32_t *)(pd_gicv2_cpuif + PD_GICV2_GICC_IAR);
+		return pd_gic_mmio_read32(pd_gicv2_cpuif + PD_GICV2_GICC_IAR);
 	}
 	return __builtin_arm_rsr64("ICC_IAR0_EL1");
 }
@@ -4389,7 +4426,7 @@ static inline void
 pd_gic_eoi0(uint64_t iar)
 {
 	if (pd_gicv2_cpuif) {
-		*(volatile uint32_t *)(pd_gicv2_cpuif + PD_GICV2_GICC_EOIR) = (uint32_t)iar;
+		pd_gic_mmio_write32(pd_gicv2_cpuif + PD_GICV2_GICC_EOIR, (uint32_t)iar);
 		return;
 	}
 	__builtin_arm_wsr64("ICC_EOIR0_EL1", iar);
@@ -4403,10 +4440,41 @@ sleh_fiq(arm_saved_state_t *state)
 	unsigned int type   = DBG_INTR_TYPE_UNKNOWN;
 #if HAS_GICV3_FIQ
 	// The GIC is the only Group 0 source here, so acknowledge first and classify from the INTID:
-	// the SGI is a scheduler IPI, rest is the timer
+	// SGI 0 is a scheduler IPI, SPIs (>=32, e.g. KVM GICv2 where GICD_IGROUPR is RAZ/WI) dispatch
+	// to the platform interrupt handler, and PPIs fall through to the timer path.
 	uint64_t iar = pd_gic_ack0();
+	uint64_t intid = iar & 0x3ffULL;
 
-	if ((iar & 0x3ffULL) == QEMUVIRT_IPI_SGI) {
+	if (intid >= 32 && intid < PD_GIC_MAX_INTID) {
+		cpu_data_t *cdp = getCpuDatap();
+#if MACH_ASSERT
+		int preemption_level = sleh_get_preemption_level();
+#endif
+		sleh_interrupt_handler_prologue(state, DBG_INTR_TYPE_OTHER);
+		if (cdp->interrupt_handler != NULL) {
+			pd_gic_spi[cdp->cpu_number] = (uint32_t)intid;
+			cdp->interrupt_handler(cdp->interrupt_target,
+			    cdp->interrupt_refCon,
+			    cdp->interrupt_nub,
+			    cdp->interrupt_source);
+			pd_gic_spi[cdp->cpu_number] = 0;
+		} else if (pd_gicd) {
+			pd_gic_mmio_write32(pd_gicd + PD_GICD_ICENABLER + (intid / 32) * 4,
+			    1u << (intid % 32));
+		}
+		pd_gic_eoi0(iar);
+		entropy_collect();
+		sleh_interrupt_handler_epilogue();
+#if MACH_ASSERT
+		if (preemption_level != sleh_get_preemption_level()) {
+			panic("fiq spi %llu changed preemption level from %d to %d",
+			    intid, preemption_level, sleh_get_preemption_level());
+		}
+#endif
+		return;
+	}
+
+	if (intid == QEMUVIRT_IPI_SGI) {
 		type = DBG_INTR_TYPE_IPI;
 	}
 #endif /* HAS_GICV3_FIQ */
@@ -4500,7 +4568,7 @@ sleh_fiq(arm_saved_state_t *state)
 	}
 
 #if HAS_GICV3_FIQ
-	if ((iar & 0x3ffULL) != GIC_SPURIOUS_IRQ) {
+	if (intid < PD_GIC_MAX_INTID) {
 		pd_gic_eoi0(iar);
 	}
 #elif APPLEVIRTUALPLATFORM
