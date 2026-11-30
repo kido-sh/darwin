@@ -126,6 +126,7 @@ KIDO_IOSURF_EXPORT void KidoIOSurfaceReleaseXPCObject(void *xobj);
 
 #ifndef KIDO_IOSURFACE_NO_APPLE_ALIAS
 #if !defined(_IOSURFACE_API_H) && !defined(__IOSURFACE_API_H__)
+KIDO_IOSURF_EXPORT CFTypeID IOSurfaceGetTypeID(void);
 KIDO_IOSURF_EXPORT IOSurfaceRef IOSurfaceCreate(CFDictionaryRef properties);
 KIDO_IOSURF_EXPORT size_t IOSurfaceGetWidth(IOSurfaceRef surface);
 KIDO_IOSURF_EXPORT size_t IOSurfaceGetHeight(IOSurfaceRef surface);

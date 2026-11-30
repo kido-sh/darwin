@@ -759,6 +759,11 @@ enum {
 };
 
 #ifndef __PUREDARWIN__
+static pthread_mutex_t gHostConstraintLock = PTHREAD_MUTEX_INITIALIZER;
+static void **gHostLiveConstraints = NULL;
+static size_t gHostLiveCount = 0u;
+static size_t gHostLiveCap = 0u;
+
 @interface KidoHostLayoutConstraint : NSObject {
     __unsafe_unretained id _firstItem;
     __unsafe_unretained id _secondItem;
@@ -781,12 +786,85 @@ enum {
 @property (nonatomic) float priority;
 @property (nonatomic, getter=isActive) BOOL active;
 - (void)_setOwner:(id)owner;
++ (void)kidoDetachLayoutItem:(id)item;
 @end
+
+static void kui_host_register_constraint(KidoHostLayoutConstraint *c)
+{
+    if (!c) return;
+    pthread_mutex_lock(&gHostConstraintLock);
+    if (gHostLiveCount == gHostLiveCap) {
+        size_t ncap = gHostLiveCap ? (gHostLiveCap * 2u) : 32u;
+        void **narr = (void **)realloc(gHostLiveConstraints, ncap * sizeof(void *));
+        if (narr) {
+            gHostLiveConstraints = narr;
+            gHostLiveCap = ncap;
+        }
+    }
+    if (gHostLiveCount < gHostLiveCap)
+        gHostLiveConstraints[gHostLiveCount++] = (__bridge void *)c;
+    pthread_mutex_unlock(&gHostConstraintLock);
+}
+
+static void kui_host_unregister_constraint(KidoHostLayoutConstraint *c)
+{
+    if (!c) return;
+    void *ptr = (__bridge void *)c;
+    pthread_mutex_lock(&gHostConstraintLock);
+    for (size_t i = 0u; i < gHostLiveCount; i++) {
+        if (gHostLiveConstraints[i] == ptr) {
+            gHostLiveConstraints[i] = gHostLiveConstraints[--gHostLiveCount];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&gHostConstraintLock);
+}
 
 @implementation KidoHostLayoutConstraint
 @synthesize firstItem = _firstItem, secondItem = _secondItem;
 @synthesize firstAttribute = _firstAttribute, secondAttribute = _secondAttribute;
 @synthesize relation = _relation, multiplier = _multiplier, priority = _priority;
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        _multiplier = 1.0;
+        _priority = 1000.0f;
+        kui_host_register_constraint(self);
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    kui_host_unregister_constraint(self);
+    KUI_SUPER_DEALLOC();
+}
+
++ (void)kidoDetachLayoutItem:(id)item
+{
+    if (!item) return;
+    pthread_mutex_lock(&gHostConstraintLock);
+    for (size_t i = 0u; i < gHostLiveCount; i++) {
+        KidoHostLayoutConstraint *c = (__bridge KidoHostLayoutConstraint *)gHostLiveConstraints[i];
+        BOOL matched = NO;
+        if (c->_firstItem == item) {
+            c->_firstItem = nil;
+            matched = YES;
+        }
+        if (c->_secondItem == item) {
+            c->_secondItem = nil;
+            matched = YES;
+        }
+        if (c->_owner == item) {
+            c->_owner = nil;
+        }
+        if (matched)
+            c->_active = NO;
+    }
+    pthread_mutex_unlock(&gHostConstraintLock);
+}
 
 + (instancetype)constraintWithItem:(id)item1 attribute:(NSInteger)a1 relatedBy:(NSInteger)rel
                             toItem:(id)item2 attribute:(NSInteger)a2 multiplier:(CGFloat)m constant:(CGFloat)c
@@ -995,6 +1073,8 @@ static id kui_make_anchor(id item, NSInteger attr, BOOL isDim, BOOL isY)
 {
 #ifdef __PUREDARWIN__
     [NSLayoutConstraint kidoDetachLayoutItem:self];
+#else
+    [KidoHostLayoutConstraint kidoDetachLayoutItem:self];
 #endif
     KUI_RELEASE(_identifier);
     KUI_SUPER_DEALLOC();
@@ -1242,6 +1322,7 @@ static id kui_make_anchor(id item, NSInteger attr, BOOL isDim, BOOL isY)
     UIAccessibilityTraits _accessibilityTraits;
     BOOL _isAccessibilityElement;
     BOOL _needsLayout;
+    BOOL _solvedInLayoutPass;
 }
 
 @synthesize layer = _layer;
@@ -1308,8 +1389,22 @@ static id kui_make_anchor(id item, NSInteger attr, BOOL isDim, BOOL isY)
 
 - (void)dealloc
 {
+    for (id c in _constraints) {
+        if ([c respondsToSelector:@selector(_setOwner:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(c, @selector(_setOwner:), nil);
+    }
 #ifdef __PUREDARWIN__
     [NSLayoutConstraint kidoDetachLayoutItem:self];
+    if (_safeAreaLayoutGuide)
+        [NSLayoutConstraint kidoDetachLayoutItem:_safeAreaLayoutGuide];
+    if (_keyboardLayoutGuide)
+        [NSLayoutConstraint kidoDetachLayoutItem:_keyboardLayoutGuide];
+#else
+    [KidoHostLayoutConstraint kidoDetachLayoutItem:self];
+    if (_safeAreaLayoutGuide)
+        [KidoHostLayoutConstraint kidoDetachLayoutItem:_safeAreaLayoutGuide];
+    if (_keyboardLayoutGuide)
+        [KidoHostLayoutConstraint kidoDetachLayoutItem:_keyboardLayoutGuide];
 #endif
     if (_safeAreaLayoutGuide)
         _safeAreaLayoutGuide.owningView = nil;
@@ -1480,9 +1575,24 @@ static UIView *kui_view_for_layout_item(id item)
 - (void)kidoLayoutConstraintDidDeactivate:(id)constraint
 {
     if (!constraint) return;
-    [self removeConstraint:constraint];
-    if (_superview)
-        [_superview removeConstraint:constraint];
+    UIView *cur = self;
+    uint32_t d = 0u;
+    while (cur && d < kUiMaxTreeDepth) {
+        [cur removeConstraint:constraint];
+        cur = cur->_superview;
+        d++;
+    }
+    id item1 = [constraint respondsToSelector:@selector(firstItem)]
+                   ? ((id (*)(id, SEL))objc_msgSend)(constraint, @selector(firstItem))
+                   : nil;
+    id item2 = [constraint respondsToSelector:@selector(secondItem)]
+                   ? ((id (*)(id, SEL))objc_msgSend)(constraint, @selector(secondItem))
+                   : nil;
+    UIView *v1 = kui_view_for_layout_item(item1);
+    UIView *v2 = kui_view_for_layout_item(item2);
+    UIView *anc = (v1 && v2) ? [v1 kuiCommonAncestorWithView:v2] : (v1 ?: v2);
+    if (anc)
+        [anc removeConstraint:constraint];
 }
 
 - (void)_pdLayoutConstraints
@@ -1948,19 +2058,27 @@ static void kui_apply_constraint_to_box(kui_solved_box_t *box, NSInteger attr, C
     if (!parent) return;
     KUI_HOLD_LOCAL(holdSelf, self);
     [self willMoveToSuperview:nil];
-    for (NSInteger i = (NSInteger)parent->_constraints.count - 1; i >= 0; i--) {
-        id c = parent->_constraints[(NSUInteger)i];
-        id i1 = [c respondsToSelector:@selector(firstItem)]
-                    ? ((id (*)(id, SEL))objc_msgSend)(c, @selector(firstItem))
-                    : nil;
-        id i2 = [c respondsToSelector:@selector(secondItem)]
-                    ? ((id (*)(id, SEL))objc_msgSend)(c, @selector(secondItem))
-                    : nil;
-        if (kui_view_for_layout_item(i1) == self || kui_view_for_layout_item(i2) == self) {
-            if ([c respondsToSelector:@selector(_setOwner:)])
-                ((void (*)(id, SEL, id))objc_msgSend)(c, @selector(_setOwner:), nil);
-            [parent->_constraints removeObjectAtIndex:(NSUInteger)i];
+    UIView *anc = parent;
+    uint32_t d = 0u;
+    while (anc && d < kUiMaxTreeDepth) {
+        for (NSInteger i = (NSInteger)anc->_constraints.count - 1; i >= 0; i--) {
+            id c = anc->_constraints[(NSUInteger)i];
+            id i1 = [c respondsToSelector:@selector(firstItem)]
+                        ? ((id (*)(id, SEL))objc_msgSend)(c, @selector(firstItem))
+                        : nil;
+            id i2 = [c respondsToSelector:@selector(secondItem)]
+                        ? ((id (*)(id, SEL))objc_msgSend)(c, @selector(secondItem))
+                        : nil;
+            UIView *v1 = kui_view_for_layout_item(i1);
+            UIView *v2 = kui_view_for_layout_item(i2);
+            if ((v1 && [v1 isDescendantOfView:self]) || (v2 && [v2 isDescendantOfView:self])) {
+                if ([c respondsToSelector:@selector(_setOwner:)])
+                    ((void (*)(id, SEL, id))objc_msgSend)(c, @selector(_setOwner:), nil);
+                [anc->_constraints removeObjectAtIndex:(NSUInteger)i];
+            }
         }
+        anc = anc->_superview;
+        d++;
     }
     [parent->_subviews removeObjectIdenticalTo:self];
     _superview = nil;
@@ -2022,7 +2140,9 @@ static void kui_apply_constraint_to_box(kui_solved_box_t *box, NSInteger attr, C
         if (_viewController)
             [_viewController viewWillLayoutSubviews];
         [self kidoSolveLayoutConstraints];
+        _solvedInLayoutPass = YES;
         [self layoutSubviews];
+        _solvedInLayoutPass = NO;
         if (_viewController)
             [_viewController viewDidLayoutSubviews];
     }
@@ -2039,7 +2159,8 @@ static void kui_apply_constraint_to_box(kui_solved_box_t *box, NSInteger attr, C
 
 - (void)layoutSubviews
 {
-    [self kidoSolveLayoutConstraints];
+    if (!_solvedInLayoutPass)
+        [self kidoSolveLayoutConstraints];
 }
 
 - (void)setNeedsDisplay
@@ -2316,12 +2437,17 @@ static void kui_apply_constraint_to_box(kui_solved_box_t *box, NSInteger attr, C
     if (actionsWithoutAnimation) actionsWithoutAnimation();
 }
 
-static CAIOSurfaceLayer *kui_find_iosurface_in_layer(CALayer *layer, uint32_t depth)
+static CAIOSurfaceLayer *kui_find_standalone_iosurface_in_layer(CALayer *layer, UIView *ownerView, uint32_t depth)
 {
     if (!layer || depth >= kUiMaxTreeDepth || layer.isHidden) return nil;
     NSArray *subs = layer.sublayers;
     for (NSInteger i = (NSInteger)subs.count - 1; i >= 0; i--) {
-        CAIOSurfaceLayer *hit = kui_find_iosurface_in_layer(subs[(NSUInteger)i], depth + 1u);
+        CALayer *sub = subs[(NSUInteger)i];
+        /* Skip sublayers owned by child UIViews; those are visited once via _subviews. */
+        id del = sub.delegate;
+        if (del && del != ownerView && [del isKindOfClass:[UIView class]])
+            continue;
+        CAIOSurfaceLayer *hit = kui_find_standalone_iosurface_in_layer(sub, ownerView, depth + 1u);
         if (hit) return hit;
     }
     if ([layer isKindOfClass:[CAIOSurfaceLayer class]])
@@ -2340,7 +2466,7 @@ static CAIOSurfaceLayer *kui_find_iosurface_in_layer(CALayer *layer, uint32_t de
     }
     KUI_RELEASE(subSnap);
     if (found) return found;
-    return kui_find_iosurface_in_layer(_layer, depth);
+    return kui_find_standalone_iosurface_in_layer(_layer, self, depth);
 }
 
 - (CAIOSurfaceLayer *)kidoFindIOSurfaceLayer

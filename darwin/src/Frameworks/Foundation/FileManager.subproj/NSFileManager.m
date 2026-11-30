@@ -841,9 +841,16 @@ static BOOL _copyFileBytes(const char *from, const char *to, mode_t mode,
     return [NSURL fileURLWithPath:tmp isDirectory:YES];
 }
 
+static void kfm_set_posix_error(NSError **error, int code) {
+    if (error != NULL) {
+        *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:code userInfo:nil];
+    }
+}
+
 - (BOOL)removeItemAtURL:(NSURL *)URL error:(NSError **)error {
     NSString *path = [URL path];
-    if (path == nil) {
+    if (path == nil || [path length] == 0) {
+        kfm_set_posix_error(error, EINVAL);
         return NO;
     }
     return [self removeItemAtPath:path error:error];
@@ -852,7 +859,8 @@ static BOOL _copyFileBytes(const char *from, const char *to, mode_t mode,
 - (BOOL)copyItemAtURL:(NSURL *)srcURL toURL:(NSURL *)dstURL error:(NSError **)error {
     NSString *srcPath = [srcURL path];
     NSString *dstPath = [dstURL path];
-    if (srcPath == nil || dstPath == nil) {
+    if (srcPath == nil || [srcPath length] == 0 || dstPath == nil || [dstPath length] == 0) {
+        kfm_set_posix_error(error, EINVAL);
         return NO;
     }
     return [self copyItemAtPath:srcPath toPath:dstPath error:error];
@@ -862,33 +870,51 @@ static BOOL _copyFileBytes(const char *from, const char *to, mode_t mode,
       resultingItemURL:(NSURL **)outResultingURL
                  error:(NSError **)error {
     NSString *srcPath = [url path];
-    if (srcPath == nil) {
+    if (srcPath == nil || [srcPath length] == 0) {
+        kfm_set_posix_error(error, EINVAL);
+        return NO;
+    }
+    NSString *base = [srcPath lastPathComponent];
+    if (base == nil || [base length] == 0 ||
+        [base isEqualToString:@"/"] ||
+        [base isEqualToString:@"."] ||
+        [base isEqualToString:@".."]) {
+        kfm_set_posix_error(error, EINVAL);
         return NO;
     }
     NSString *home = NSHomeDirectory();
-    if (home != nil && [home length] > 0) {
-        NSString *trashDir = [home stringByAppendingPathComponent:@".Trash"];
-        if ([self createDirectoryAtPath:trashDir
-            withIntermediateDirectories:YES
-                             attributes:nil
-                                  error:NULL]) {
-            NSString *base = [srcPath lastPathComponent];
-            NSString *dstPath = [trashDir stringByAppendingPathComponent:base];
-            if ([self fileExistsAtPath:dstPath]) {
-                dstPath = [trashDir stringByAppendingPathComponent:
-                    [NSString stringWithFormat:@"%@-%lu", base, (unsigned long)time(NULL)]];
-            }
-            if ([self moveItemAtPath:srcPath toPath:dstPath error:NULL]) {
-                if (outResultingURL != NULL) {
-                    *outResultingURL = [NSURL fileURLWithPath:dstPath];
-                }
-                return YES;
+    if (home == nil || [home length] == 0) {
+        kfm_set_posix_error(error, ENOENT);
+        return NO;
+    }
+    NSString *trashDir = [home stringByAppendingPathComponent:@".Trash"];
+    if (![self createDirectoryAtPath:trashDir
+         withIntermediateDirectories:YES
+                          attributes:nil
+                               error:error]) {
+        return NO;
+    }
+    NSString *dstPath = [trashDir stringByAppendingPathComponent:base];
+    if ([self fileExistsAtPath:dstPath]) {
+        unsigned long ts = (unsigned long)time(NULL);
+        unsigned long pid = (unsigned long)getpid();
+        dstPath = nil;
+        for (unsigned int attempt = 0; attempt < 100u; attempt++) {
+            NSString *cand = [trashDir stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"%@-%lu-%lu-%u", base, ts, pid, attempt]];
+            if (![self fileExistsAtPath:cand]) {
+                dstPath = cand;
+                break;
             }
         }
+        if (dstPath == nil) {
+            kfm_set_posix_error(error, EEXIST);
+            return NO;
+        }
     }
-    if ([self removeItemAtPath:srcPath error:error]) {
+    if ([self moveItemAtPath:srcPath toPath:dstPath error:error]) {
         if (outResultingURL != NULL) {
-            *outResultingURL = nil;
+            *outResultingURL = [NSURL fileURLWithPath:dstPath];
         }
         return YES;
     }
@@ -901,7 +927,8 @@ static BOOL _copyFileBytes(const char *from, const char *to, mode_t mode,
                                          error:(NSError **)error {
     (void)keys;
     NSString *path = [url path];
-    if (path == nil) {
+    if (path == nil || [path length] == 0) {
+        kfm_set_posix_error(error, EINVAL);
         return nil;
     }
     NSArray<NSString *> *names = [self contentsOfDirectoryAtPath:path error:error];

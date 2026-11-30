@@ -269,6 +269,10 @@ kcaIsKidoIOSurface(const void *ptr)
     /* Clean-room KidoIOSurface is a real CFRuntime object (16-byte CFRuntimeBase followed by "KIOS").
      * Never read past offset 16 of an arbitrary ObjC object (which may be only 16 bytes wide). */
     const kca_iosurf_abi_t *abi = (const kca_iosurf_abi_t *)ptr;
+#ifdef __PUREDARWIN__
+    if (abi->_cf_isa == 0u)
+        return NO;
+#endif
     if (abi->_cf_isa != 0u) {
         typedef CFTypeID (*kca_iosurf_typeid_fn)(void);
         static kca_iosurf_typeid_fn sGetTypeID = NULL;

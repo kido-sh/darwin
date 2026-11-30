@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #import "../../darwin/src/Frameworks/UIKit/KidoUIKitInternal.h"
 
@@ -885,7 +887,7 @@ static void testSurfaceResponderModifierAndTextEdges(void)
     }
 }
 
-@protocol KidoTestLayoutConstraint
+@protocol KidoTestLayoutConstraint <NSObject>
 @property (nonatomic) CGFloat constant;
 @property (nonatomic, getter=isActive) BOOL active;
 @end
@@ -1006,6 +1008,266 @@ static void testAutoLayoutAndSceneAPIs(void)
     }
 }
 
+@interface KidoSelfRemovingSurfaceLayer : CAIOSurfaceLayer
+@property (nonatomic) int displayCalls;
+@end
+
+@implementation KidoSelfRemovingSurfaceLayer
+- (void)display
+{
+    _displayCalls++;
+    [self removeFromSuperlayer];
+}
+@end
+
+@interface KidoMockYozoraCli : NSObject
+@property (nonatomic) int attachCount;
+@property (nonatomic) int commitCount;
+- (BOOL)attachSurface:(uint32_t)sid token:(const uint8_t *)tok width:(uint32_t)w height:(uint32_t)h
+          pixelFormat:(uint32_t)fmt bytesPerRow:(uint32_t)bpr scale120:(uint32_t)sc
+         acquireEvent:(uint64_t)ae acquireValue:(uint64_t)av
+         releaseEvent:(uint64_t)re releaseValue:(uint64_t)rv;
+- (BOOL)commitSurface:(uint32_t)sid;
+@end
+
+@implementation KidoMockYozoraCli
+- (BOOL)attachSurface:(uint32_t)sid token:(const uint8_t *)tok width:(uint32_t)w height:(uint32_t)h
+          pixelFormat:(uint32_t)fmt bytesPerRow:(uint32_t)bpr scale120:(uint32_t)sc
+         acquireEvent:(uint64_t)ae acquireValue:(uint64_t)av
+         releaseEvent:(uint64_t)re releaseValue:(uint64_t)rv
+{
+    (void)sid; (void)tok; (void)w; (void)h; (void)fmt; (void)bpr; (void)sc;
+    (void)ae; (void)av; (void)re; (void)rv;
+    _attachCount++;
+    return YES;
+}
+- (BOOL)commitSurface:(uint32_t)sid { (void)sid; _commitCount++; return YES; }
+@end
+
+static void kui_wr_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
+static void kui_wr_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+}
+static void kui_wr_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void kui_wr_le32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static void testAssetsCarConstraintsAndTextFieldEdges(void)
+{
+    @autoreleasepool {
+        /* 1. Cyclic BOMStore .car DoS budget + FIFO rejection + 3-component end-of-rendition RLOC. */
+        char tmpDir[] = "/tmp/kido-uikit-car.XXXXXX";
+        CHECK(mkdtemp(tmpDir) != NULL, "mkdtemp created scratch dir");
+        NSString *dirStr = [NSString stringWithUTF8String:tmpDir];
+
+        /* 1a. FIFO must fail immediately via O_NONBLOCK + S_ISREG without blocking. */
+        NSString *fifoPath = [dirStr stringByAppendingPathComponent:@"pipe.car"];
+        CHECK(mkfifo([fifoPath fileSystemRepresentation], 0600) == 0, "mkfifo created");
+        UIColor *fifoCol = KidoUILookupCarColorAtPath(@"AccentColor", fifoPath);
+        CHECK(fifoCol == nil, "Assets.car FIFO rejected without blocking");
+        unlink([fifoPath fileSystemRepresentation]);
+
+        /* 1b. Cyclic internal BOM tree node (32 self-edges) bounded by nodeBudget. */
+        {
+            uint8_t buf[1024];
+            memset(buf, 0, sizeof(buf));
+            memcpy(buf, "BOMStore", 8);
+            uint32_t idxOff = 512u;
+            uint32_t varsOff = 700u;
+            kui_wr_be32(buf + 16u, idxOff);
+            kui_wr_be32(buf + 24u, varsOff);
+
+            /* Block 1: KEYFORMAT (offset 64, len 16): attr 17 at pos 0 */
+            kui_wr_le32(buf + 64u + 8u, 1u);
+            kui_wr_le32(buf + 64u + 12u, 17u);
+            /* Block 2: tree header (offset 96, len 20) pointing to root block 3 */
+            memcpy(buf + 96u, "tree", 4);
+            kui_wr_be32(buf + 96u + 8u, 3u);
+            /* Block 3: cyclic internal node (offset 128, len 12 + 32*8 = 268): all 32 children -> block 3 */
+            kui_wr_be16(buf + 128u + 0u, 0u); /* isLeaf = 0 */
+            kui_wr_be16(buf + 128u + 2u, 32u);
+            for (uint32_t i = 0u; i < 32u; i++) {
+                kui_wr_be32(buf + 128u + 12u + i * 8u, 3u);
+                kui_wr_be32(buf + 128u + 16u + i * 8u, 3u);
+            }
+            /* Block table at idxOff (4 blocks: 0..3) */
+            kui_wr_be32(buf + idxOff, 4u);
+            kui_wr_be32(buf + idxOff + 4u + 1u * 8u, 64u);
+            kui_wr_be32(buf + idxOff + 4u + 1u * 8u + 4u, 16u);
+            kui_wr_be32(buf + idxOff + 4u + 2u * 8u, 96u);
+            kui_wr_be32(buf + idxOff + 4u + 2u * 8u + 4u, 20u);
+            kui_wr_be32(buf + idxOff + 4u + 3u * 8u, 128u);
+            kui_wr_be32(buf + idxOff + 4u + 3u * 8u + 4u, 268u);
+            /* Vars table at varsOff: KEYFORMAT=1, FACETKEYS=2, RENDITIONS=2 */
+            kui_wr_be32(buf + varsOff, 3u);
+            size_t vp = varsOff + 4u;
+            const char *vnames[3] = { "KEYFORMAT", "FACETKEYS", "RENDITIONS" };
+            uint32_t vblks[3] = { 1u, 2u, 2u };
+            for (int i = 0; i < 3; i++) {
+                uint8_t sl = (uint8_t)strlen(vnames[i]);
+                kui_wr_be32(buf + vp, vblks[i]);
+                buf[vp + 4u] = sl;
+                memcpy(buf + vp + 5u, vnames[i], sl);
+                vp += 5u + sl;
+            }
+            NSString *cycPath = [dirStr stringByAppendingPathComponent:@"cyclic.car"];
+            NSData *d = [NSData dataWithBytes:buf length:sizeof(buf)];
+            CHECK([d writeToFile:cycPath atomically:YES], "wrote cyclic.car");
+            UIColor *cycCol = KidoUILookupCarColorAtPath(@"Nope", cycPath);
+            CHECK(cycCol == nil, "Cyclic BOMStore tree aborts cleanly via nodeBudget");
+            unlink([cycPath fileSystemRepresentation]);
+        }
+
+        /* 1c. Valid 3-component RLOC right at end of rendition (off + 40 == vlen). */
+        {
+            uint8_t buf[1024];
+            memset(buf, 0, sizeof(buf));
+            memcpy(buf, "BOMStore", 8);
+            uint32_t idxOff = 600u;
+            uint32_t varsOff = 800u;
+            kui_wr_be32(buf + 16u, idxOff);
+            kui_wr_be32(buf + 24u, varsOff);
+
+            /* Blk 1: KEYFORMAT (off 48, len 16): attr 17 at pos 0 */
+            kui_wr_le32(buf + 48u + 8u, 1u);
+            kui_wr_le32(buf + 48u + 12u, 17u);
+            /* Blk 2: FACETKEYS tree (off 64, len 20) -> root blk 3 */
+            memcpy(buf + 64u, "tree", 4);
+            kui_wr_be32(buf + 64u + 8u, 3u);
+            /* Blk 3: FACETKEYS leaf (off 84, len 20): 1 entry (vIdx=5, kIdx=4) */
+            kui_wr_be16(buf + 84u + 0u, 1u);
+            kui_wr_be16(buf + 84u + 2u, 1u);
+            kui_wr_be32(buf + 84u + 12u, 5u);
+            kui_wr_be32(buf + 84u + 16u, 4u);
+            /* Blk 4: key "Tri" (off 104, len 3) */
+            memcpy(buf + 104u, "Tri", 3);
+            /* Blk 5: facet value (off 112, len 10): n=1, attr=17, val=42 */
+            kui_wr_le16(buf + 112u + 4u, 1u);
+            kui_wr_le16(buf + 112u + 6u, 17u);
+            kui_wr_le16(buf + 112u + 8u, 42u);
+            /* Blk 6: RENDITIONS tree (off 128, len 20) -> root blk 7 */
+            memcpy(buf + 128u, "tree", 4);
+            kui_wr_be32(buf + 128u + 8u, 7u);
+            /* Blk 7: RENDITIONS leaf (off 148, len 20): 1 entry (vIdx=9, kIdx=8) */
+            kui_wr_be16(buf + 148u + 0u, 1u);
+            kui_wr_be16(buf + 148u + 2u, 1u);
+            kui_wr_be32(buf + 148u + 12u, 9u);
+            kui_wr_be32(buf + 148u + 16u, 8u);
+            /* Blk 8: rend key nameId=42 (off 168, len 2) */
+            kui_wr_le16(buf + 168u, 42u);
+            /* Blk 9: rend value (off 176, len 164 + 40 = 204): "ISTC" + 3-component RLOC at exact end! */
+            memcpy(buf + 176u, "ISTC", 4);
+            uint32_t rlocOff = 176u + 164u;
+            memcpy(buf + rlocOff, "RLOC", 4);
+            kui_wr_le32(buf + rlocOff + 12u, 3u);
+            double rgb[3] = { 0.25, 0.50, 0.75 };
+            memcpy(buf + rlocOff + 16u, rgb, sizeof(rgb));
+
+            kui_wr_be32(buf + idxOff, 10u);
+            uint32_t boffs[10] = { 0u, 48u, 64u, 84u, 104u, 112u, 128u, 148u, 168u, 176u };
+            uint32_t blens[10] = { 0u, 16u, 20u, 20u, 3u, 10u, 20u, 20u, 2u, 204u };
+            for (uint32_t i = 1u; i < 10u; i++) {
+                kui_wr_be32(buf + idxOff + 4u + i * 8u, boffs[i]);
+                kui_wr_be32(buf + idxOff + 4u + i * 8u + 4u, blens[i]);
+            }
+            kui_wr_be32(buf + varsOff, 3u);
+            size_t vp = varsOff + 4u;
+            const char *vnames[3] = { "KEYFORMAT", "FACETKEYS", "RENDITIONS" };
+            uint32_t vblks[3] = { 1u, 2u, 6u };
+            for (int i = 0; i < 3; i++) {
+                uint8_t sl = (uint8_t)strlen(vnames[i]);
+                kui_wr_be32(buf + vp, vblks[i]);
+                buf[vp + 4u] = sl;
+                memcpy(buf + vp + 5u, vnames[i], sl);
+                vp += 5u + sl;
+            }
+            NSString *triPath = [dirStr stringByAppendingPathComponent:@"tri.car"];
+            NSData *d = [NSData dataWithBytes:buf length:sizeof(buf)];
+            CHECK([d writeToFile:triPath atomically:YES], "wrote tri.car");
+            UIColor *triCol = KidoUILookupCarColorAtPath(@"Tri", triPath);
+            CGFloat cr = 0, cg = 0, cb = 0, ca = 0;
+            BOOL gotTri = (triCol != nil && [triCol getRed:&cr green:&cg blue:&cb alpha:&ca]);
+            CHECK(gotTri && fabs(cr - 0.25) < 0.01 && fabs(cg - 0.50) < 0.01 &&
+                  fabs(cb - 0.75) < 0.01 && fabs(ca - 1.0) < 0.01,
+                  "3-component RLOC at exact end of rendition parses RGB + alpha=1");
+            unlink([triPath fileSystemRepresentation]);
+        }
+        rmdir(tmpDir);
+
+        /* 2. UIWindow retains surfLayer across displayIfNeeded when layer removes itself inside -display. */
+        {
+            UIWindow *win = KUI_AUTORELEASE([[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 320, 240)]);
+            KidoSelfRemovingSurfaceLayer *sl = KUI_AUTORELEASE([[KidoSelfRemovingSurfaceLayer alloc] init]);
+            [win.layer addSublayer:sl];
+            [sl setNeedsDisplay];
+            KidoMockYozoraCli *cli = KUI_AUTORELEASE([[KidoMockYozoraCli alloc] init]);
+            [win kidoCompositeWithClient:cli surfaceID:1u];
+            CHECK(sl.displayCalls == 1 && sl.superlayer == nil,
+                  "UIWindow holds surfLayer safely across self-removal in -display");
+        }
+
+        /* 3. Constraint outliving deallocated UIView/UILayoutGuide + grandparent constraint cleanup. */
+        {
+            id<KidoTestLayoutConstraint> dangling = nil;
+            @autoreleasepool {
+                UIView *p = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(0, 0, 400, 300)]);
+                UIView *c = KUI_AUTORELEASE([[UIView alloc] initWithFrame:KUI_RECT_ZERO]);
+                [p addSubview:c];
+                dangling = KUI_RETAIN([(id<KidoTestLayoutAnchor>)c.leadingAnchor
+                    constraintEqualToAnchor:p.safeAreaLayoutGuide.leadingAnchor constant:12.0]);
+                dangling.active = YES;
+                [p layoutIfNeeded];
+            }
+            /* p and c are now deallocated; mutating constant and active must NOT UAF! */
+            dangling.constant = 48.0;
+            dangling.active = NO;
+            CHECK(!dangling.isActive, "Detached host constraint stays safe after UIView/UILayoutGuide dealloc");
+            KUI_RELEASE(dangling);
+
+            /* Grandparent-owned constraint removed on deactivation and on removeFromSuperview */
+            UIView *gp = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(0, 0, 500, 500)]);
+            UIView *mid = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(0, 0, 400, 400)]);
+            UIView *gc = KUI_AUTORELEASE([[UIView alloc] initWithFrame:KUI_RECT_ZERO]);
+            [gp addSubview:mid];
+            [mid addSubview:gc];
+            id<KidoTestLayoutConstraint> gpc1 = [(id<KidoTestLayoutAnchor>)gc.leadingAnchor
+                constraintEqualToAnchor:gp.leadingAnchor constant:10.0];
+            gpc1.active = YES;
+            CHECK(gp.constraints.count == 1u, "Grandparent owns cross-level constraint");
+            gpc1.active = NO;
+            CHECK(gp.constraints.count == 0u, "Deactivating removes grandparent-owned constraint");
+
+            id<KidoTestLayoutConstraint> gpc2 = [(id<KidoTestLayoutAnchor>)gc.topAnchor
+                constraintEqualToAnchor:gp.topAnchor constant:20.0];
+            gpc2.active = YES;
+            CHECK(gp.constraints.count == 1u, "Grandparent owns second cross-level constraint");
+            [mid removeFromSuperview];
+            CHECK(gp.constraints.count == 0u, "removeFromSuperview cleans ancestor constraints referencing descendants");
+        }
+
+        /* 4. UITextField invalidates _attributedText on plain-text edits while preserving setAttributedText:. */
+        {
+            UITextField *tf = KUI_AUTORELEASE([[UITextField alloc] initWithFrame:CGRectMake(0, 0, 200, 30)]);
+            NSAttributedString *as = KUI_AUTORELEASE([[NSAttributedString alloc] initWithString:@"styled"]);
+            tf.attributedText = as;
+            CHECK([tf.attributedText.string isEqualToString:@"styled"] && [tf.text isEqualToString:@"styled"],
+                  "setAttributedText preserves attributedText and updates plain text");
+            [tf insertText:@"!"];
+            CHECK([tf.text isEqualToString:@"styled!"] && [tf.attributedText.string isEqualToString:@"styled!"],
+                  "insertText invalidates stale _attributedText");
+            [tf deleteBackward];
+            CHECK([tf.text isEqualToString:@"styled"] && [tf.attributedText.string isEqualToString:@"styled"],
+                  "deleteBackward invalidates stale _attributedText");
+            tf.text = @"plain";
+            CHECK([tf.attributedText.string isEqualToString:@"plain"],
+                  "setText invalidates stale _attributedText");
+        }
+    }
+}
+
 int main(void)
 {
     testLayerClassAndHierarchy();
@@ -1014,6 +1276,7 @@ int main(void)
     testMenusPasteboardDrawingAndTraits();
     testSurfaceResponderModifierAndTextEdges();
     testAutoLayoutAndSceneAPIs();
+    testAssetsCarConstraintsAndTextFieldEdges();
 #if __has_feature(objc_arc)
     const char *mode = "ARC";
 #else

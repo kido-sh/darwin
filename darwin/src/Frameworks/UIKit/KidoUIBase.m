@@ -9,6 +9,11 @@
  */
 #import "KidoUIKitInternal.h"
 
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 enum {
     kUiMaxCtxDepth  = 64u,
     kUiMaxPngDim    = 16384u,
@@ -207,7 +212,9 @@ NSString *NSStringFromCGSize(CGSize size)
 {
     CGPoint pt = KUI_POINT_ZERO;
     NSUInteger sz = 0u;
-    NSGetSizeAndAlignment(self.objCType, &sz, NULL);
+    const char *t = self.objCType;
+    if (t && t[0] != '\0')
+        NSGetSizeAndAlignment(t, &sz, NULL);
     if (sz == sizeof(CGPoint))
         [self getValue:&pt];
     return pt;
@@ -217,7 +224,9 @@ NSString *NSStringFromCGSize(CGSize size)
 {
     CGSize out = KUI_SIZE_ZERO;
     NSUInteger sz = 0u;
-    NSGetSizeAndAlignment(self.objCType, &sz, NULL);
+    const char *t = self.objCType;
+    if (t && t[0] != '\0')
+        NSGetSizeAndAlignment(t, &sz, NULL);
     if (sz == sizeof(CGSize))
         [self getValue:&out];
     return out;
@@ -227,7 +236,9 @@ NSString *NSStringFromCGSize(CGSize size)
 {
     CGRect r = KUI_RECT_ZERO;
     NSUInteger sz = 0u;
-    NSGetSizeAndAlignment(self.objCType, &sz, NULL);
+    const char *t = self.objCType;
+    if (t && t[0] != '\0')
+        NSGetSizeAndAlignment(t, &sz, NULL);
     if (sz == sizeof(CGRect))
         [self getValue:&r];
     return r;
@@ -851,10 +862,17 @@ static BOOL kui_bom_block(const kui_bom_ctx_t *ctx, uint32_t blkIdx, const uint8
 
 typedef BOOL (*kui_bom_kv_cb)(const uint8_t *k, uint32_t klen, const uint8_t *v, uint32_t vlen, void *ud);
 
+enum {
+    kUiBomMaxNodes    = 65536u,
+    kUiCarMinBytes    = 32u,
+    kUiCarMaxBytes    = 32u * 1024u * 1024u,
+};
+
 static BOOL kui_bom_walk_node(const kui_bom_ctx_t *ctx, uint32_t nodeBlk, uint32_t depth,
-                              kui_bom_kv_cb cb, void *ud)
+                              uint32_t *nodeBudget, kui_bom_kv_cb cb, void *ud)
 {
-    if (depth > 16u) return NO;
+    if (depth > 16u || !nodeBudget || *nodeBudget == 0u) return NO;
+    (*nodeBudget)--;
     const uint8_t *nb = NULL;
     uint32_t nlen = 0u;
     if (!kui_bom_block(ctx, nodeBlk, &nb, &nlen) || nlen < 12u) return NO;
@@ -862,6 +880,7 @@ static BOOL kui_bom_walk_node(const kui_bom_ctx_t *ctx, uint32_t nodeBlk, uint32
     uint16_t count = kui_read_be16(nb + 2);
     if (12ULL + (uint64_t)count * 8ULL > (uint64_t)nlen) return NO;
     for (uint16_t i = 0u; i < count; i++) {
+        if (*nodeBudget == 0u) return NO;
         uint32_t vIdx = kui_read_be32(nb + 12u + (uint32_t)i * 8u);
         uint32_t kIdx = kui_read_be32(nb + 16u + (uint32_t)i * 8u);
         if (isLeaf) {
@@ -872,21 +891,23 @@ static BOOL kui_bom_walk_node(const kui_bom_ctx_t *ctx, uint32_t nodeBlk, uint32
                     return YES;
             }
         } else {
-            if (kui_bom_walk_node(ctx, vIdx, depth + 1u, cb, ud))
+            if (kui_bom_walk_node(ctx, vIdx, depth + 1u, nodeBudget, cb, ud))
                 return YES;
         }
     }
     return NO;
 }
 
-static BOOL kui_bom_walk_tree(const kui_bom_ctx_t *ctx, uint32_t treeBlk, kui_bom_kv_cb cb, void *ud)
+static BOOL kui_bom_walk_tree(const kui_bom_ctx_t *ctx, uint32_t treeBlk,
+                              uint32_t *nodeBudget, kui_bom_kv_cb cb, void *ud)
 {
+    if (!nodeBudget || *nodeBudget == 0u) return NO;
     const uint8_t *tb = NULL;
     uint32_t tlen = 0u;
     if (!kui_bom_block(ctx, treeBlk, &tb, &tlen) || tlen < 20u) return NO;
     if (memcmp(tb, "tree", 4) != 0) return NO;
     uint32_t rootBlk = kui_read_be32(tb + 8);
-    return kui_bom_walk_node(ctx, rootBlk, 0u, cb, ud);
+    return kui_bom_walk_node(ctx, rootBlk, 0u, nodeBudget, cb, ud);
 }
 
 typedef struct kui_car_facet_q {
@@ -940,8 +961,8 @@ static BOOL kui_car_rend_cb(const uint8_t *k, uint32_t klen, const uint8_t *v, u
     uint16_t appear = 0u;
     if (q->appearPos >= 0 && (uint32_t)(q->appearPos + 1) * 2u <= klen)
         appear = kui_read_le16(k + (uint32_t)q->appearPos * 2u);
-    /* Scan rendition payload for COLR ("RLOC") block. */
-    for (uint32_t off = 164u; off + 48u <= vlen; off += 4u) {
+    /* Scan rendition payload for COLR ("RLOC") block (min 16B header + 3 * 8B = 40B). */
+    for (uint32_t off = 164u; off + 40u <= vlen; off += 4u) {
         if (memcmp(v + off, "RLOC", 4) == 0) {
             uint32_t ncomp = kui_read_le32(v + off + 12u);
             if (ncomp >= 3u && ncomp <= 4u && off + 16u + ncomp * 8u <= vlen) {
@@ -965,24 +986,62 @@ static BOOL kui_car_rend_cb(const uint8_t *k, uint32_t klen, const uint8_t *v, u
     return NO;
 }
 
-static UIColor *kui_lookup_car_color(NSString *name, NSBundle *bundle)
+static uint8_t *kui_read_regular_car_file(const char *path, size_t *outLen)
 {
-    if (name.length == 0u) return nil;
-    NSBundle *b = bundle ?: [NSBundle mainBundle];
-    NSString *carPath = [b pathForResource:@"Assets" ofType:@"car"];
-    if (carPath.length == 0u) return nil;
-    NSData *carData = [NSData dataWithContentsOfFile:carPath];
-    if (!carData || carData.length < 32u || carData.length > 32u * 1024u * 1024u)
-        return nil;
+    if (!path || path[0] == '\0' || !outLen) return NULL;
+    int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)kUiCarMinBytes || st.st_size > (off_t)kUiCarMaxBytes) {
+        close(fd);
+        return NULL;
+    }
+    size_t want = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(want);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+    size_t got = 0u;
+    while (got < want) {
+        ssize_t n = read(fd, buf + got, want - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    if (got < kUiCarMinBytes) {
+        free(buf);
+        return NULL;
+    }
+    *outLen = got;
+    return buf;
+}
 
-    const uint8_t *bytes = (const uint8_t *)carData.bytes;
-    size_t len = (size_t)carData.length;
-    if (memcmp(bytes, "BOMStore", 8) != 0)
+UIColor *KidoUILookupCarColorAtPath(NSString *name, NSString *carPath)
+{
+    if (name.length == 0u || carPath.length == 0u) return nil;
+    size_t len = 0u;
+    uint8_t *buf = kui_read_regular_car_file([carPath fileSystemRepresentation], &len);
+    if (!buf) return nil;
+
+    const uint8_t *bytes = buf;
+    if (memcmp(bytes, "BOMStore", 8) != 0) {
+        free(buf);
         return nil;
+    }
     uint32_t idxOff = kui_read_be32(bytes + 16);
     uint32_t varsOff = kui_read_be32(bytes + 24);
-    if ((uint64_t)idxOff + 4ULL > (uint64_t)len || (uint64_t)varsOff + 4ULL > (uint64_t)len)
+    if ((uint64_t)idxOff + 4ULL > (uint64_t)len || (uint64_t)varsOff + 4ULL > (uint64_t)len) {
+        free(buf);
         return nil;
+    }
 
     kui_bom_ctx_t ctx;
     ctx.data = bytes;
@@ -1004,39 +1063,58 @@ static UIColor *kui_lookup_car_color(NSString *name, NSBundle *bundle)
         else if (slen == 9u && memcmp(vn, "KEYFORMAT", 9) == 0) { kfBlk = bi; hasKf = YES; }
         p += 5u + (size_t)slen;
     }
-    if (!hasFk || !hasRend || !hasKf)
+    if (!hasFk || !hasRend || !hasKf) {
+        free(buf);
         return nil;
+    }
 
     const uint8_t *kfb = NULL;
     uint32_t kflen = 0u;
-    if (!kui_bom_block(&ctx, kfBlk, &kfb, &kflen) || kflen < 12u)
+    if (!kui_bom_block(&ctx, kfBlk, &kfb, &kflen) || kflen < 12u) {
+        free(buf);
         return nil;
+    }
     uint32_t kfCount = kui_read_le32(kfb + 8u);
-    if (12ULL + (uint64_t)kfCount * 4ULL > (uint64_t)kflen)
+    if (12ULL + (uint64_t)kfCount * 4ULL > (uint64_t)kflen) {
+        free(buf);
         return nil;
+    }
     int idPos = -1, appearPos = -1;
     for (uint32_t i = 0u; i < kfCount; i++) {
         uint32_t attr = kui_read_le32(kfb + 12u + i * 4u);
         if (attr == 17u) idPos = (int)i;
         else if (attr == 7u) appearPos = (int)i;
     }
-    if (idPos < 0) return nil;
+    if (idPos < 0) {
+        free(buf);
+        return nil;
+    }
 
     const char *utf8 = name.UTF8String;
-    if (!utf8) return nil;
+    if (!utf8) {
+        free(buf);
+        return nil;
+    }
     kui_car_facet_q_t fq;
     memset(&fq, 0, sizeof(fq));
     fq.name = utf8;
     fq.nameLen = strlen(utf8);
-    kui_bom_walk_tree(&ctx, fkBlk, kui_car_facet_cb, &fq);
-    if (!fq.found) return nil;
+    uint32_t budget = kUiBomMaxNodes;
+    kui_bom_walk_tree(&ctx, fkBlk, &budget, kui_car_facet_cb, &fq);
+    if (!fq.found) {
+        free(buf);
+        return nil;
+    }
 
     kui_car_rend_q_t rq;
     memset(&rq, 0, sizeof(rq));
     rq.nameId = fq.nameId;
     rq.idPos = idPos;
     rq.appearPos = appearPos;
-    kui_bom_walk_tree(&ctx, rendBlk, kui_car_rend_cb, &rq);
+    budget = kUiBomMaxNodes;
+    kui_bom_walk_tree(&ctx, rendBlk, &budget, kui_car_rend_cb, &rq);
+    free(buf);
+
     if (!rq.hasLight && !rq.hasDark)
         return nil;
     if (rq.hasLight && rq.hasDark) {
@@ -1050,6 +1128,15 @@ static UIColor *kui_lookup_car_color(NSString *name, NSBundle *bundle)
     }
     const double *c = rq.hasDark ? rq.darkRGBA : rq.lightRGBA;
     return [UIColor colorWithRed:(CGFloat)c[0] green:(CGFloat)c[1] blue:(CGFloat)c[2] alpha:(CGFloat)c[3]];
+}
+
+static UIColor *kui_lookup_car_color(NSString *name, NSBundle *bundle)
+{
+    if (name.length == 0u) return nil;
+    NSBundle *b = bundle ?: [NSBundle mainBundle];
+    NSString *carPath = [b pathForResource:@"Assets" ofType:@"car"];
+    if (carPath.length == 0u) return nil;
+    return KidoUILookupCarColorAtPath(name, carPath);
 }
 
 + (UIColor *)colorNamed:(NSString *)name

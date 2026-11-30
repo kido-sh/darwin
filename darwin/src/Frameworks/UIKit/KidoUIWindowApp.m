@@ -914,6 +914,7 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     /* Fast Path 1: Zero-copy 128-bit VirtioMetal IOSurface token directly from CAIOSurfaceLayer! */
     CAIOSurfaceLayer *surfLayer = [self kidoFindIOSurfaceLayer];
     if (surfLayer) {
+        KUI_HOLD_LOCAL(holdLayer, surfLayer);
         BOOL didDisplay = [surfLayer needsDisplay];
         if (didDisplay)
             [surfLayer displayIfNeeded];
@@ -922,12 +923,14 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
         [surfLayer kidoCopyIOSurfaceState:&st];
         if (st.surface && st.width > 0u && st.height > 0u) {
             uint32_t fmt = st.pixelFormat ? st.pixelFormat : kUiFourccBGRA;
-            uint32_t bpr = st.bytesPerRow ? st.bytesPerRow : st.width * 4u;
+            uint64_t minBpr = (uint64_t)st.width * 4ULL;
+            uint32_t bpr = st.bytesPerRow ? st.bytesPerRow
+                                          : (minBpr <= (uint64_t)UINT32_MAX ? (uint32_t)minBpr : 0u);
             if (st.hasToken) {
                 BOOL tokenChanged = (!_lastPresentedWasToken ||
                                      st.surfaceGen != _lastPresentedIOSurfGen ||
                                      memcmp(st.token, _lastPresentedToken, 16u) != 0);
-                if (tokenChanged && bpr >= st.width * 4u) {
+                if (tokenChanged && (uint64_t)bpr >= minBpr) {
                     _lastPresentedIOSurfGen = st.surfaceGen;
                     _lastPresentedWasToken = YES;
                     memcpy(_lastPresentedToken, st.token, 16u);
@@ -941,13 +944,14 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
                 }
                 _needsComposite = NO;
                 KidoCAIOSurfaceStateRelease(&st);
+                KUI_DROP_LOCAL(holdLayer);
                 return;
             }
             /* Hardened SHM fallback when KMTL_FEAT_IOSURFACE == 0: lock, publish, unlock. */
             const kui_iosurf_vtable_t *ios = kui_iosurf();
             if (ios->getBaseFn && st.surfaceGen != _lastPresentedIOSurfGen &&
                 st.width <= YZ_SHM_MAX_DIM && st.height <= YZ_SHM_MAX_DIM &&
-                bpr >= st.width * 4u) {
+                (uint64_t)bpr >= minBpr) {
                 int32_t lockRc = ios->lockFn ? ios->lockFn(st.surface, kUiIoSurfLockRO, NULL) : 0;
                 if (lockRc == 0) {
                     void *base = ios->getBaseFn(st.surface);
@@ -974,6 +978,8 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
                         ios->unlockFn(st.surface, kUiIoSurfLockRO, NULL);
                     if (published) {
                         _lastPresentedIOSurfGen = st.surfaceGen;
+                        _lastPresentedWasToken = NO;
+                        memset(_lastPresentedToken, 0, sizeof(_lastPresentedToken));
                         ((BOOL (*)(id, SEL, uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(
                             cli, attachSel, surfID, _shmWriter[slot].token, st.width, st.height,
                             fmt, _shmWriter[slot].bytes_per_row, _scale120, 0ULL, 0ULL, 0ULL, 0ULL);
@@ -985,9 +991,11 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
             /* Never fall through to Path 2 software rendering while a valid GPU IOSurface is active. */
             _needsComposite = NO;
             KidoCAIOSurfaceStateRelease(&st);
+            KUI_DROP_LOCAL(holdLayer);
             return;
         }
         KidoCAIOSurfaceStateRelease(&st);
+        KUI_DROP_LOCAL(holdLayer);
     }
 
     /* Path 2: Software/CoreGraphics UIView hierarchy composited into hardened SHM writer (dirty-tracked). */
@@ -1036,6 +1044,8 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
                     void *px = cg->bitmapGetData(ctx);
                     if (px) {
                         yz_shm_writer_publish(&_shmWriter[slot], px, bpr);
+                        _lastPresentedWasToken = NO;
+                        memset(_lastPresentedToken, 0, sizeof(_lastPresentedToken));
                         _swRenderCount++;
                         ((BOOL (*)(id, SEL, uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(
                             cli, attachSel, surfID, _shmWriter[slot].token, pw, ph,

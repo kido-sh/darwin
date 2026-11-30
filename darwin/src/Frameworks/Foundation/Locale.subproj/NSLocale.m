@@ -12,6 +12,8 @@
 #include <CoreFoundation/CFLocale.h>
 #include <CoreFoundation/ForFoundationOnly.h>
 
+extern Boolean _CFIsObjC(CFTypeID typeID, void *obj);
+
 NSLocaleKey const NSLocaleIdentifier = @"kCFLocaleIdentifierKey";
 NSLocaleKey const NSLocaleLanguageCode = @"kCFLocaleLanguageCodeKey";
 NSLocaleKey const NSLocaleCountryCode = @"kCFLocaleCountryCodeKey";
@@ -22,7 +24,8 @@ NSLocaleKey const NSLocaleGroupingSeparator = @"kCFLocaleGroupingSeparatorKey";
 @implementation NSLocale
 
 + (NSLocale *)currentLocale {
-    return (NSLocale *)CFAutorelease(CFLocaleCopyCurrent());
+    CFLocaleRef loc = CFLocaleCopyCurrent();
+    return loc != NULL ? (NSLocale *)CFAutorelease(loc) : nil;
 }
 
 + (NSLocale *)autoupdatingCurrentLocale {
@@ -34,19 +37,25 @@ NSLocaleKey const NSLocaleGroupingSeparator = @"kCFLocaleGroupingSeparatorKey";
 }
 
 + (instancetype)localeWithLocaleIdentifier:(NSString *)ident {
-    return [[[self alloc] initWithLocaleIdentifier:ident] autorelease];
+    if (ident == nil) return nil;
+    CFLocaleRef loc = CFLocaleCreate(kCFAllocatorDefault, (CFStringRef)ident);
+    return loc != NULL ? (NSLocale *)CFAutorelease(loc) : nil;
 }
 
 + (NSArray *)preferredLanguages {
-    return (NSArray *)CFAutorelease(CFLocaleCopyPreferredLanguages());
+    CFArrayRef langs = CFLocaleCopyPreferredLanguages();
+    return langs != NULL ? (NSArray *)CFAutorelease(langs) : nil;
 }
 
 + (NSString *)canonicalLocaleIdentifierFromString:(NSString *)string {
     if (string == nil) return nil;
-    return (NSString *)CFAutorelease(CFLocaleCreateCanonicalLocaleIdentifierFromString(kCFAllocatorDefault, (CFStringRef)string));
+    CFStringRef res = CFLocaleCreateCanonicalLocaleIdentifierFromString(kCFAllocatorDefault, (CFStringRef)string);
+    return res != NULL ? (NSString *)CFAutorelease(res) : nil;
 }
 
 - (instancetype)initWithLocaleIdentifier:(NSString *)identifier {
+    [self release];
+    if (identifier == nil) return nil;
     return (id)CFLocaleCreate(kCFAllocatorDefault, (CFStringRef)identifier);
 }
 
@@ -76,23 +85,35 @@ NSLocaleKey const NSLocaleGroupingSeparator = @"kCFLocaleGroupingSeparatorKey";
 
 - (NSString *)displayNameForKey:(NSLocaleKey)key value:(id)value {
     if (key == nil || value == nil) return nil;
-    return (NSString *)CFAutorelease(CFLocaleCopyDisplayNameForPropertyValue((CFLocaleRef)self, (CFStringRef)key, (CFStringRef)value));
+    CFStringRef res = CFLocaleCopyDisplayNameForPropertyValue((CFLocaleRef)self, (CFStringRef)key, (CFStringRef)value);
+    return res != NULL ? (NSString *)CFAutorelease(res) : nil;
 }
 
 - (id)copyWithZone:(NSZone *)zone {
+    (void)zone;
+    if (_CFIsObjC(CFLocaleGetTypeID(), (void *)self))
+        return [self retain];
     return (id)CFRetain((CFTypeRef)self);
 }
 
 - (id)retain {
+    if (_CFIsObjC(CFLocaleGetTypeID(), (void *)self))
+        return [super retain];
     CFRetain((CFTypeRef)self);
     return self;
 }
 
 - (oneway void)release {
+    if (_CFIsObjC(CFLocaleGetTypeID(), (void *)self)) {
+        [super release];
+        return;
+    }
     CFRelease((CFTypeRef)self);
 }
 
 - (NSUInteger)retainCount {
+    if (_CFIsObjC(CFLocaleGetTypeID(), (void *)self))
+        return [super retainCount];
     return (NSUInteger)CFGetRetainCount((CFTypeRef)self);
 }
 

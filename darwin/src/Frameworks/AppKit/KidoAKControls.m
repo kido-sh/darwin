@@ -20,7 +20,60 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* --- NSLayoutConstraint (Weak-Safe Live Registry to Prevent UAF on View Dealloc) --- */
+/* --- NSLayoutConstraint (Single Canonical Class on PureDarwin; Host Fallback on macOS) --- */
+
+static NSView *kak_common_ancestor(NSView *a, NSView *b)
+{
+    if (!a) return b;
+    if (!b) return a;
+    if (a == b) return a;
+    for (NSView *va = a; va; va = va.superview) {
+        for (NSView *vb = b; vb; vb = vb.superview) {
+            if (va == vb) return va;
+        }
+    }
+    return a.superview ?: a;
+}
+
+#ifdef __PUREDARWIN__
+
+@interface NSLayoutConstraint (KidoFndBridge)
++ (void)kidoDetachLayoutItem:(id)item;
+- (void)_setOwner:(id)owner;
+@end
+
+void KidoAKDetachConstraintsForView(NSView *view)
+{
+    if (!view) return;
+    if ([NSLayoutConstraint respondsToSelector:@selector(kidoDetachLayoutItem:)])
+        [NSLayoutConstraint kidoDetachLayoutItem:view];
+}
+
+@implementation NSView (KidoAKConstraintActivation)
+
+- (void)kidoLayoutConstraintDidActivate:(NSLayoutConstraint *)constraint
+{
+    if (!constraint) return;
+    NSView *v1 = [constraint.firstItem isKindOfClass:[NSView class]] ? (NSView *)constraint.firstItem : nil;
+    NSView *v2 = [constraint.secondItem isKindOfClass:[NSView class]] ? (NSView *)constraint.secondItem : nil;
+    NSView *host = kak_common_ancestor(v1, v2) ?: self;
+    [host addConstraint:constraint];
+}
+
+- (void)kidoLayoutConstraintDidDeactivate:(NSLayoutConstraint *)constraint
+{
+    if (!constraint) return;
+    NSView *v1 = [constraint.firstItem isKindOfClass:[NSView class]] ? (NSView *)constraint.firstItem : nil;
+    NSView *v2 = [constraint.secondItem isKindOfClass:[NSView class]] ? (NSView *)constraint.secondItem : nil;
+    NSView *host = kak_common_ancestor(v1, v2) ?: self;
+    [host removeConstraint:constraint];
+    if (host != self)
+        [self removeConstraint:constraint];
+}
+
+@end
+
+#else /* !__PUREDARWIN__ (macOS host test build) */
 
 static pthread_mutex_t gConstraintLock = PTHREAD_MUTEX_INITIALIZER;
 static void **gLiveConstraints = NULL;
@@ -170,19 +223,6 @@ void KidoAKDetachConstraintsForView(NSView *view)
     [coder encodeFloat:_priority forKey:@"NSPriority"];
 }
 
-static NSView *kak_common_ancestor(NSView *a, NSView *b)
-{
-    if (!a) return b;
-    if (!b) return a;
-    if (a == b) return a;
-    for (NSView *va = a; va; va = va.superview) {
-        for (NSView *vb = b; vb; vb = vb.superview) {
-            if (va == vb) return va;
-        }
-    }
-    return a.superview ?: a;
-}
-
 - (void)setActive:(BOOL)active
 {
     if (_active == active) return;
@@ -223,6 +263,8 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
 }
 
 @end
+
+#endif /* __PUREDARWIN__ */
 
 /* --- NSCell Hierarchy (NIB Decoding Compatibility) --- */
 

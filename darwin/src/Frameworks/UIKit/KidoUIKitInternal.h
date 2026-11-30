@@ -467,6 +467,8 @@ UIKIT_EXPORT
 - (void)kidoRunMainLoop;
 @end
 
+UIColor * _Nullable KidoUILookupCarColorAtPath(NSString *name, NSString *carPath);
+
 NS_ASSUME_NONNULL_END
 
 #endif /* KIDO_UIKIT_INTERNAL_H */

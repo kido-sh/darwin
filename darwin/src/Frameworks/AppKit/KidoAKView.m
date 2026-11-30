@@ -218,6 +218,11 @@ void KidoAKDrawCTText(CGContextRef ctx,
 
 - (void)dealloc
 {
+    SEL setOwnerSel = sel_registerName("_setOwner:");
+    for (id c in _constraints) {
+        if ([c respondsToSelector:setOwnerSel])
+            ((void (*)(id, SEL, id))objc_msgSend)(c, setOwnerSel, nil);
+    }
     KidoAKDetachConstraintsForView(self);
     if (_window)
         [_window kidoWillRemoveView:self];
@@ -354,6 +359,9 @@ void KidoAKDrawCTText(CGContextRef ctx,
 {
     if (constraint && ![_constraints containsObject:constraint]) {
         [_constraints addObject:constraint];
+        SEL setOwnerSel = sel_registerName("_setOwner:");
+        if ([constraint respondsToSelector:setOwnerSel])
+            ((void (*)(id, SEL, id))objc_msgSend)(constraint, setOwnerSel, self);
         [self layout];
     }
 }
@@ -361,9 +369,12 @@ void KidoAKDrawCTText(CGContextRef ctx,
 - (void)addConstraints:(NSArray *)constraints
 {
     BOOL added = NO;
+    SEL setOwnerSel = sel_registerName("_setOwner:");
     for (id c in constraints) {
         if ([c isKindOfClass:[NSLayoutConstraint class]] && ![_constraints containsObject:c]) {
             [_constraints addObject:c];
+            if ([c respondsToSelector:setOwnerSel])
+                ((void (*)(id, SEL, id))objc_msgSend)(c, setOwnerSel, self);
             added = YES;
         }
     }
@@ -372,8 +383,12 @@ void KidoAKDrawCTText(CGContextRef ctx,
 
 - (void)removeConstraint:(NSLayoutConstraint *)constraint
 {
-    if (constraint)
+    if (constraint) {
+        SEL setOwnerSel = sel_registerName("_setOwner:");
+        if ([constraint respondsToSelector:setOwnerSel])
+            ((void (*)(id, SEL, id))objc_msgSend)(constraint, setOwnerSel, nil);
         [_constraints removeObject:constraint];
+    }
 }
 
 /* Single-pass solver for common superview-relative pinning/size/center constraints. */

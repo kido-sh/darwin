@@ -203,17 +203,28 @@ static void fnd_unregister_constraint(NSLayoutConstraint *c) {
     _relation = [coder decodeIntegerForKey:@"NSRelation"];
     if ([coder containsValueForKey:@"NSMultiplier"])
         _multiplier = [coder decodeDoubleForKey:@"NSMultiplier"];
+    if (_multiplier == 0.0)
+        _multiplier = 1.0;
     _constant = [coder containsValueForKey:@"NSConstantV2"] ? [coder decodeDoubleForKey:@"NSConstantV2"]
                                                             : [coder decodeDoubleForKey:@"NSConstant"];
-    if ([coder containsValueForKey:@"NSPriority"])
-        _priority = [coder decodeIntegerForKey:@"NSPriority"];
+    if ([coder containsValueForKey:@"NSPriority"]) {
+        float pri = [coder decodeFloatForKey:@"NSPriority"];
+        _priority = (pri > 0.0f) ? pri : (float)[coder decodeIntegerForKey:@"NSPriority"];
+    }
     _identifier = [[coder decodeObjectForKey:@"NSLayoutIdentifier"] copy];
     _active = YES;
     return self;
 }
 
 - (void)encodeWithCoder:(NSCoder *)coder {
-    (void)coder;
+    if (coder == nil)
+        return;
+    [coder encodeInteger:_firstAttribute forKey:@"NSFirstAttribute"];
+    [coder encodeInteger:_secondAttribute forKey:@"NSSecondAttribute"];
+    [coder encodeInteger:_relation forKey:@"NSRelation"];
+    [coder encodeDouble:(double)_multiplier forKey:@"NSMultiplier"];
+    [coder encodeDouble:(double)_constant forKey:@"NSConstant"];
+    [coder encodeFloat:(float)_priority forKey:@"NSPriority"];
 }
 
 - (void)dealloc {

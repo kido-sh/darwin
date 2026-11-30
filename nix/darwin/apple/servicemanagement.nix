@@ -21,6 +21,7 @@ stdenv.mkDerivation {
   version = "0.1";
 
   inherit src;
+  dontFixup = true;
 
   buildPhase = ''
     runHook preBuild
@@ -85,7 +86,7 @@ stdenv.mkDerivation {
 
   meta = with lib; {
     description = "Clean-room ServiceManagement.framework (SMAppService API)";
-    platforms = [ "aarch64-linux" ];
+    platforms = platforms.unix;
     license = licenses.asl20;
   };
 }

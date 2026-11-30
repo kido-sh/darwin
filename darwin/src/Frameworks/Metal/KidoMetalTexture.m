@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #import "KidoMetalInternal.h"
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <float.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1026,7 +1028,7 @@ KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteg
     if (abi->magic != KMTL_IOSURF_MAGIC || abi->version != KMTL_IOSURF_VER)
         return nil;
 
-    if (abi->has_token != 0) {
+    if (__atomic_load_n(&abi->has_token, __ATOMIC_ACQUIRE) != 0u) {
         struct kmtl_iosurface_info info;
         memset(&info, 0, sizeof(info));
         KidoMTLTexture *imported = [self kidoImportIOSurfaceToken:abi->token
@@ -1049,9 +1051,20 @@ KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteg
         return nil;
     }
 
-    memcpy(abi->token, info.token, KMTL_IOSURFACE_TOKEN_LEN);
+    typedef bool (*kmtl_iosurf_set_tok_fn)(void *, const uint8_t *);
+    static kmtl_iosurf_set_tok_fn sSetTok = NULL;
+    static dispatch_once_t sTokOnce;
+    dispatch_once(&sTokOnce, ^{
+        void *p = dlsym(RTLD_DEFAULT, "KidoIOSurfaceSetToken");
+        memcpy(&sSetTok, &p, sizeof(p));
+    });
     abi->bytes_per_row = info.bytes_per_row;
-    abi->has_token = 1u;
+    if (sSetTok) {
+        (void)sSetTok(iosurface, info.token);
+    } else {
+        memcpy(abi->token, info.token, KMTL_IOSURFACE_TOKEN_LEN);
+        __atomic_store_n(&abi->has_token, 1u, __ATOMIC_RELEASE);
+    }
     [tex kidoSetIOSurface:iosurface plane:plane];
     return tex;
 }

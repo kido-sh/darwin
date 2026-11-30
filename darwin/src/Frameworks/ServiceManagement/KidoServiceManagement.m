@@ -56,10 +56,16 @@ static BOOL ksm_is_safe_plist_name(NSString *name)
 {
     if (![name isKindOfClass:[NSString class]] || name.length == 0u)
         return NO;
+    if ([name isEqualToString:@"."])
+        return NO;
     if ([name rangeOfString:@"/"].location != NSNotFound)
         return NO;
     if ([name rangeOfString:@".."].location != NSNotFound)
         return NO;
+    for (NSUInteger i = 0u; i < name.length; i++) {
+        if ([name characterAtIndex:i] == 0u)
+            return NO;
+    }
     return YES;
 }
 
@@ -203,7 +209,8 @@ static int ksm_run_launchctl(const char *action, const char *plistPath)
     if (!home || home[0] == '\0')
         return nil;
     NSString *dir = [[NSString stringWithUTF8String:home] stringByAppendingPathComponent:@"Library/LaunchAgents"];
-    return [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.plist", label]];
+    NSString *fname = [label hasSuffix:@".plist"] ? label : [NSString stringWithFormat:@"%@.plist", label];
+    return [dir stringByAppendingPathComponent:fname];
 }
 
 - (SMAppServiceStatus)status
@@ -220,7 +227,7 @@ static int ksm_run_launchctl(const char *action, const char *plistPath)
         if (inMem)
             return SMAppServiceStatusEnabled;
         NSString *label = [plist[@"Label"] isKindOfClass:[NSString class]] ? plist[@"Label"] : nil;
-        NSString *userPlist = [self ksmUserAgentPlistPathForLabel:label];
+        NSString *userPlist = [self ksmUserAgentPlistPathForLabel:(label.length > 0u ? label : _name)];
         if (userPlist.length > 0u && access([userPlist fileSystemRepresentation], R_OK) == 0)
             return SMAppServiceStatusEnabled;
         return SMAppServiceStatusNotRegistered;
@@ -270,28 +277,58 @@ static int ksm_run_launchctl(const char *action, const char *plistPath)
             return NO;
         }
 
-        NSString *dstPath = [self ksmUserAgentPlistPathForLabel:label ?: _name];
-        if (dstPath.length > 0u) {
-            NSString *dir = [dstPath stringByDeletingLastPathComponent];
-            [[NSFileManager defaultManager] createDirectoryAtPath:dir
-                                      withIntermediateDirectories:YES
-                                                       attributes:nil
-                                                            error:nil];
-            NSMutableDictionary *mat = [NSMutableDictionary dictionaryWithDictionary:plist];
-            [mat removeObjectForKey:@"BundleProgram"];
-            NSMutableArray *args = [NSMutableArray arrayWithObject:execPath];
-            if (progArgs.count > 1u) {
-                for (NSUInteger i = 1u; i < progArgs.count; i++)
-                    [args addObject:progArgs[i]];
+        NSString *dstPath = [self ksmUserAgentPlistPathForLabel:(label.length > 0u ? label : _name)];
+        if (dstPath.length == 0u) {
+            if (outError) {
+                *outError = [NSError errorWithDomain:SMAppServiceErrorDomain
+                                                code:EINVAL
+                                            userInfo:@{ NSLocalizedDescriptionKey: @"Cannot resolve LaunchAgents destination path" }];
             }
-            mat[@"ProgramArguments"] = args;
-            NSData *xml = [NSPropertyListSerialization dataWithPropertyList:mat
-                                                                     format:NSPropertyListXMLFormat_v1_0
-                                                                    options:0
-                                                                      error:nil];
-            if (xml && [xml writeToFile:dstPath atomically:YES]) {
-                (void)ksm_run_launchctl("load", [dstPath fileSystemRepresentation]);
+            return NO;
+        }
+        NSString *dir = [dstPath stringByDeletingLastPathComponent];
+        NSError *dirErr = nil;
+        if (![[NSFileManager defaultManager] createDirectoryAtPath:dir
+                                       withIntermediateDirectories:YES
+                                                        attributes:nil
+                                                             error:&dirErr]) {
+            if (outError) {
+                *outError = dirErr ?: [NSError errorWithDomain:SMAppServiceErrorDomain
+                                                          code:EIO
+                                                      userInfo:@{ NSLocalizedDescriptionKey: @"Failed to create LaunchAgents directory" }];
             }
+            return NO;
+        }
+        NSMutableDictionary *mat = [NSMutableDictionary dictionaryWithDictionary:plist];
+        [mat removeObjectForKey:@"BundleProgram"];
+        NSMutableArray *args = [NSMutableArray arrayWithObject:execPath];
+        if (progArgs.count > 1u) {
+            for (NSUInteger i = 1u; i < progArgs.count; i++)
+                [args addObject:progArgs[i]];
+        }
+        mat[@"ProgramArguments"] = args;
+        NSError *serErr = nil;
+        NSData *xml = [NSPropertyListSerialization dataWithPropertyList:mat
+                                                                 format:NSPropertyListXMLFormat_v1_0
+                                                                options:0
+                                                                  error:&serErr];
+        if (!xml || ![xml writeToFile:dstPath atomically:YES]) {
+            if (outError) {
+                *outError = serErr ?: [NSError errorWithDomain:SMAppServiceErrorDomain
+                                                          code:EIO
+                                                      userInfo:@{ NSLocalizedDescriptionKey: @"Failed to write user LaunchAgent plist" }];
+            }
+            return NO;
+        }
+        if (ksm_run_launchctl("load", [dstPath fileSystemRepresentation]) != 0 &&
+            ![self ksmAnyMachServiceLiveInPlist:plist]) {
+            unlink([dstPath fileSystemRepresentation]);
+            if (outError) {
+                *outError = [NSError errorWithDomain:SMAppServiceErrorDomain
+                                                code:EIO
+                                            userInfo:@{ NSLocalizedDescriptionKey: @"launchctl load failed for service plist" }];
+            }
+            return NO;
         }
     }
 
@@ -308,7 +345,7 @@ static int ksm_run_launchctl(const char *action, const char *plistPath)
     if (_kind == kSmKindAgent || _kind == kSmKindDaemon) {
         NSDictionary *plist = [self ksmLoadBundledPlist];
         NSString *label = [plist[@"Label"] isKindOfClass:[NSString class]] ? plist[@"Label"] : nil;
-        NSString *dstPath = [self ksmUserAgentPlistPathForLabel:label ?: _name];
+        NSString *dstPath = [self ksmUserAgentPlistPathForLabel:(label.length > 0u ? label : _name)];
         if (dstPath.length > 0u && access([dstPath fileSystemRepresentation], R_OK) == 0) {
             (void)ksm_run_launchctl("unload", [dstPath fileSystemRepresentation]);
             unlink([dstPath fileSystemRepresentation]);

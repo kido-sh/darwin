@@ -7,6 +7,7 @@
  */
 #import "KidoAppKitInternal.h"
 
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <math.h>
 #include <objc/message.h>
@@ -1061,12 +1062,11 @@ static CGContextRef kak_current_drawing_cgcontext(void)
     if (ctx) return ctx;
     typedef CGContextRef (*kui_get_ctx_fn)(void);
     static kui_get_ctx_fn sUiGetCtx = NULL;
-    static int sProbed = 0;
-    if (!sProbed) {
+    static dispatch_once_t sOnce;
+    dispatch_once(&sOnce, ^{
         void *p = dlsym(RTLD_DEFAULT, "UIGraphicsGetCurrentContext");
         memcpy(&sUiGetCtx, &p, sizeof(p));
-        sProbed = 1;
-    }
+    });
     return sUiGetCtx ? sUiGetCtx() : NULL;
 }
 

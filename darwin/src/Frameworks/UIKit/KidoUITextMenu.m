@@ -246,7 +246,7 @@ static id kui_copy_or_retain(id obj)
     NSAttributedString *old = _attributedText;
     _attributedText = cp;
     KUI_RELEASE(old);
-    [self setText:attributedText ? attributedText.string : @""];
+    [self kuiSetPlainText:(attributedText ? attributedText.string : @"") clearAttributed:NO];
 }
 
 - (UITextPosition *)closestPositionToPoint:(CGPoint)point
@@ -263,8 +263,13 @@ static id kui_copy_or_retain(id obj)
     return KUI_AUTORELEASE(copy);
 }
 
-- (void)setText:(NSString *)text
+- (void)kuiSetPlainText:(NSString *)text clearAttributed:(BOOL)clearAttr
 {
+    if (clearAttr && _attributedText) {
+        NSAttributedString *oldAttr = _attributedText;
+        _attributedText = nil;
+        KUI_RELEASE(oldAttr);
+    }
     [_buffer setString:(text ?: @"")];
     UITextPosition *end = [UITextPosition kidoPositionWithOffset:(NSInteger)_buffer.length];
     UITextRange *nextSel = KUI_RETAIN([UITextRange kidoRangeWithStart:end end:end]);
@@ -277,11 +282,21 @@ static id kui_copy_or_retain(id obj)
     [self setNeedsDisplay];
 }
 
+- (void)setText:(NSString *)text
+{
+    [self kuiSetPlainText:text clearAttributed:YES];
+}
+
 - (BOOL)hasText { return _buffer.length > 0u; }
 
 - (void)insertText:(NSString *)text
 {
     if (text.length == 0u) return;
+    if (_attributedText) {
+        NSAttributedString *oldAttr = _attributedText;
+        _attributedText = nil;
+        KUI_RELEASE(oldAttr);
+    }
     [_buffer appendString:text];
     UITextPosition *end = [UITextPosition kidoPositionWithOffset:(NSInteger)_buffer.length];
     UITextRange *nextSel = KUI_RETAIN([UITextRange kidoRangeWithStart:end end:end]);
@@ -294,6 +309,11 @@ static id kui_copy_or_retain(id obj)
 - (void)deleteBackward
 {
     if (_buffer.length == 0u) return;
+    if (_attributedText) {
+        NSAttributedString *oldAttr = _attributedText;
+        _attributedText = nil;
+        KUI_RELEASE(oldAttr);
+    }
     [_buffer deleteCharactersInRange:NSMakeRange(_buffer.length - 1u, 1u)];
     UITextPosition *end = [UITextPosition kidoPositionWithOffset:(NSInteger)_buffer.length];
     UITextRange *nextSel = KUI_RETAIN([UITextRange kidoRangeWithStart:end end:end]);
