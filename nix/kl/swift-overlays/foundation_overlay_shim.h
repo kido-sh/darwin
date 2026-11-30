@@ -455,6 +455,15 @@ extern NSRunLoopMode const NSRunLoopCommonModes;
                                                         NSError * _Nullable error))completionHandler;
 @end
 
+@interface NSCoder : NSObject
+- (nullable id)decodeObjectForKey:(NSString *)key;
+- (nullable id)decodeObjectOfClass:(Class)aClass forKey:(NSString *)key;
+@end
+
+@protocol NSCoding
+- (nullable instancetype)initWithCoder:(NSCoder *)coder;
+@end
+
 NS_ASSUME_NONNULL_END
 
 #endif /* KIDO_FND_OVERLAY_SHIM_H */

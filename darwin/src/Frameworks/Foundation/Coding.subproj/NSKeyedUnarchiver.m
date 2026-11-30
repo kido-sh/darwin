@@ -7,6 +7,7 @@
  */
 
 #import <Foundation/NSKeyedUnarchiver.h>
+#import <Foundation/NSKeyedArchiver.h>
 #import <Foundation/NSArray.h>
 #import <Foundation/NSData.h>
 #import <Foundation/NSDictionary.h>
@@ -151,21 +152,59 @@ static NSMutableDictionary *globalClasses;
     return YES;
 }
 
+- (BOOL)requiresSecureCoding {
+    return _requiresSecureCoding;
+}
+
+- (void)setRequiresSecureCoding:(BOOL)secure {
+    _requiresSecureCoding = secure;
+}
+
+static NSDictionary *kidoCurrentContainer(NSKeyedUnarchiver *u) {
+    id top = [u->_containers lastObject];
+    if ([top isKindOfClass:[NSDictionary class]])
+        return (NSDictionary *)top;
+    if ([u->_root isKindOfClass:[NSDictionary class]])
+        return (NSDictionary *)u->_root;
+    return nil;
+}
+
 - (BOOL)containsValueForKey:(NSString *)key {
-    return [[_containers lastObject] objectForKey:key] != nil;
+    if (key == nil)
+        return NO;
+    NSDictionary *container = kidoCurrentContainer(self);
+    if ([container objectForKey:key] != nil)
+        return YES;
+    if ([_containers count] == 0 &&
+        [key isEqualToString:NSKeyedArchiveRootObjectKey] &&
+        _root != nil &&
+        (![_root isKindOfClass:[NSDictionary class]] || [_root objectForKey:@"$type"] != nil))
+        return YES;
+    return NO;
 }
 
 - (id)decodeObjectForKey:(NSString *)key {
-    return unarchiveValue(self, [[_containers lastObject] objectForKey:key]);
+    if (key == nil)
+        return nil;
+    NSDictionary *container = kidoCurrentContainer(self);
+    id raw = [container objectForKey:key];
+    if (raw != nil)
+        return unarchiveValue(self, raw);
+    if ([_containers count] == 0 &&
+        [key isEqualToString:NSKeyedArchiveRootObjectKey] &&
+        _root != nil &&
+        (![_root isKindOfClass:[NSDictionary class]] || [_root objectForKey:@"$type"] != nil))
+        return unarchiveValue(self, _root);
+    return nil;
 }
 
 - (BOOL)decodeBoolForKey:(NSString *)key {
-    id value = [[_containers lastObject] objectForKey:key];
+    id value = [kidoCurrentContainer(self) objectForKey:key];
     return value != nil ? [value boolValue] : NO;
 }
 
 - (int)decodeIntForKey:(NSString *)key {
-    return [[[self->_containers lastObject] objectForKey:key] intValue];
+    return [[kidoCurrentContainer(self) objectForKey:key] intValue];
 }
 
 - (int32_t)decodeInt32ForKey:(NSString *)key {
@@ -173,20 +212,20 @@ static NSMutableDictionary *globalClasses;
 }
 
 - (int64_t)decodeInt64ForKey:(NSString *)key {
-    return [[[self->_containers lastObject] objectForKey:key] longLongValue];
+    return [[kidoCurrentContainer(self) objectForKey:key] longLongValue];
 }
 
 - (float)decodeFloatForKey:(NSString *)key {
-    return [[[self->_containers lastObject] objectForKey:key] floatValue];
+    return [[kidoCurrentContainer(self) objectForKey:key] floatValue];
 }
 
 - (double)decodeDoubleForKey:(NSString *)key {
-    return [[[self->_containers lastObject] objectForKey:key] doubleValue];
+    return [[kidoCurrentContainer(self) objectForKey:key] doubleValue];
 }
 
 // the bytes live in the archive's container, which outlives the decode as Cocoa requires
 - (const uint8_t *)decodeBytesForKey:(NSString *)key returnedLength:(NSUInteger *)length {
-    id value = [[_containers lastObject] objectForKey:key];
+    id value = [kidoCurrentContainer(self) objectForKey:key];
 
     if (![value isKindOfClass:[NSData class]]) {
         if (length != NULL)

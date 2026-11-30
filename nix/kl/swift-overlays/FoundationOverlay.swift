@@ -3010,3 +3010,14 @@ private final class _FndDataTaskSub<S: Subscriber>: Subscription
     t?.cancel()
   }
 }
+
+/* --- NSCoder Typed Secure-Coding Extension --- */
+
+extension NSCoder {
+  public func decodeObject<DecodedObjectType: NSObject & NSCoding>(
+    of cls: DecodedObjectType.Type,
+    forKey key: String
+  ) -> DecodedObjectType? {
+    return self.decodeObject(of: cls as AnyClass, forKey: key._bridgeToObjectiveC()) as? DecodedObjectType
+  }
+}

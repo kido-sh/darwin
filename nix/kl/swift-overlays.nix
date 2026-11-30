@@ -223,23 +223,7 @@ EOF
       -Qunused-arguments
     )
 
-    # 1. libswiftCoreFoundation.dylib
-    "${hostSwift}/bin/swift-frontend" "''${SWIFT_COMMON[@]}" \
-      -module-name CoreFoundation \
-      -emit-module -emit-module-path "$TMPDIR/mods/CoreFoundation.swiftmodule" \
-      -c CoreFoundationOverlay.swift \
-      -o "$TMPDIR/build/CoreFoundationOverlay.o"
-    "''${CC_COMPILE[@]}" -c force_load_cf.c -o "$TMPDIR/build/force_load_cf.o"
-    "''${LINK_COMMON[@]}" \
-      -Wl,-install_name,/usr/lib/swift/libswiftCoreFoundation.dylib \
-      -Wl,-compatibility_version,1.0.0 \
-      -Wl,-current_version,120.100.0 \
-      "$TMPDIR/build/CoreFoundationOverlay.o" \
-      "$TMPDIR/build/force_load_cf.o" \
-      -lswiftCore -lCoreFoundation -lSystem \
-      -o "$TMPDIR/build/libswiftCoreFoundation.dylib"
-
-    # 2. libswiftCoreGraphics.dylib
+    # 1. libswiftCoreGraphics.dylib (built before libswiftCoreFoundation so CF can re-export CGFloat)
     "${hostSwift}/bin/swift-frontend" "''${SWIFT_COMMON[@]}" \
       -module-name CoreGraphics \
       -I "$TMPDIR/cg-mod" \
@@ -256,6 +240,43 @@ EOF
       -Wl,-weak_library,"$TMPDIR/tbd/CoreGraphics.tbd" \
       -lswiftCore -lobjc -lSystem \
       -o "$TMPDIR/build/libswiftCoreGraphics.dylib"
+
+    # 2. libswiftCoreFoundation.dylib (re-exports libswiftCoreGraphics for Apple macOS 13+ CGFloat ABI;
+    #    omit -dead_strip_dylibs so LC_REEXPORT_DYLIB is preserved even without direct references)
+    "${hostSwift}/bin/swift-frontend" "''${SWIFT_COMMON[@]}" \
+      -module-name CoreFoundation \
+      -emit-module -emit-module-path "$TMPDIR/mods/CoreFoundation.swiftmodule" \
+      -c CoreFoundationOverlay.swift \
+      -o "$TMPDIR/build/CoreFoundationOverlay.o"
+    "''${CC_COMPILE[@]}" -c force_load_cf.c -o "$TMPDIR/build/force_load_cf.o"
+    "${clang21}/bin/clang" \
+      -target "${arch}-apple-macosx14.0" \
+      ${clangCpuFlags} \
+      -dynamiclib \
+      --ld-path="${linkerBin}" \
+      -nostdlib \
+      -isysroot "${sdkBase}" \
+      -L"${swiftRuntime}/usr/lib/swift" \
+      -L"${libSystem}/usr/lib" \
+      -L"${libSystem}/usr/lib/system" \
+      -L"${libobjc}/usr/lib" \
+      -L"${corefoundation}/usr/lib" \
+      -L"${foundation}/usr/lib" \
+      ${lib.optionalString useLd64 ''-Wl,-dylib_file,/usr/lib/system/libdyld.dylib:"${libSystem}/usr/lib/system/libdyld.dylib"''} \
+      -Wl,-platform_version,macos,26.5,26.5 \
+      -Wl,-fixup_chains \
+      -Wl,-install_name,/usr/lib/swift/libswiftCoreFoundation.dylib \
+      -Wl,-compatibility_version,1.0.0 \
+      -Wl,-current_version,120.100.0 \
+      "$TMPDIR/build/CoreFoundationOverlay.o" \
+      "$TMPDIR/build/force_load_cf.o" \
+      -Wl,-reexport_library,"$TMPDIR/build/libswiftCoreGraphics.dylib" \
+      -lswiftCore -lCoreFoundation -lSystem \
+      -Qunused-arguments \
+      -o "$TMPDIR/build/libswiftCoreFoundation.dylib"
+    "${t}-otool" -l "$TMPDIR/build/libswiftCoreFoundation.dylib" | grep -qF '/usr/lib/swift/libswiftCoreGraphics.dylib' || {
+      echo "ERROR: libswiftCoreFoundation missing LC_REEXPORT_DYLIB for /usr/lib/swift/libswiftCoreGraphics.dylib" >&2; exit 1;
+    }
 
     # 3. libswiftObjectiveC.dylib
     "${hostSwift}/bin/swift-frontend" "''${SWIFT_COMMON[@]}" \

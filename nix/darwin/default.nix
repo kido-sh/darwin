@@ -169,6 +169,7 @@ let
   libcxxDylibArm64Build = mkArm64Build ./apple/libcxx-dylib.nix { src = libcxxDylibSource; arch = "arm64e"; };
   icuCoreArm64Build = mkArm64Build ./apple/icucore.nix { icuSrc = pkgs.icu.src; };
   libobjcArm64Build = mkArm64Build ./apple/libobjc.nix { src = objcSource; arch = "arm64e"; };
+  libobjcTrampolinesArm64Build = mkArm64Build ./apple/libobjc-trampolines.nix { src = objcSource; arch = "arm64"; };
   coreFoundationArm64Build = mkArm64Build ./apple/corefoundation.nix {
     icu = icuCoreArm64Build;
     src = "${coreFoundationSource}/src/Frameworks/CoreFoundation";
@@ -702,6 +703,7 @@ in
     libSystemArm64Build
     libSystemXpcArm64Build
     libobjcArm64Build
+    libobjcTrampolinesArm64Build
     libcxxDylibArm64Build
     libcxxabiDylibArm64Build
     libzDylibArm64Build

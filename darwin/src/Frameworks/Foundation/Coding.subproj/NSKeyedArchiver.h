@@ -14,6 +14,8 @@
 
 @class NSData, NSMutableArray, NSMutableData, NSError;
 
+FOUNDATION_EXPORT NSString *const NSKeyedArchiveRootObjectKey;
+
 /* Keyed coding backed by a binary property-list representation. */
 @interface NSKeyedArchiver : NSCoder
 {

@@ -34,13 +34,6 @@ typedef KSUI_ENUM(int32_t, CGLineJoin) {
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface NSCoder : NSObject
-@end
-
-@protocol NSCoding
-- (nullable instancetype)initWithCoder:(NSCoder *)coder;
-@end
-
 @interface NSUserDefaults : NSObject
 + (NSUserDefaults *)standardUserDefaults;
 - (nullable id)objectForKey:(NSString *)defaultName;

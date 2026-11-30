@@ -24,7 +24,10 @@
     id _root;
     NSMutableDictionary *_classes;
     id _delegate;
+    BOOL _requiresSecureCoding;
 }
+
+@property (nonatomic) BOOL requiresSecureCoding;
 
 + (id)unarchiveObjectWithData:(NSData *)data;
 + (id)unarchivedObjectOfClass:(Class)cls fromData:(NSData *)data error:(NSError **)error;

@@ -927,6 +927,7 @@ _CFXMLTreeCreateXMLData
 _CFXMLTreeGetNode
 _NSCurrentLocaleDidChangeNotification
 _NSURLContentModificationDateKey
+_NSURLContentTypeKey
 _NSURLCreationDateKey
 _NSURLFileAllocatedSizeKey
 _NSURLFileSizeKey

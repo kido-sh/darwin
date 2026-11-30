@@ -36,6 +36,14 @@ enum {
     (void)dirtyRect;
     CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
     if (!ctx) return;
+    if (self.image) {
+        NSSize isz = self.image.size;
+        CGFloat iw = (isfinite((double)isz.width) && isz.width > 0.0) ? fmin(isz.width, self.bounds.size.width) : fmin(18.0, self.bounds.size.width);
+        CGFloat ih = (isfinite((double)isz.height) && isz.height > 0.0) ? fmin(isz.height, self.bounds.size.height) : fmin(18.0, self.bounds.size.height);
+        NSRect ir = NSMakeRect(floor((self.bounds.size.width - iw) * 0.5),
+                               floor((self.bounds.size.height - ih) * 0.5), iw, ih);
+        [self.image drawInRect:ir];
+    }
     if (self.title.length > 0u) {
         KidoAKDrawCTText(ctx, self.title, [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium],
                          [NSColor whiteColor], self.bounds, NSTextAlignmentCenter);

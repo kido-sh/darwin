@@ -1812,6 +1812,97 @@ static void test_flipped_coords_popup_and_shm_surface(void)
     printf("PASS: Flipped coords + NSPopUpButton + hardened SHM security regressions\n");
 }
 
+static void test_image_panel_tracking_and_constants(void)
+{
+    /* Constants parity with Apple AppKit ABI */
+    CHECK([NSAccessibilityPopUpButtonRole isEqualToString:@"AXPopUpButton"], "NSAccessibilityPopUpButtonRole");
+    CHECK([NSApplicationDidResignActiveNotification isEqualToString:@"NSApplicationDidResignActiveNotification"],
+          "NSApplicationDidResignActiveNotification");
+    CHECK([NSWindowDidMoveNotification isEqualToString:@"NSWindowDidMoveNotification"],
+          "NSWindowDidMoveNotification");
+    CHECK([NSFontDescriptorSystemDesignMonospaced isEqualToString:@"NSCTFontUIFontDesignMonospaced"],
+          "NSFontDescriptorSystemDesignMonospaced");
+    CHECK([NSFontDescriptorSystemDesignRounded isEqualToString:@"NSCTFontUIFontDesignRounded"],
+          "NSFontDescriptorSystemDesignRounded");
+    CHECK([NSFontDescriptorSystemDesignSerif isEqualToString:@"NSCTFontUIFontDesignSerif"],
+          "NSFontDescriptorSystemDesignSerif");
+
+    /* NSFont descriptor round-trip with design */
+    NSFont *baseFont = [NSFont systemFontOfSize:14.0 weight:NSFontWeightMedium];
+    CHECK(baseFont != nil && baseFont.fontDescriptor != nil, "NSFont.fontDescriptor non-nil");
+    UIFontDescriptor *monoDesc = [baseFont.fontDescriptor fontDescriptorWithDesign:NSFontDescriptorSystemDesignMonospaced];
+    NSFont *monoFont = [NSFont fontWithDescriptor:monoDesc size:15.0];
+    CHECK(monoFont != nil && fabs(monoFont.pointSize - 15.0) < 0.01, "NSFont +fontWithDescriptor:size:");
+
+    /* NSImageSymbolConfiguration + NSImage + lockFocus + drawingHandler */
+    NSImageSymbolConfiguration *c1 = [NSImageSymbolConfiguration configurationWithPointSize:18.0
+                                                                                     weight:NSFontWeightSemibold
+                                                                                      scale:NSImageSymbolScaleLarge];
+    NSImageSymbolConfiguration *c2 = [NSImageSymbolConfiguration configurationWithPointSize:24.0 weight:NSFontWeightBold];
+    NSImageSymbolConfiguration *c3 = [c1 configurationByApplyingConfiguration:c2];
+    CHECK(fabs(c3.pointSize - 24.0) < 0.01 && fabs(c3.weight - NSFontWeightBold) < 0.01 && c3.scale == NSImageSymbolScaleLarge,
+          "NSImageSymbolConfiguration merge preserves scale and overrides pointSize/weight");
+
+    NSImage *sym = [NSImage imageWithSystemSymbolName:@"clock.fill" accessibilityDescription:@"Clock"];
+    CHECK(sym != nil && sym.isTemplate && [sym.accessibilityDescription isEqualToString:@"Clock"],
+          "NSImage system symbol creation");
+    NSImage *scaledSym = [sym imageWithSymbolConfiguration:c3];
+    CHECK(scaledSym != nil && fabs(scaledSym.size.width - 24.0) < 0.01, "NSImage imageWithSymbolConfiguration scales size");
+    CHECK([scaledSym CGImageForProposedRect:NULL context:nil hints:nil] != NULL, "NSImage symbol CGImage non-NULL");
+
+    NSImage *drawn = [NSImage imageWithSize:NSMakeSize(20.0, 20.0) flipped:NO drawingHandler:^BOOL(NSRect dstRect) {
+        [[NSColor redColor] setFill];
+        [[NSBezierPath bezierPathWithRect:dstRect] fill];
+        return YES;
+    }];
+    CHECK([drawn CGImageForProposedRect:NULL context:nil hints:nil] != NULL, "NSImage drawingHandler produces CGImage");
+
+    NSImage *focused = T_AUTORELEASE([[NSImage alloc] initWithSize:NSMakeSize(16.0, 16.0)]);
+    [focused lockFocus];
+    [[NSColor greenColor] setFill];
+    [[NSBezierPath bezierPathWithOvalInRect:NSMakeRect(0.0, 0.0, 16.0, 16.0)] fill];
+    [focused unlockFocus];
+    [focused unlockFocus]; /* idempotent unmatched unlockFocus */
+    CHECK([focused CGImageForProposedRect:NULL context:nil hints:nil] != NULL, "NSImage lockFocus/unlockFocus produces CGImage");
+
+    /* NSTrackingArea + NSView lifecycle */
+    NSView *tv = T_AUTORELEASE([[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 100.0, 40.0)]);
+    NSTrackingArea *ta = T_AUTORELEASE([[NSTrackingArea alloc] initWithRect:tv.bounds
+                                                                     options:(NSTrackingMouseEnteredAndExited | NSTrackingActiveAlways)
+                                                                       owner:tv
+                                                                    userInfo:@{ @"k": @"v" }]);
+    [tv addTrackingArea:ta];
+    CHECK(tv.trackingAreas.count == 1u && ta.owner == tv && [ta.userInfo[@"k"] isEqualToString:@"v"],
+          "NSView addTrackingArea/trackingAreas");
+    [tv removeTrackingArea:ta];
+    CHECK(tv.trackingAreas.count == 0u, "NSView removeTrackingArea");
+
+    /* NSPanel + NSWindowDidMoveNotification */
+    __block int moveCount = 0;
+    NSPanel *panel = T_AUTORELEASE([[NSPanel alloc] initWithContentRect:NSMakeRect(20.0, 20.0, 200.0, 120.0)
+                                                               styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskUtilityWindow)
+                                                                 backing:NSBackingStoreBuffered
+                                                                   defer:NO]);
+    CHECK(panel.isFloatingPanel && panel.level == NSFloatingWindowLevel, "NSPanel utility window defaults floating");
+    id moveObs = [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidMoveNotification
+                                                                   object:panel
+                                                                    queue:nil
+                                                               usingBlock:^(NSNotification *note) {
+        (void)note;
+        moveCount++;
+    }];
+    [panel setFrameOrigin:NSMakePoint(80.0, 90.0)];
+    CHECK(moveCount >= 1, "NSWindowDidMoveNotification fires on origin change");
+    [[NSNotificationCenter defaultCenter] removeObserver:moveObs];
+
+    /* NSButton.image */
+    NSButton *imgBtn = [NSButton buttonWithTitle:@"" target:nil action:NULL];
+    imgBtn.image = scaledSym;
+    CHECK(imgBtn.image == scaledSym, "NSButton.image property");
+
+    printf("PASS: NSImage, NSImageSymbolConfiguration, NSTrackingArea, NSPanel, constants\n");
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
@@ -1846,6 +1937,7 @@ int main(int argc, char **argv)
         test_iosurface_values_and_purgeable();
         test_nib_security_and_memory_safety();
         test_flipped_coords_popup_and_shm_surface();
+        test_image_panel_tracking_and_constants();
         printf("ALL APPKIT NIB/STATUSBAR/CONTROLS TESTS PASSED (%d checks)\n", gPass);
     }
     return 0;

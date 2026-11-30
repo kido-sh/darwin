@@ -15,6 +15,8 @@
 #import <Foundation/NSString.h>
 #import <CoreFoundation/CFNumber.h>
 
+NSString *const NSKeyedArchiveRootObjectKey = @"root";
+
 static id archiveValue(NSKeyedArchiver *archiver, id object) {
     if(object == nil)
         return [NSDictionary dictionaryWithObject:@"nil" forKey:@"$type"];

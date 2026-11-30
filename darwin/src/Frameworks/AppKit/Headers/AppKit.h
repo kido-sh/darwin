@@ -33,12 +33,24 @@ KAK_EXPORT extern NSString *const NSAppearanceNameAqua;
 KAK_EXPORT extern NSString *const NSAppearanceNameDarkAqua;
 KAK_EXPORT extern NSString *const NSApplicationWillFinishLaunchingNotification;
 KAK_EXPORT extern NSString *const NSApplicationDidFinishLaunchingNotification;
+KAK_EXPORT extern NSString *const NSApplicationDidBecomeActiveNotification;
+KAK_EXPORT extern NSString *const NSApplicationDidResignActiveNotification;
 KAK_EXPORT extern NSString *const NSApplicationWillTerminateNotification;
 KAK_EXPORT extern NSString *const NSWindowWillCloseNotification;
 KAK_EXPORT extern NSString *const NSWindowDidBecomeKeyNotification;
 KAK_EXPORT extern NSString *const NSWindowDidResizeNotification;
+KAK_EXPORT extern NSString *const NSWindowDidMoveNotification;
 KAK_EXPORT extern NSString *const NSControlTextDidChangeNotification;
 KAK_EXPORT extern NSString *const NSTableViewSelectionDidChangeNotification;
+
+typedef NSString *NSAccessibilityRole;
+KAK_EXPORT extern NSAccessibilityRole const NSAccessibilityPopUpButtonRole;
+
+typedef NSString *NSFontDescriptorSystemDesign;
+KAK_EXPORT extern NSFontDescriptorSystemDesign const NSFontDescriptorSystemDesignDefault;
+KAK_EXPORT extern NSFontDescriptorSystemDesign const NSFontDescriptorSystemDesignRounded;
+KAK_EXPORT extern NSFontDescriptorSystemDesign const NSFontDescriptorSystemDesignSerif;
+KAK_EXPORT extern NSFontDescriptorSystemDesign const NSFontDescriptorSystemDesignMonospaced;
 
 /* --- Standard Apple ABI Typedefs & Enums --- */
 
@@ -73,6 +85,7 @@ typedef NS_OPTIONS(NSUInteger, NSWindowStyleMask) {
     NSWindowStyleMaskUtilityWindow         = 1UL << 4,
     NSWindowStyleMaskDocModalWindow        = 1UL << 6,
     NSWindowStyleMaskNonactivatingPanel    = 1UL << 7,
+    NSWindowStyleMaskHUDWindow             = 1UL << 13,
     NSWindowStyleMaskFullScreen            = 1UL << 14,
     NSWindowStyleMaskFullSizeContentView   = 1UL << 15,
 };
@@ -281,10 +294,13 @@ KAK_EXPORT
 - (void)rightMouseDown:(NSEvent *)event;
 - (void)rightMouseUp:(NSEvent *)event;
 - (void)mouseMoved:(NSEvent *)event;
+- (void)mouseEntered:(NSEvent *)event;
+- (void)mouseExited:(NSEvent *)event;
 - (void)scrollWheel:(NSEvent *)event;
 - (void)keyDown:(NSEvent *)event;
 - (void)keyUp:(NSEvent *)event;
 - (void)flagsChanged:(NSEvent *)event;
+- (BOOL)performKeyEquivalent:(NSEvent *)event;
 @end
 
 /* --- NSEvent --- */
@@ -326,6 +342,9 @@ KAK_EXPORT
   charactersIgnoringModifiers:(NSString *)ukeys
                     isARepeat:(BOOL)flag
                       keyCode:(unsigned short)code;
++ (id)addGlobalMonitorForEventsMatchingMask:(NSEventMask)mask handler:(void (^)(NSEvent *event))block;
++ (id)addLocalMonitorForEventsMatchingMask:(NSEventMask)mask handler:(NSEvent *(^)(NSEvent *event))block;
++ (void)removeMonitor:(id)eventMonitor;
 @end
 
 /* --- NSColor --- */
@@ -345,6 +364,7 @@ KAK_EXPORT
 + (NSColor *)colorWithWhite:(CGFloat)white alpha:(CGFloat)alpha;
 + (NSColor *)colorWithCalibratedWhite:(CGFloat)white alpha:(CGFloat)alpha;
 + (NSColor *)colorWithCGColor:(CGColorRef)cgColor;
++ (NSColor *)colorWithName:(NSString *)colorName dynamicProvider:(NSColor *(^)(NSAppearance *appearance))dynamicProvider;
 + (NSColor *)whiteColor;
 + (NSColor *)blackColor;
 + (NSColor *)clearColor;
@@ -437,6 +457,8 @@ KAK_EXPORT
 
 /* --- NSFont --- */
 
+@class UIFontDescriptor;
+
 KAK_EXPORT
 @interface NSFont : NSObject <NSCopying, NSCoding>
 @property (nonatomic, readonly, copy) NSString *fontName;
@@ -447,13 +469,102 @@ KAK_EXPORT
 @property (nonatomic, readonly) CGFloat leading;
 @property (nonatomic, readonly) CGFloat capHeight;
 @property (nonatomic, readonly) CGFloat xHeight;
+@property (nonatomic, readonly) UIFontDescriptor *fontDescriptor;
 
 + (NSFont *)systemFontOfSize:(CGFloat)fontSize;
 + (NSFont *)systemFontOfSize:(CGFloat)fontSize weight:(NSFontWeight)weight;
 + (NSFont *)boldSystemFontOfSize:(CGFloat)fontSize;
 + (NSFont *)monospacedSystemFontOfSize:(CGFloat)fontSize weight:(NSFontWeight)weight;
++ (NSFont *)monospacedDigitSystemFontOfSize:(CGFloat)fontSize weight:(NSFontWeight)weight;
 + (NSFont *)fontWithName:(NSString *)fontName size:(CGFloat)fontSize;
++ (NSFont *)fontWithDescriptor:(UIFontDescriptor *)descriptor size:(CGFloat)fontSize;
 - (CTFontRef)kidoCTFontRef;
+@end
+
+/* --- NSImage & NSImageSymbolConfiguration --- */
+
+typedef NS_ENUM(NSInteger, NSImageSymbolScale) {
+    NSImageSymbolScaleSmall  = 1,
+    NSImageSymbolScaleMedium = 2,
+    NSImageSymbolScaleLarge  = 3,
+};
+
+typedef NS_ENUM(NSUInteger, NSCompositingOperation) {
+    NSCompositingOperationClear           = 0,
+    NSCompositingOperationCopy            = 1,
+    NSCompositingOperationSourceOver      = 2,
+    NSCompositingOperationSourceIn        = 3,
+    NSCompositingOperationSourceOut       = 4,
+    NSCompositingOperationSourceAtop      = 5,
+    NSCompositingOperationDestinationOver = 6,
+    NSCompositingOperationDestinationIn   = 7,
+    NSCompositingOperationDestinationOut  = 8,
+    NSCompositingOperationDestinationAtop = 9,
+    NSCompositingOperationXOR             = 10,
+    NSCompositingOperationPlusDarker      = 11,
+    NSCompositingOperationPlusLighter     = 13,
+};
+
+KAK_EXPORT
+@interface NSImageSymbolConfiguration : NSObject <NSCopying, NSCoding>
+@property (nonatomic, readonly) CGFloat pointSize;
+@property (nonatomic, readonly) NSFontWeight weight;
+@property (nonatomic, readonly) NSImageSymbolScale scale;
++ (instancetype)configurationWithPointSize:(CGFloat)pointSize weight:(NSFontWeight)weight;
++ (instancetype)configurationWithPointSize:(CGFloat)pointSize
+                                    weight:(NSFontWeight)weight
+                                     scale:(NSImageSymbolScale)scale;
++ (instancetype)configurationWithScale:(NSImageSymbolScale)scale;
++ (instancetype)configurationWithTextStyle:(NSString *)style;
++ (instancetype)configurationWithHierarchicalColor:(NSColor *)hierarchicalColor;
++ (instancetype)configurationWithPaletteColors:(NSArray *)paletteColors;
+- (instancetype)configurationByApplyingConfiguration:(NSImageSymbolConfiguration *)configuration;
+@end
+
+KAK_EXPORT
+@interface NSImage : NSObject <NSCopying, NSCoding>
+@property (nonatomic) NSSize size;
+@property (nonatomic, getter=isTemplate) BOOL template;
+@property (nonatomic, copy) NSString *accessibilityDescription;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, readonly, retain) NSImageSymbolConfiguration *symbolConfiguration;
++ (NSImage *)imageNamed:(NSString *)name;
++ (instancetype)imageWithSystemSymbolName:(NSString *)symbolName
+                 accessibilityDescription:(NSString *)description;
++ (instancetype)imageWithSize:(NSSize)size
+                      flipped:(BOOL)drawingHandlerShouldBeCalledWithFlippedContext
+               drawingHandler:(BOOL (^)(NSRect dstRect))drawingHandler;
+- (instancetype)initWithSize:(NSSize)size;
+- (instancetype)initWithData:(NSData *)data;
+- (instancetype)initWithContentsOfFile:(NSString *)fileName;
+- (instancetype)initWithCGImage:(CGImageRef)cgImage size:(NSSize)size;
+- (NSImage *)imageWithSymbolConfiguration:(NSImageSymbolConfiguration *)configuration;
+- (CGImageRef)CGImageForProposedRect:(NSRect *)proposedDestRect
+                             context:(NSGraphicsContext *)referenceContext
+                               hints:(NSDictionary *)hints;
+- (void)lockFocus;
+- (void)lockFocusFlipped:(BOOL)flipped;
+- (void)unlockFocus;
+- (void)drawInRect:(NSRect)rect;
+- (void)drawInRect:(NSRect)dstSpacePortionRect
+          fromRect:(NSRect)srcSpacePortionRect
+         operation:(NSCompositingOperation)op
+          fraction:(CGFloat)delta;
+- (void)drawInRect:(NSRect)dstSpacePortionRect
+          fromRect:(NSRect)srcSpacePortionRect
+         operation:(NSCompositingOperation)op
+          fraction:(CGFloat)delta
+    respectFlipped:(BOOL)respectContextIsFlipped
+             hints:(NSDictionary *)hints;
+- (void)drawAtPoint:(NSPoint)point
+           fromRect:(NSRect)fromRect
+          operation:(NSCompositingOperation)op
+           fraction:(CGFloat)delta;
+@end
+
+@interface NSString (KidoAppKitDrawing)
+- (NSSize)sizeWithAttributes:(NSDictionary *)attrs;
+- (void)drawInRect:(NSRect)rect withAttributes:(NSDictionary *)attrs;
 @end
 
 /* --- NSAppearance --- */
@@ -612,6 +723,45 @@ KAK_EXPORT
 
 KAK_EXPORT @interface NSTableHeaderCell : NSTextFieldCell @end
 
+/* --- NSTrackingArea --- */
+
+typedef NS_OPTIONS(NSUInteger, NSTrackingAreaOptions) {
+    NSTrackingMouseEnteredAndExited     = 0x01,
+    NSTrackingMouseMoved                = 0x02,
+    NSTrackingCursorUpdate              = 0x04,
+    NSTrackingActiveWhenFirstResponder  = 0x10,
+    NSTrackingActiveInKeyWindow         = 0x20,
+    NSTrackingActiveInActiveApp         = 0x40,
+    NSTrackingActiveAlways              = 0x80,
+    NSTrackingAssumeInside              = 0x100,
+    NSTrackingInVisibleRect             = 0x200,
+    NSTrackingEnabledDuringMouseDrag    = 0x400,
+};
+
+KAK_EXPORT
+@interface NSTrackingArea : NSObject <NSCopying, NSCoding>
+@property (nonatomic, readonly) NSRect rect;
+@property (nonatomic, readonly) NSTrackingAreaOptions options;
+@property (nonatomic, readonly, assign) id owner;
+@property (nonatomic, readonly, copy) NSDictionary *userInfo;
+- (instancetype)initWithRect:(NSRect)rect
+                     options:(NSTrackingAreaOptions)options
+                       owner:(id)owner
+                    userInfo:(NSDictionary *)userInfo;
+@end
+
+typedef NS_ENUM(NSUInteger, NSFocusRingType) {
+    NSFocusRingTypeDefault  = 0,
+    NSFocusRingTypeNone     = 1,
+    NSFocusRingTypeExterior = 2,
+};
+
+typedef NS_ENUM(NSInteger, NSWindowOrderingMode) {
+    NSWindowAbove =  1,
+    NSWindowBelow = -1,
+    NSWindowOut   =  0,
+};
+
 /* --- NSView --- */
 
 KAK_EXPORT
@@ -633,15 +783,30 @@ KAK_EXPORT
 @property (nonatomic) NSAutoresizingMaskOptions autoresizingMask;
 @property (nonatomic) BOOL translatesAutoresizingMaskIntoConstraints;
 @property (nonatomic, readonly, copy) NSArray *constraints;
+@property (nonatomic, readonly, copy) NSArray *trackingAreas;
+@property (nonatomic, readonly) NSSize intrinsicContentSize;
+@property (nonatomic, readonly) NSAppearance *effectiveAppearance;
+@property (nonatomic) NSFocusRingType focusRingType;
+@property (nonatomic, copy) NSString *accessibilityLabel;
+@property (nonatomic, copy) NSAccessibilityRole accessibilityRole;
+@property (nonatomic, retain) id accessibilityValue;
+@property (nonatomic, readonly) BOOL mouseDownCanMoveWindow;
 
 - (instancetype)initWithFrame:(NSRect)frameRect;
 - (void)setFrameOrigin:(NSPoint)newOrigin;
 - (void)setFrameSize:(NSSize)newSize;
+- (void)setBoundsSize:(NSSize)newSize;
 - (void)addSubview:(NSView *)view;
 - (void)removeFromSuperview;
 - (void)addConstraint:(NSLayoutConstraint *)constraint;
 - (void)addConstraints:(NSArray *)constraints;
 - (void)removeConstraint:(NSLayoutConstraint *)constraint;
+- (void)addTrackingArea:(NSTrackingArea *)trackingArea;
+- (void)removeTrackingArea:(NSTrackingArea *)trackingArea;
+- (void)updateTrackingAreas;
+- (void)invalidateIntrinsicContentSize;
+- (void)viewDidChangeEffectiveAppearance;
+- (BOOL)acceptsFirstMouse:(NSEvent *)event;
 - (void)layout;
 - (void)layoutSubtreeIfNeeded;
 - (CALayer *)makeBackingLayer;
@@ -670,6 +835,7 @@ KAK_EXPORT
 @property (nonatomic) float floatValue;
 @property (nonatomic, retain) NSFont *font;
 @property (nonatomic) NSTextAlignment alignment;
+@property (nonatomic) NSUInteger lineBreakMode;
 @property (nonatomic, retain) NSCell *cell;
 - (BOOL)sendAction:(SEL)action to:(id)target;
 - (void)performClick:(id)sender;
@@ -680,6 +846,8 @@ KAK_EXPORT
 KAK_EXPORT
 @interface NSButton : NSControl
 @property (nonatomic, copy) NSString *title;
+@property (nonatomic, retain) NSImage *image;
+@property (nonatomic, getter=isBordered) BOOL bordered;
 @property (nonatomic) NSBezelStyle bezelStyle;
 @property (nonatomic) NSButtonType buttonType;
 @property (nonatomic) NSControlStateValue state;
@@ -938,6 +1106,7 @@ KAK_EXPORT
 @optional
 - (void)windowDidResize:(NSNotification *)notification;
 - (void)windowDidBecomeKey:(NSNotification *)notification;
+- (void)windowDidMove:(NSNotification *)notification;
 - (void)windowWillClose:(NSNotification *)notification;
 - (BOOL)windowShouldClose:(NSWindow *)sender;
 @end
@@ -963,9 +1132,18 @@ KAK_EXPORT
 @property (nonatomic, readonly, assign) NSResponder *firstResponder;
 @property (nonatomic, readonly, getter=isKeyWindow) BOOL keyWindow;
 @property (nonatomic, readonly, getter=isMainWindow) BOOL mainWindow;
+@property (nonatomic, readonly) BOOL canBecomeKeyWindow;
+@property (nonatomic, readonly) BOOL canBecomeMainWindow;
 @property (nonatomic, readonly, getter=isVisible) BOOL visible;
 @property (nonatomic, readonly) NSInteger windowNumber;
 @property (nonatomic, retain) NSAppearance *appearance;
+@property (nonatomic, readonly) NSAppearance *effectiveAppearance;
+@property (nonatomic) NSSize contentAspectRatio;
+@property (nonatomic) NSSize contentMinSize;
+@property (nonatomic) NSSize contentMaxSize;
+@property (nonatomic) NSSize minSize;
+@property (nonatomic, getter=isReleasedWhenClosed) BOOL releasedWhenClosed;
+@property (nonatomic, readonly, assign) NSWindow *parentWindow;
 
 - (instancetype)initWithContentRect:(NSRect)contentRect
                           styleMask:(NSWindowStyleMask)style
@@ -973,21 +1151,33 @@ KAK_EXPORT
                               defer:(BOOL)flag;
 - (NSRect)contentRectForFrameRect:(NSRect)frameRect;
 - (NSRect)frameRectForContentRect:(NSRect)contentRect;
+- (NSRect)convertRectToScreen:(NSRect)rect;
 - (void)setFrame:(NSRect)frameRect display:(BOOL)flag;
 - (void)setFrameOrigin:(NSPoint)point;
 - (void)setFrameSize:(NSSize)size;
 - (void)setContentSize:(NSSize)size;
 - (void)center;
+- (void)makeKeyWindow;
 - (void)makeKeyAndOrderFront:(id)sender;
 - (void)orderFront:(id)sender;
 - (void)orderFrontRegardless;
 - (void)orderOut:(id)sender;
 - (void)close;
+- (void)addChildWindow:(NSWindow *)childWin ordered:(NSWindowOrderingMode)place;
+- (void)removeChildWindow:(NSWindow *)childWin;
 - (BOOL)makeFirstResponder:(NSResponder *)responder;
 - (void)sendEvent:(NSEvent *)event;
 - (void)display;
 - (void)displayIfNeeded;
 - (void)update;
+@end
+
+KAK_EXPORT
+@interface NSPanel : NSWindow
+@property (nonatomic, getter=isFloatingPanel) BOOL floatingPanel;
+@property (nonatomic) BOOL becomesKeyOnlyIfNeeded;
+@property (nonatomic) BOOL worksWhenModal;
+@property (nonatomic) BOOL hidesOnDeactivate;
 @end
 
 /* --- NSApplication --- */
@@ -1010,10 +1200,13 @@ KAK_EXPORT
 @property (nonatomic, readonly, getter=isRunning) BOOL running;
 @property (nonatomic, readonly, getter=isActive) BOOL active;
 @property (nonatomic, retain) NSAppearance *appearance;
+@property (nonatomic, readonly) NSAppearance *effectiveAppearance;
+@property (nonatomic, retain) NSImage *applicationIconImage;
 
 + (NSApplication *)sharedApplication;
 - (BOOL)setActivationPolicy:(NSApplicationActivationPolicy)activationPolicy;
 - (NSApplicationActivationPolicy)activationPolicy;
+- (void)activate;
 - (void)activateIgnoringOtherApps:(BOOL)flag;
 - (void)finishLaunching;
 - (void)run;

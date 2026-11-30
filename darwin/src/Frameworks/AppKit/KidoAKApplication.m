@@ -35,6 +35,7 @@ static void kak_on_signal(int sig)
     __unsafe_unretained NSWindow *_keyWindow;
     __unsafe_unretained NSWindow *_mainWindow;
     NSAppearance *_appearance;
+    NSImage *_applicationIconImage;
     NSApplicationActivationPolicy _activationPolicy;
     BOOL _running;
     BOOL _active;
@@ -80,7 +81,28 @@ static void kak_on_signal(int sig)
     KAK_RELEASE(_windowRefs);
     KAK_RELEASE(_eventQueue);
     KAK_RELEASE(_appearance);
+    KAK_RELEASE(_applicationIconImage);
     KAK_SUPER_DEALLOC();
+}
+
+- (NSAppearance *)effectiveAppearance
+{
+    return _appearance ?: [NSAppearance currentAppearance];
+}
+
+- (NSImage *)applicationIconImage
+{
+    if (!_applicationIconImage)
+        _applicationIconImage = [[NSImage alloc] initWithSize:NSMakeSize(64.0, 64.0)];
+    return _applicationIconImage;
+}
+
+- (void)setApplicationIconImage:(NSImage *)image
+{
+    if (_applicationIconImage != image) {
+        KAK_RELEASE(_applicationIconImage);
+        _applicationIconImage = KAK_RETAIN(image);
+    }
 }
 
 - (BOOL)setActivationPolicy:(NSApplicationActivationPolicy)policy
@@ -90,6 +112,11 @@ static void kak_on_signal(int sig)
 }
 
 - (NSApplicationActivationPolicy)activationPolicy { return _activationPolicy; }
+
+- (void)activate
+{
+    [self activateIgnoringOtherApps:YES];
+}
 
 - (void)activateIgnoringOtherApps:(BOOL)flag
 {

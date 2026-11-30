@@ -100,6 +100,13 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     NSColor *_backgroundColor;
     __unsafe_unretained NSResponder *_firstResponder;
     NSAppearance *_appearance;
+    NSSize _contentAspectRatio;
+    NSSize _contentMinSize;
+    NSSize _contentMaxSize;
+    NSSize _minSize;
+    BOOL _releasedWhenClosed;
+    __unsafe_unretained NSWindow *_parentWindow;
+    NSMutableArray *_childWindows;
     BOOL _opaque;
     BOOL _hasShadow;
     BOOL _movableByWindowBackground;
@@ -158,6 +165,12 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
 @synthesize mainWindow = _mainWindow;
 @synthesize visible = _visible;
 @synthesize appearance = _appearance;
+@synthesize contentAspectRatio = _contentAspectRatio;
+@synthesize contentMinSize = _contentMinSize;
+@synthesize contentMaxSize = _contentMaxSize;
+@synthesize minSize = _minSize;
+@synthesize releasedWhenClosed = _releasedWhenClosed;
+@synthesize parentWindow = _parentWindow;
 @synthesize titlebarAppearsTransparent = _titlebarAppearsTransparent;
 @synthesize ignoresMouseEvents = _ignoresMouseEvents;
 @synthesize collectionBehavior = _collectionBehavior;
@@ -199,6 +212,8 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         _needsRedrawUI = YES;
         _liveSemIDs = [[NSMutableSet alloc] init];
         _semToView = [[NSMutableDictionary alloc] init];
+        _childWindows = [[NSMutableArray alloc] init];
+        _releasedWhenClosed = YES;
 
         if (!isfinite((double)contentRect.size.width) || contentRect.size.width < 1.0)
             contentRect.size.width = 480.0;
@@ -318,6 +333,11 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     KAK_RELEASE(_mtlQueue);
     KAK_RELEASE(_mtlDevice);
     KAK_RELEASE(_suiseiDoc);
+    for (NSWindow *cw in _childWindows) {
+        if (cw->_parentWindow == self)
+            cw->_parentWindow = nil;
+    }
+    KAK_RELEASE(_childWindows);
     KAK_RELEASE(_liveSemIDs);
     KAK_RELEASE(_semToView);
     KAK_SUPER_DEALLOC();
@@ -688,9 +708,21 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
 - (CGSWindowID)kidoCGSWindowID { return _cgsWinID; }
 - (uint32_t)kidoYozoraWindowID { return KidoSkyLightGetYozoraWindowID(_cid, _cgsWinID); }
 - (SuiseiDocument *)kidoSuiseiDocument { return _suiseiDoc; }
+- (BOOL)canBecomeKeyWindow { return ((_styleMask & (NSWindowStyleMaskTitled | NSWindowStyleMaskResizable)) != 0); }
+- (BOOL)canBecomeMainWindow { return ((_styleMask & (NSWindowStyleMaskTitled | NSWindowStyleMaskResizable)) != 0); }
+- (NSAppearance *)effectiveAppearance { return _appearance ?: [NSApp effectiveAppearance]; }
+
+- (NSRect)convertRectToScreen:(NSRect)rect
+{
+    return NSMakeRect(_frame.origin.x + rect.origin.x,
+                      _frame.origin.y + rect.origin.y,
+                      rect.size.width,
+                      rect.size.height);
+}
 
 - (void)setFrame:(NSRect)frameRect display:(BOOL)flag
 {
+    NSRect oldFrame = _frame;
     _frame = frameRect;
     NSRect cr = [self contentRectForFrameRect:_frame];
     if (_contentView)
@@ -710,10 +742,22 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     if (flag)
         [self display];
 
-    NSNotification *n = [NSNotification notificationWithName:NSWindowDidResizeNotification object:self];
-    if (_delegate && [_delegate respondsToSelector:@selector(windowDidResize:)])
-        [_delegate windowDidResize:n];
-    [[NSNotificationCenter defaultCenter] postNotification:n];
+    BOOL moved = fabs((double)(oldFrame.origin.x - _frame.origin.x)) > 1e-3 ||
+                 fabs((double)(oldFrame.origin.y - _frame.origin.y)) > 1e-3;
+    BOOL resized = fabs((double)(oldFrame.size.width - _frame.size.width)) > 1e-3 ||
+                   fabs((double)(oldFrame.size.height - _frame.size.height)) > 1e-3;
+    if (moved) {
+        NSNotification *mn = [NSNotification notificationWithName:NSWindowDidMoveNotification object:self];
+        if (_delegate && [_delegate respondsToSelector:@selector(windowDidMove:)])
+            [_delegate windowDidMove:mn];
+        [[NSNotificationCenter defaultCenter] postNotification:mn];
+    }
+    if (resized || !moved) {
+        NSNotification *n = [NSNotification notificationWithName:NSWindowDidResizeNotification object:self];
+        if (_delegate && [_delegate respondsToSelector:@selector(windowDidResize:)])
+            [_delegate windowDidResize:n];
+        [[NSNotificationCenter defaultCenter] postNotification:n];
+    }
     [self kidoPublishSemanticTree];
 }
 
@@ -763,11 +807,37 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     [self orderFront:nil];
 }
 
+- (void)makeKeyWindow
+{
+    if (_yozoraRole != YZ_WIN_STATUS_ITEM)
+        [NSApp kidoSetKeyWindow:self];
+}
+
 - (void)makeKeyAndOrderFront:(id)sender
 {
     [self orderFront:sender];
     if (_yozoraRole != YZ_WIN_STATUS_ITEM)
         [NSApp kidoSetKeyWindow:self];
+}
+
+- (void)addChildWindow:(NSWindow *)childWin ordered:(NSWindowOrderingMode)place
+{
+    if (!childWin || childWin == self) return;
+    if (childWin->_parentWindow && childWin->_parentWindow != self)
+        [childWin->_parentWindow removeChildWindow:childWin];
+    if (![_childWindows containsObject:childWin])
+        [_childWindows addObject:childWin];
+    childWin->_parentWindow = self;
+    if (_visible && place != NSWindowOut)
+        [childWin orderFront:nil];
+}
+
+- (void)removeChildWindow:(NSWindow *)childWin
+{
+    if (!childWin) return;
+    if (childWin->_parentWindow == self)
+        childWin->_parentWindow = nil;
+    [_childWindows removeObject:childWin];
 }
 
 - (void)orderOut:(id)sender
@@ -790,6 +860,8 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         [_delegate windowWillClose:n];
     [[NSNotificationCenter defaultCenter] postNotification:n];
     [self orderOut:nil];
+    if (_parentWindow)
+        [_parentWindow removeChildWindow:self];
     [NSApp kidoUnregisterWindow:self];
 }
 
@@ -1139,6 +1211,7 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
 
 - (void)kidoHandleYozoraWindowConfig:(yz_win_config_t)cfg
 {
+    NSRect oldFrame = _frame;
     CGRect disp = CGDisplayBounds(CGMainDisplayID());
     CGFloat akY = disp.size.height - ((CGFloat)cfg.logical_bounds.y + (CGFloat)cfg.logical_bounds.h);
     _frame = NSMakeRect((CGFloat)cfg.logical_bounds.x, akY,
@@ -1147,6 +1220,20 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
     if (_contentView)
         _contentView.frame = NSMakeRect(0.0, 0.0, cr.size.width, cr.size.height);
     [self rebuildBackingForContentSize:cr.size];
+    if (fabs((double)(oldFrame.origin.x - _frame.origin.x)) > 1e-3 ||
+        fabs((double)(oldFrame.origin.y - _frame.origin.y)) > 1e-3) {
+        NSNotification *mn = [NSNotification notificationWithName:NSWindowDidMoveNotification object:self];
+        if (_delegate && [_delegate respondsToSelector:@selector(windowDidMove:)])
+            [_delegate windowDidMove:mn];
+        [[NSNotificationCenter defaultCenter] postNotification:mn];
+    }
+    if (fabs((double)(oldFrame.size.width - _frame.size.width)) > 1e-3 ||
+        fabs((double)(oldFrame.size.height - _frame.size.height)) > 1e-3) {
+        NSNotification *rn = [NSNotification notificationWithName:NSWindowDidResizeNotification object:self];
+        if (_delegate && [_delegate respondsToSelector:@selector(windowDidResize:)])
+            [_delegate windowDidResize:rn];
+        [[NSNotificationCenter defaultCenter] postNotification:rn];
+    }
 }
 
 /* --- Automatic Hub-and-Spoke Suisei Semantic IR Projection (Zero App Code!) --- */
@@ -1381,6 +1468,52 @@ static uint32_t kak_style_to_yozora(NSWindowStyleMask mask)
         res.current_rev = _lastPushedRev ? _lastPushedRev : (_suiseiDoc ? _suiseiDoc.rev : 0ULL);
         [cli replySemanticResult:res];
     }
+}
+
+@end
+
+/* --- NSPanel --- */
+
+@implementation NSPanel {
+    BOOL _floatingPanel;
+    BOOL _becomesKeyOnlyIfNeeded;
+    BOOL _worksWhenModal;
+    BOOL _hidesOnDeactivate;
+}
+
+@synthesize becomesKeyOnlyIfNeeded = _becomesKeyOnlyIfNeeded;
+@synthesize worksWhenModal = _worksWhenModal;
+@synthesize hidesOnDeactivate = _hidesOnDeactivate;
+
+- (instancetype)initWithContentRect:(NSRect)contentRect
+                          styleMask:(NSWindowStyleMask)style
+                            backing:(NSBackingStoreType)backingStoreType
+                              defer:(BOOL)flag
+{
+    self = [super initWithContentRect:contentRect
+                            styleMask:style
+                              backing:backingStoreType
+                                defer:flag];
+    if (self) {
+        _floatingPanel = ((style & (NSWindowStyleMaskUtilityWindow |
+                                    NSWindowStyleMaskNonactivatingPanel |
+                                    NSWindowStyleMaskHUDWindow)) != 0);
+        if (_floatingPanel)
+            self.level = NSFloatingWindowLevel;
+        _hidesOnDeactivate = YES;
+    }
+    return self;
+}
+
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return NO; }
+
+- (BOOL)isFloatingPanel { return _floatingPanel; }
+
+- (void)setFloatingPanel:(BOOL)floatingPanel
+{
+    _floatingPanel = floatingPanel;
+    self.level = floatingPanel ? NSFloatingWindowLevel : NSNormalWindowLevel;
 }
 
 @end

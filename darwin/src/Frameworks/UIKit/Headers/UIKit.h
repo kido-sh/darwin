@@ -1407,6 +1407,16 @@ UIKIT_EXPORT
 @end
 
 UIKIT_EXPORT
+@interface UISceneConnectionOptions : NSObject
+@property (nonatomic, readonly, copy) NSSet *URLContexts;
+@property (nonatomic, readonly, copy) NSSet *userActivities;
+@property (nonatomic, readonly, copy, nullable) NSString *sourceApplication;
+@property (nonatomic, readonly, copy, nullable) NSString *handoffUserActivityType;
+@property (nonatomic, readonly, retain, nullable) id shortcutItem;
+@property (nonatomic, readonly, retain, nullable) id notificationResponse;
+@end
+
+UIKIT_EXPORT
 @interface UISceneConfiguration : NSObject <NSCopying>
 + (instancetype)configurationWithName:(nullable NSString *)name sessionRole:(UISceneSessionRole)sessionRole;
 - (instancetype)initWithName:(nullable NSString *)name sessionRole:(UISceneSessionRole)sessionRole;

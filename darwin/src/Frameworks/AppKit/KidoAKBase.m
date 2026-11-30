@@ -21,12 +21,22 @@ NSString *const NSAppearanceNameAqua = @"NSAppearanceNameAqua";
 NSString *const NSAppearanceNameDarkAqua = @"NSAppearanceNameDarkAqua";
 NSString *const NSApplicationWillFinishLaunchingNotification = @"NSApplicationWillFinishLaunchingNotification";
 NSString *const NSApplicationDidFinishLaunchingNotification = @"NSApplicationDidFinishLaunchingNotification";
+NSString *const NSApplicationDidBecomeActiveNotification = @"NSApplicationDidBecomeActiveNotification";
+NSString *const NSApplicationDidResignActiveNotification = @"NSApplicationDidResignActiveNotification";
 NSString *const NSApplicationWillTerminateNotification = @"NSApplicationWillTerminateNotification";
 NSString *const NSWindowWillCloseNotification = @"NSWindowWillCloseNotification";
 NSString *const NSWindowDidBecomeKeyNotification = @"NSWindowDidBecomeKeyNotification";
 NSString *const NSWindowDidResizeNotification = @"NSWindowDidResizeNotification";
+NSString *const NSWindowDidMoveNotification = @"NSWindowDidMoveNotification";
 NSString *const NSControlTextDidChangeNotification = @"NSControlTextDidChangeNotification";
 NSString *const NSTableViewSelectionDidChangeNotification = @"NSTableViewSelectionDidChangeNotification";
+
+NSAccessibilityRole const NSAccessibilityPopUpButtonRole = @"AXPopUpButton";
+
+NSFontDescriptorSystemDesign const NSFontDescriptorSystemDesignDefault    = @"NSCTFontUIFontDesignDefault";
+NSFontDescriptorSystemDesign const NSFontDescriptorSystemDesignRounded    = @"NSCTFontUIFontDesignRounded";
+NSFontDescriptorSystemDesign const NSFontDescriptorSystemDesignSerif      = @"NSCTFontUIFontDesignSerif";
+NSFontDescriptorSystemDesign const NSFontDescriptorSystemDesignMonospaced = @"NSCTFontUIFontDesignMonospaced";
 
 const NSFontWeight NSFontWeightUltraLight = -0.80;
 const NSFontWeight NSFontWeightThin       = -0.60;
@@ -65,10 +75,13 @@ const NSFontWeight NSFontWeightBlack      =  0.62;
 - (void)rightMouseDown:(NSEvent *)event { if (_nextResponder) [_nextResponder rightMouseDown:event]; }
 - (void)rightMouseUp:(NSEvent *)event { if (_nextResponder) [_nextResponder rightMouseUp:event]; }
 - (void)mouseMoved:(NSEvent *)event { if (_nextResponder) [_nextResponder mouseMoved:event]; }
+- (void)mouseEntered:(NSEvent *)event { if (_nextResponder) [_nextResponder mouseEntered:event]; }
+- (void)mouseExited:(NSEvent *)event { if (_nextResponder) [_nextResponder mouseExited:event]; }
 - (void)scrollWheel:(NSEvent *)event { if (_nextResponder) [_nextResponder scrollWheel:event]; }
 - (void)keyDown:(NSEvent *)event { if (_nextResponder) [_nextResponder keyDown:event]; }
 - (void)keyUp:(NSEvent *)event { if (_nextResponder) [_nextResponder keyUp:event]; }
 - (void)flagsChanged:(NSEvent *)event { if (_nextResponder) [_nextResponder flagsChanged:event]; }
+- (BOOL)performKeyEquivalent:(NSEvent *)event { return _nextResponder ? [_nextResponder performKeyEquivalent:event] : NO; }
 
 @end
 
@@ -218,6 +231,23 @@ static NSString *kak_ascii_for_keycode(uint16_t code, BOOL shift)
     e->_charactersIgnoringModifiers = [ukeys copy];
     e->_keyCode = code;
     return KAK_AUTORELEASE(e);
+}
+
++ (id)addGlobalMonitorForEventsMatchingMask:(NSEventMask)mask handler:(void (^)(NSEvent *event))block
+{
+    (void)mask; (void)block;
+    return KAK_AUTORELEASE([[NSObject alloc] init]);
+}
+
++ (id)addLocalMonitorForEventsMatchingMask:(NSEventMask)mask handler:(NSEvent *(^)(NSEvent *event))block
+{
+    (void)mask; (void)block;
+    return KAK_AUTORELEASE([[NSObject alloc] init]);
+}
+
++ (void)removeMonitor:(id)eventMonitor
+{
+    (void)eventMonitor;
 }
 
 + (NSEvent *)kidoEventFromYozora:(yz_input_ev_t)ev window:(NSWindow *)win
@@ -500,6 +530,17 @@ static BOOL kak_parse_color_bytes(const uint8_t *bytes, NSUInteger len, double o
     return [self colorWithRed:c[0] green:(n > 1 ? c[1] : 0) blue:(n > 2 ? c[2] : 0) alpha:(n > 3 ? c[3] : 1)];
 }
 
++ (NSColor *)colorWithName:(NSString *)colorName dynamicProvider:(NSColor *(^)(NSAppearance *appearance))dynamicProvider
+{
+    (void)colorName;
+    if (dynamicProvider) {
+        NSColor *c = dynamicProvider([NSAppearance currentAppearance]);
+        if ([c isKindOfClass:[NSColor class]])
+            return c;
+    }
+    return [self labelColor];
+}
+
 + (NSColor *)whiteColor { return [self colorWithRed:1.0 green:1.0 blue:1.0 alpha:1.0]; }
 + (NSColor *)blackColor { return [self colorWithRed:0.0 green:0.0 blue:0.0 alpha:1.0]; }
 + (NSColor *)clearColor { return [self colorWithRed:0.0 green:0.0 blue:0.0 alpha:0.0]; }
@@ -651,6 +692,11 @@ static BOOL kak_parse_color_bytes(const uint8_t *bytes, NSUInteger len, double o
     return KAK_AUTORELEASE(f);
 }
 
++ (NSFont *)monospacedDigitSystemFontOfSize:(CGFloat)fontSize weight:(NSFontWeight)weight
+{
+    return [self systemFontOfSize:fontSize weight:weight];
+}
+
 + (NSFont *)fontWithName:(NSString *)fontName size:(CGFloat)fontSize
 {
     CGFloat sz = fontSize > 0.0 ? fontSize : 13.0;
@@ -658,6 +704,29 @@ static BOOL kak_parse_color_bytes(const uint8_t *bytes, NSUInteger len, double o
     NSFont *f = [[NSFont alloc] initWithCTFont:ct];
     if (ct) CFRelease(ct);
     return KAK_AUTORELEASE(f);
+}
+
++ (NSFont *)fontWithDescriptor:(UIFontDescriptor *)descriptor size:(CGFloat)fontSize
+{
+    CTFontDescriptorRef ctDesc = descriptor ? [descriptor kidoCTFontDescriptorRef] : NULL;
+    CGAffineTransform m = (descriptor && [descriptor respondsToSelector:@selector(matrix)])
+        ? [descriptor matrix] : CGAffineTransformIdentity;
+    const CGAffineTransform *mp = CGAffineTransformIsIdentity(m) ? NULL : &m;
+    CGFloat sz = (isfinite((double)fontSize) && fontSize > 0.0) ? fontSize : 0.0;
+    CTFontRef ct = CTFontCreateWithFontDescriptor(ctDesc, sz, mp);
+    NSFont *f = [[NSFont alloc] initWithCTFont:ct];
+    if (ct) CFRelease(ct);
+    return KAK_AUTORELEASE(f);
+}
+
+- (UIFontDescriptor *)fontDescriptor
+{
+    CTFontDescriptorRef ctDesc = _ctFont ? CTFontCopyFontDescriptor(_ctFont) : NULL;
+    if (!ctDesc)
+        return [UIFontDescriptor fontDescriptorWithName:(_fontName ?: @"Inter") size:[self pointSize]];
+    UIFontDescriptor *desc = [[UIFontDescriptor alloc] initWithCTFontDescriptor:ctDesc];
+    CFRelease(ctDesc);
+    return KAK_AUTORELEASE(desc);
 }
 
 @end

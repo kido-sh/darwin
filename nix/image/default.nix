@@ -15,12 +15,14 @@ let
     curlArm64Build
     desktopFontsBuild
     expatArm64eBuild
+    gameControllerArm64Build
     harfbuzzArm64Build
     iconvArm64eBuild
     ioSurfaceArm64Build
     kernelArm64VirtBuild
     kextsArm64Build
     libSystemArm64Build
+    libobjcTrampolinesArm64Build
     libcompressionArm64Build
     libeditArm64Build
     libresslArm64eBuild
@@ -157,7 +159,7 @@ EOF
   # the minimal release plus the frameworks command-line tools link most (adb: Security; curl:
   # SystemConfiguration; anything with gettext: CoreServices), for running macOS CLIs in a VM
   baseExtraPackages = [
-    zshArm64Build iconvArm64eBuild toyboxArm64Build
+    zshArm64Build iconvArm64eBuild toyboxArm64Build libobjcTrampolinesArm64Build
     securityArm64Build systemConfigurationNoConfigdArm64 coreServicesArm64Build compatStubsArm64eBuild metalArm64Build quartzCoreArm64Build uniformTypeIdentifiersArm64Build
     libzDylibArm64Build libbz2DylibArm64eBuild liblzmaDylibArm64eBuild libutilArm64eBuild
     xcselectArm64eBuild swVersArm64Build
@@ -202,6 +204,7 @@ EOF
     skyLightArm64Build
     coreGraphicsArm64Build
     coreTextArm64Build
+    gameControllerArm64Build
     appKitArm64Build
     minatoArm64Build
     mioArm64Build

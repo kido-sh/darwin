@@ -8,6 +8,7 @@
 
 #import <Foundation/NSCoder.h>
 #import <Foundation/NSException.h>
+#import <Foundation/NSSet.h>
 #import <Foundation/NSString.h>
 #import <Foundation/NSObjCRuntime.h>
 #include <objc/runtime.h>
@@ -23,6 +24,18 @@ static void NSCoderAbstract(id self, SEL _cmd) {
 
 - (BOOL)allowsKeyedCoding {
     return NO;
+}
+
+- (BOOL)requiresSecureCoding {
+    return NO;
+}
+
+- (NSError *)error {
+    return nil;
+}
+
+- (void)failWithError:(NSError *)error {
+    (void)error;
 }
 
 - (void)encodeObject:(id)object {
@@ -89,6 +102,28 @@ static void NSCoderAbstract(id self, SEL _cmd) {
 
 - (id)decodeObjectForKey:(NSString *)key {
     NSCoderAbstract(self, _cmd);
+    return nil;
+}
+
+- (id)decodeObjectOfClass:(Class)aClass forKey:(NSString *)key {
+    id obj = [self decodeObjectForKey:key];
+    if (obj == nil)
+        return nil;
+    if (aClass == Nil || [obj isKindOfClass:aClass])
+        return obj;
+    return nil;
+}
+
+- (id)decodeObjectOfClasses:(NSSet *)classes forKey:(NSString *)key {
+    id obj = [self decodeObjectForKey:key];
+    if (obj == nil)
+        return nil;
+    if (classes == nil)
+        return obj;
+    for (Class cls in classes) {
+        if ([obj isKindOfClass:cls])
+            return obj;
+    }
     return nil;
 }
 

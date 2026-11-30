@@ -15,6 +15,7 @@
 , libressl
 , swiftRuntime
 , swiftOverlays
+, combine
 , appleSdk
 , targetTriple ? "arm64-apple-darwin20.4"
 , arch ? "arm64"
@@ -90,6 +91,7 @@ EOF
       -warnings-as-errors
       -sdk "${sdkBase}"
       -I "${swiftRuntime.dev}/lib/swift/macosx"
+      -I "${combine.dev}/lib/swift/macosx"
       -I "${swiftOverlays.dev}/lib/swift/macosx"
       -I "$TMPDIR/fn-mod"
       -I "$TMPDIR/darwin-mod"

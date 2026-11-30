@@ -14,12 +14,15 @@
 
 /* NSCoding and NSSecureCoding are declared in NSObject.h, where Apple puts them. */
 
-@class NSString, NSData;
+@class NSString, NSData, NSSet, NSError;
 
 /* Abstract: every method here raises. Concrete archivers override them. */
 @interface NSCoder : NSObject
 
 - (BOOL)allowsKeyedCoding;
+- (BOOL)requiresSecureCoding;
+- (NSError *)error;
+- (void)failWithError:(NSError *)error;
 
 - (void)encodeObject:(id)object;
 - (id)decodeObject;
@@ -39,6 +42,8 @@
 - (void)encodeBytes:(const uint8_t *)bytes length:(NSUInteger)length forKey:(NSString *)key;
 
 - (id)decodeObjectForKey:(NSString *)key;
+- (id)decodeObjectOfClass:(Class)aClass forKey:(NSString *)key;
+- (id)decodeObjectOfClasses:(NSSet *)classes forKey:(NSString *)key;
 - (BOOL)decodeBoolForKey:(NSString *)key;
 - (int)decodeIntForKey:(NSString *)key;
 - (int32_t)decodeInt32ForKey:(NSString *)key;

@@ -35,6 +35,8 @@ let
     "___NSArray0__" "___NSDictionary0__" "_NSDefaultRunLoopMode" "_NSRunLoopCommonModes"
     "_NSInternalInconsistencyException" "_NSInvalidArgumentException" "_NSRangeException"
     "_NSSystemTimeZoneDidChangeNotification" "___CFConstantStringClassReference"
+    "_NSLocaleIdentifier" "_NSLocaleLanguageCode" "_NSLocaleCountryCode"
+    "_NSLocaleDecimalSeparator" "_NSLocaleGroupingSeparator"
   ];
   reexportList = lib.concatStringsSep "\n" (nsReexportSymbols
     ++ map (c: "_OBJC_CLASS_$_" + c) nsReexportClasses

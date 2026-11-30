@@ -355,6 +355,35 @@ func runKVOTests() {
   precondition(events[3].2 == false && events[3].0 == 1 && events[3].1 == 2)
 }
 
+@objcMembers
+final class FakeCoder: NSCoder {
+  var store: [String: AnyObject] = [:]
+  override func decodeObject(of aClass: AnyClass, forKey key: NSString) -> Any? {
+    guard let v = store[String._unconditionallyBridgeFromObjectiveC(key)] else { return nil }
+    return v.isKind(of: aClass) ? v : nil
+  }
+}
+
+final class CodableBox: NSObject, NSCoding {
+  let tag: Int
+  init(tag: Int) { self.tag = tag }
+  required init?(coder: NSCoder) {
+    self.tag = 0
+  }
+}
+
+func runNSCoderOverlayTests() {
+  let coder = FakeCoder()
+  coder.store["root"] = CodableBox(tag: 42)
+  coder.store["wrong"] = NSObject()
+  let ok: CodableBox? = coder.decodeObject(of: CodableBox.self, forKey: "root")
+  precondition(ok?.tag == 42, "NSCoder.decodeObject(of:forKey:) must return matching type")
+  let bad: CodableBox? = coder.decodeObject(of: CodableBox.self, forKey: "wrong")
+  precondition(bad == nil, "NSCoder.decodeObject(of:forKey:) must reject mismatched type")
+  let miss: CodableBox? = coder.decodeObject(of: CodableBox.self, forKey: "missing")
+  precondition(miss == nil, "NSCoder.decodeObject(of:forKey:) must return nil on missing key")
+}
+
 @main
 enum KidoOverlaysRealMain {
   static func main() throws {
@@ -362,6 +391,7 @@ enum KidoOverlaysRealMain {
     runDataTests()
     runFoundationOverlayTests()
     runKVOTests()
+    runNSCoderOverlayTests()
     print("t_overlays_real (clean-room Foundation): PASS")
   }
 }

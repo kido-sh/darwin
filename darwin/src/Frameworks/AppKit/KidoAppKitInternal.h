@@ -53,6 +53,10 @@ BOOL KidoAKParseNibPointString(NSString *str, NSPoint *outPoint);
 + (NSEvent *)kidoEventFromYozora:(yz_input_ev_t)ev window:(NSWindow *)win;
 @end
 
+@interface UIFontDescriptor (KidoInternal)
+- (instancetype)initWithCTFontDescriptor:(CTFontDescriptorRef)ctDesc;
+@end
+
 @interface NSView (KidoInternal)
 - (void)kidoSetSuperview:(NSView *)sv;
 - (void)kidoSetWindow:(NSWindow *)win;

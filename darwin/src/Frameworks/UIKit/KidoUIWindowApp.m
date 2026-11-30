@@ -163,6 +163,59 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
 }
 @end
 
+@implementation UISceneConnectionOptions {
+    NSSet *_URLContexts;
+    NSSet *_userActivities;
+    NSString *_sourceApplication;
+    NSString *_handoffUserActivityType;
+    id _shortcutItem;
+    id _notificationResponse;
+}
+@synthesize URLContexts = _URLContexts;
+@synthesize userActivities = _userActivities;
+@synthesize sourceApplication = _sourceApplication;
+@synthesize handoffUserActivityType = _handoffUserActivityType;
+@synthesize shortcutItem = _shortcutItem;
+@synthesize notificationResponse = _notificationResponse;
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        _URLContexts = [[NSSet alloc] init];
+        _userActivities = [[NSSet alloc] init];
+    }
+    return self;
+}
+- (void)dealloc
+{
+    KUI_RELEASE(_URLContexts);
+    KUI_RELEASE(_userActivities);
+    KUI_RELEASE(_sourceApplication);
+    KUI_RELEASE(_handoffUserActivityType);
+    KUI_RELEASE(_shortcutItem);
+    KUI_RELEASE(_notificationResponse);
+    KUI_SUPER_DEALLOC();
+}
+@end
+
+static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
+{
+    if (![rawName isKindOfClass:[NSString class]] || rawName.length == 0u)
+        return Nil;
+    NSString *mod = [info[@"CFBundleExecutable"] isKindOfClass:[NSString class]]
+                        ? info[@"CFBundleExecutable"]
+                        : ([info[@"CFBundleName"] isKindOfClass:[NSString class]] ? info[@"CFBundleName"] : nil);
+    NSString *expanded = rawName;
+    if (mod.length > 0u && [rawName rangeOfString:@"$(PRODUCT_MODULE_NAME)"].location != NSNotFound) {
+        expanded = [rawName stringByReplacingOccurrencesOfString:@"$(PRODUCT_MODULE_NAME)" withString:mod];
+    }
+    Class cls = NSClassFromString(expanded);
+    if (!cls && mod.length > 0u && [expanded rangeOfString:@"."].location == NSNotFound) {
+        cls = NSClassFromString([NSString stringWithFormat:@"%@.%@", mod, expanded]);
+    }
+    return cls;
+}
+
 @implementation UISceneConfiguration {
     NSString *_name;
     UISceneSessionRole _role;
@@ -187,6 +240,32 @@ void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
         _name = KUI_COPY(name);
         _role = KUI_COPY(sessionRole ?: @"UIWindowSceneSessionRoleApplication");
         _sceneClass = [UIWindowScene class];
+
+        /* Populate delegateClass / sceneClass from Info.plist UIApplicationSceneManifest. */
+        NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
+        NSDictionary *manifest = [info[@"UIApplicationSceneManifest"] isKindOfClass:[NSDictionary class]]
+                                     ? info[@"UIApplicationSceneManifest"] : nil;
+        NSDictionary *cfgs = [manifest[@"UISceneConfigurations"] isKindOfClass:[NSDictionary class]]
+                                 ? manifest[@"UISceneConfigurations"] : nil;
+        NSArray *roleList = [cfgs[_role] isKindOfClass:[NSArray class]] ? cfgs[_role] : nil;
+        NSDictionary *matched = nil;
+        for (id entry in roleList) {
+            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *ed = (NSDictionary *)entry;
+            NSString *en = [ed[@"UISceneConfigurationName"] isKindOfClass:[NSString class]]
+                               ? ed[@"UISceneConfigurationName"] : nil;
+            if (!matched) matched = ed;
+            if (_name.length > 0u && [en isEqualToString:_name]) {
+                matched = ed;
+                break;
+            }
+        }
+        if (matched) {
+            Class dc = kui_resolve_manifest_class(matched[@"UISceneDelegateClassName"], info);
+            if (dc) _delegateClass = dc;
+            Class sc = kui_resolve_manifest_class(matched[@"UISceneClassName"], info);
+            if (sc && [sc isSubclassOfClass:[UIScene class]]) _sceneClass = sc;
+        }
     }
     return self;
 }
@@ -1546,26 +1625,27 @@ int UIApplicationMain(int argc, char *argv[],
             [delegate application:app didFinishLaunchingWithOptions:nil];
 
         /* Create default UIWindowScene + session and invoke scene delegate if configured. */
+        UISceneConnectionOptions *connOpts = KUI_AUTORELEASE([[UISceneConnectionOptions alloc] init]);
         UISceneConfiguration *cfg = [UISceneConfiguration configurationWithName:@"Default Configuration"
                                                                    sessionRole:@"UIWindowSceneSessionRoleApplication"];
         UISceneSession *session = KUI_AUTORELEASE([[UISceneSession alloc] initWithKidoRole:cfg.role configuration:cfg]);
         if (delegate && [delegate respondsToSelector:@selector(application:configurationForConnectingSceneSession:options:)]) {
             UISceneConfiguration *customCfg = [delegate application:app
                               configurationForConnectingSceneSession:session
-                                                             options:nil];
+                                                             options:connOpts];
             if (customCfg) cfg = customCfg;
         }
         Class sceneCls = (cfg.sceneClass && [cfg.sceneClass isSubclassOfClass:[UIScene class]])
                              ? cfg.sceneClass
                              : [UIWindowScene class];
-        UIScene *scene = KUI_AUTORELEASE([[sceneCls alloc] initWithSession:session connectionOptions:nil]);
+        UIScene *scene = KUI_AUTORELEASE([[sceneCls alloc] initWithSession:session connectionOptions:connOpts]);
         if (cfg.delegateClass) {
             id<UISceneDelegate> sdel = KUI_AUTORELEASE([[cfg.delegateClass alloc] init]);
             scene.delegate = sdel;
         }
         [app kidoRegisterScene:scene];
         if (scene.delegate && [scene.delegate respondsToSelector:@selector(scene:willConnectToSession:options:)])
-            [scene.delegate scene:scene willConnectToSession:session options:nil];
+            [scene.delegate scene:scene willConnectToSession:session options:connOpts];
 
         [[NSNotificationCenter defaultCenter] postNotificationName:UISceneWillEnterForegroundNotification object:scene];
         if (scene.delegate && [scene.delegate respondsToSelector:@selector(sceneWillEnterForeground:)])

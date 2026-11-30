@@ -52,6 +52,68 @@ void KidoAKDrawCTText(CGContextRef ctx,
     CFRelease(line);
 }
 
+/* --- NSTrackingArea --- */
+
+@implementation NSTrackingArea {
+    NSRect _rect;
+    NSTrackingAreaOptions _options;
+    __unsafe_unretained id _owner;
+    NSDictionary *_userInfo;
+}
+
+@synthesize rect = _rect;
+@synthesize options = _options;
+@synthesize owner = _owner;
+@synthesize userInfo = _userInfo;
+
+- (instancetype)initWithRect:(NSRect)rect
+                     options:(NSTrackingAreaOptions)options
+                       owner:(id)owner
+                    userInfo:(NSDictionary *)userInfo
+{
+    self = [super init];
+    if (self) {
+        _rect = rect;
+        _options = options;
+        _owner = owner;
+        _userInfo = userInfo ? [userInfo copy] : nil;
+    }
+    return self;
+}
+
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+    NSRect r = (coder && [coder containsValueForKey:@"NSRect"]) ? [coder decodeRectForKey:@"NSRect"] : NSZeroRect;
+    NSTrackingAreaOptions opts = coder ? (NSTrackingAreaOptions)[coder decodeIntegerForKey:@"NSOptions"] : 0u;
+    id own = coder ? [coder decodeObjectForKey:@"NSOwner"] : nil;
+    id ui = coder ? [coder decodeObjectForKey:@"NSUserInfo"] : nil;
+    return [self initWithRect:r
+                      options:opts
+                        owner:own
+                     userInfo:([ui isKindOfClass:[NSDictionary class]] ? (NSDictionary *)ui : nil)];
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder
+{
+    if (!coder) return;
+    [coder encodeRect:_rect forKey:@"NSRect"];
+    [coder encodeInteger:(NSInteger)_options forKey:@"NSOptions"];
+    if (_userInfo) [coder encodeObject:_userInfo forKey:@"NSUserInfo"];
+}
+
+- (id)copyWithZone:(NSZone *)zone
+{
+    return [[NSTrackingArea allocWithZone:zone] initWithRect:_rect options:_options owner:_owner userInfo:_userInfo];
+}
+
+- (void)dealloc
+{
+    KAK_RELEASE(_userInfo);
+    KAK_SUPER_DEALLOC();
+}
+
+@end
+
 /* --- NSView --- */
 
 @implementation NSView {
@@ -71,6 +133,11 @@ void KidoAKDrawCTText(CGContextRef ctx,
     NSAutoresizingMaskOptions _autoresizingMask;
     BOOL _translatesAutoresizingMaskIntoConstraints;
     NSMutableArray *_constraints;
+    NSMutableArray *_trackingAreas;
+    NSFocusRingType _focusRingType;
+    NSString *_accessibilityLabel;
+    NSAccessibilityRole _accessibilityRole;
+    id _accessibilityValue;
 }
 
 @synthesize hidden = _hidden;
@@ -84,6 +151,10 @@ void KidoAKDrawCTText(CGContextRef ctx,
 @synthesize needsDisplay = _needsDisplay;
 @synthesize autoresizingMask = _autoresizingMask;
 @synthesize translatesAutoresizingMaskIntoConstraints = _translatesAutoresizingMaskIntoConstraints;
+@synthesize focusRingType = _focusRingType;
+@synthesize accessibilityLabel = _accessibilityLabel;
+@synthesize accessibilityRole = _accessibilityRole;
+@synthesize accessibilityValue = _accessibilityValue;
 
 - (instancetype)init { return [self initWithFrame:NSZeroRect]; }
 
@@ -96,6 +167,7 @@ void KidoAKDrawCTText(CGContextRef ctx,
         _alphaValue = 1.0;
         _subviews = [[NSMutableArray alloc] init];
         _constraints = [[NSMutableArray alloc] init];
+        _trackingAreas = [[NSMutableArray alloc] init];
         _translatesAutoresizingMaskIntoConstraints = YES;
         _needsDisplay = YES;
     }
@@ -157,15 +229,78 @@ void KidoAKDrawCTText(CGContextRef ctx,
     }
     KAK_RELEASE(_subviews);
     KAK_RELEASE(_constraints);
+    KAK_RELEASE(_trackingAreas);
     KAK_RELEASE(_layer);
     KAK_RELEASE(_shadow);
     KAK_RELEASE(_identifier);
+    KAK_RELEASE(_accessibilityLabel);
+    KAK_RELEASE(_accessibilityRole);
+    KAK_RELEASE(_accessibilityValue);
     KAK_SUPER_DEALLOC();
 }
 
 - (BOOL)isFlipped { return NO; }
 - (NSRect)frame { return _frame; }
 - (NSRect)bounds { return _bounds; }
+
+- (NSArray *)trackingAreas
+{
+    return [NSArray arrayWithArray:_trackingAreas];
+}
+
+- (void)addTrackingArea:(NSTrackingArea *)trackingArea
+{
+    if (!trackingArea) return;
+    if (![_trackingAreas containsObject:trackingArea])
+        [_trackingAreas addObject:trackingArea];
+}
+
+- (void)removeTrackingArea:(NSTrackingArea *)trackingArea
+{
+    if (!trackingArea) return;
+    [_trackingAreas removeObject:trackingArea];
+}
+
+- (void)updateTrackingAreas
+{
+}
+
+- (NSSize)intrinsicContentSize
+{
+    return NSMakeSize(-1.0, -1.0);
+}
+
+- (void)invalidateIntrinsicContentSize
+{
+    [self setNeedsDisplay:YES];
+}
+
+- (NSAppearance *)effectiveAppearance
+{
+    if (_window) return [_window effectiveAppearance];
+    return [NSAppearance currentAppearance];
+}
+
+- (void)viewDidChangeEffectiveAppearance
+{
+}
+
+- (BOOL)acceptsFirstMouse:(NSEvent *)event
+{
+    (void)event;
+    return NO;
+}
+
+- (BOOL)mouseDownCanMoveWindow
+{
+    return YES;
+}
+
+- (void)setBoundsSize:(NSSize)newSize
+{
+    _bounds.size = newSize;
+    [self setNeedsDisplay:YES];
+}
 
 - (void)setFrameOrigin:(NSPoint)newOrigin
 {
@@ -734,6 +869,7 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
     NSString *_stringValue;
     NSFont *_font;
     NSTextAlignment _alignment;
+    NSUInteger _lineBreakMode;
     NSCell *_cell;
 }
 
@@ -743,6 +879,7 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
 @synthesize highlighted = _highlighted;
 @synthesize font = _font;
 @synthesize alignment = _alignment;
+@synthesize lineBreakMode = _lineBreakMode;
 @synthesize cell = _cell;
 
 - (instancetype)initWithFrame:(NSRect)frameRect
@@ -860,12 +997,15 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
 
 @implementation NSButton {
     NSString *_title;
+    NSImage *_image;
+    BOOL _bordered;
     NSBezelStyle _bezelStyle;
     NSButtonType _buttonType;
     NSControlStateValue _state;
     NSColor *_bezelColor;
 }
 
+@synthesize bordered = _bordered;
 @synthesize bezelStyle = _bezelStyle;
 @synthesize buttonType = _buttonType;
 @synthesize state = _state;
@@ -896,6 +1036,7 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
     self = [super initWithFrame:frameRect];
     if (self) {
         _title = @"Button";
+        _bordered = YES;
         _bezelStyle = NSBezelStylePush;
         _buttonType = NSButtonTypeMomentaryPushIn;
         _state = NSControlStateValueOff;
@@ -910,6 +1051,7 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
     self = [super initWithCoder:coder];
     if (self) {
         _title = @"";
+        _bordered = YES;
         _bezelStyle = NSBezelStylePush;
         _buttonType = NSButtonTypeMomentaryPushIn;
         _state = NSControlStateValueOff;
@@ -930,8 +1072,20 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
 - (void)dealloc
 {
     KAK_RELEASE(_title);
+    KAK_RELEASE(_image);
     KAK_RELEASE(_bezelColor);
     KAK_SUPER_DEALLOC();
+}
+
+- (NSImage *)image { return _image; }
+
+- (void)setImage:(NSImage *)image
+{
+    if (_image != image) {
+        KAK_RELEASE(_image);
+        _image = KAK_RETAIN(image);
+        [self setNeedsDisplay:YES];
+    }
 }
 
 - (NSString *)title { return _title ?: @""; }
@@ -1047,35 +1201,48 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
         return;
     }
 
-    CGRect r = CGRectInset(NSRectToCGRect(self.bounds), 1.0, 1.0);
-    CGFloat rad = fmin(8.0, fmin(r.size.width, r.size.height) * 0.35);
+    if (_bordered) {
+        CGRect r = CGRectInset(NSRectToCGRect(self.bounds), 1.0, 1.0);
+        CGFloat rad = fmin(8.0, fmin(r.size.width, r.size.height) * 0.35);
 
-    NSColor *fillCol = _bezelColor;
-    if (!fillCol) {
-        if (self.isHighlighted)
-            fillCol = [NSColor colorWithRed:0.26 green:0.64 blue:1.00 alpha:1.0];
-        else if (_state == NSControlStateValueOn)
-            fillCol = [NSColor controlAccentColor];
-        else
-            fillCol = [NSColor colorWithRed:0.18 green:0.23 blue:0.32 alpha:1.0];
-    } else if (self.isHighlighted) {
-        fillCol = [NSColor colorWithRed:fmin(1.0, fillCol.redComponent + 0.12)
-                                  green:fmin(1.0, fillCol.greenComponent + 0.12)
-                                   blue:fmin(1.0, fillCol.blueComponent + 0.12)
-                                  alpha:fillCol.alphaComponent];
+        NSColor *fillCol = _bezelColor;
+        if (!fillCol) {
+            if (self.isHighlighted)
+                fillCol = [NSColor colorWithRed:0.26 green:0.64 blue:1.00 alpha:1.0];
+            else if (_state == NSControlStateValueOn)
+                fillCol = [NSColor controlAccentColor];
+            else
+                fillCol = [NSColor colorWithRed:0.18 green:0.23 blue:0.32 alpha:1.0];
+        } else if (self.isHighlighted) {
+            fillCol = [NSColor colorWithRed:fmin(1.0, fillCol.redComponent + 0.12)
+                                      green:fmin(1.0, fillCol.greenComponent + 0.12)
+                                       blue:fmin(1.0, fillCol.blueComponent + 0.12)
+                                      alpha:fillCol.alphaComponent];
+        }
+
+        CGPathRef p = CGPathCreateWithRoundedRect(r, rad, rad, NULL);
+        CGContextSetRGBFillColor(ctx, fillCol.redComponent, fillCol.greenComponent,
+                                 fillCol.blueComponent, fillCol.alphaComponent);
+        CGContextAddPath(ctx, p);
+        CGContextFillPath(ctx);
+
+        CGContextSetRGBStrokeColor(ctx, 0.42, 0.56, 0.78, self.isHighlighted ? 0.95 : 0.55);
+        CGContextSetLineWidth(ctx, 1.25);
+        CGContextAddPath(ctx, p);
+        CGContextStrokePath(ctx);
+        CGPathRelease(p);
     }
 
-    CGPathRef p = CGPathCreateWithRoundedRect(r, rad, rad, NULL);
-    CGContextSetRGBFillColor(ctx, fillCol.redComponent, fillCol.greenComponent,
-                             fillCol.blueComponent, fillCol.alphaComponent);
-    CGContextAddPath(ctx, p);
-    CGContextFillPath(ctx);
-
-    CGContextSetRGBStrokeColor(ctx, 0.42, 0.56, 0.78, self.isHighlighted ? 0.95 : 0.55);
-    CGContextSetLineWidth(ctx, 1.25);
-    CGContextAddPath(ctx, p);
-    CGContextStrokePath(ctx);
-    CGPathRelease(p);
+    if (_image) {
+        NSSize isz = _image.size;
+        CGFloat maxW = fmax(4.0, self.bounds.size.width - 8.0);
+        CGFloat maxH = fmax(4.0, self.bounds.size.height - 6.0);
+        CGFloat iw = (isfinite((double)isz.width) && isz.width > 0.0) ? fmin(isz.width, maxW) : fmin(16.0, maxW);
+        CGFloat ih = (isfinite((double)isz.height) && isz.height > 0.0) ? fmin(isz.height, maxH) : fmin(16.0, maxH);
+        CGFloat ix = (_title.length > 0u) ? 6.0 : floor((self.bounds.size.width - iw) * 0.5);
+        CGFloat iy = floor((self.bounds.size.height - ih) * 0.5);
+        [_image drawInRect:NSMakeRect(ix, iy, iw, ih)];
+    }
 
     NSColor *txtCol = self.isEnabled ? [NSColor whiteColor] : [NSColor secondaryLabelColor];
     KidoAKDrawCTText(ctx, _title, self.font, txtCol, NSInsetRect(self.bounds, 8.0, 2.0), NSTextAlignmentCenter);

@@ -5451,6 +5451,7 @@ CONST_STRING_DECL(kCFURLUbiquitousItemDownloadingStatusCurrent, "NSURLUbiquitous
 
 // Foundation's names for the keys, which CoreFoundation exports on macOS
 CONST_STRING_DECL(NSURLContentModificationDateKey, "NSURLContentModificationDateKey");
+CONST_STRING_DECL(NSURLContentTypeKey, "NSURLContentTypeKey");
 CONST_STRING_DECL(NSURLCreationDateKey, "NSURLCreationDateKey");
 CONST_STRING_DECL(NSURLFileAllocatedSizeKey, "NSURLFileAllocatedSizeKey");
 CONST_STRING_DECL(NSURLFileSizeKey, "NSURLFileSizeKey");
