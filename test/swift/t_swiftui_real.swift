@@ -13,6 +13,7 @@ import Combine
 import CoreGraphics
 import Foundation
 import KidoSwiftUI
+import os.log
 
 var gPassed = 0
 var gFailed = 0
@@ -561,6 +562,518 @@ func testConcurrentStateSafety() {
   check(st.wrappedValue >= 1000, "Concurrent @State reads/writes safe with zero deadlocks/crashes")
 }
 
+/* --- SwiftUI ABI, Reflection, State, and Hosting Edge-Case Suite --- */
+
+final class SOTrackerModel: ObservableObject {
+  static var initCount = 0
+  @Published var n: Int = 10
+  init() { SOTrackerModel.initCount += 1 }
+}
+
+final class EnvObjModel: ObservableObject {
+  @Published var label: String = "initial"
+}
+
+struct ReentrantEq: Equatable {
+  let id: Int
+  let onCompare: () -> Void
+  static func == (lhs: ReentrantEq, rhs: ReentrantEq) -> Bool {
+    lhs.onCompare()
+    return lhs.id == rhs.id
+  }
+}
+
+final class TabRepTracker {
+  var made: [String: Int] = [:]
+  var dismantled: [String: Int] = [:]
+  var views: [String: UIView] = [:]
+}
+
+struct TabUIRep: UIViewRepresentable {
+  let tabId: String
+  let tracker: TabRepTracker
+
+  func makeUIView(context: Context) -> UIView {
+    tracker.made[tabId, default: 0] += 1
+    let v = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+    tracker.views[tabId] = v
+    return v
+  }
+
+  func updateUIView(_ uiView: UIView, context: Context) {
+    _ = (uiView, context)
+  }
+
+  static func dismantleUIView(_ uiView: UIView, coordinator: Void) {
+    _ = (uiView, coordinator)
+  }
+}
+
+struct TrackedTabUIRep: UIViewRepresentable {
+  let tabId: String
+  let tracker: TabRepTracker
+
+  final class Coord {
+    let tabId: String
+    let tracker: TabRepTracker
+    init(tabId: String, tracker: TabRepTracker) {
+      self.tabId = tabId
+      self.tracker = tracker
+    }
+  }
+
+  func makeCoordinator() -> Coord { Coord(tabId: tabId, tracker: tracker) }
+
+  func makeUIView(context: Context) -> UIView {
+    tracker.made[tabId, default: 0] += 1
+    let v = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+    tracker.views[tabId] = v
+    return v
+  }
+
+  func updateUIView(_ uiView: UIView, context: Context) {
+    _ = (uiView, context)
+  }
+
+  static func dismantleUIView(_ uiView: UIView, coordinator: Coord) {
+    _ = uiView
+    coordinator.tracker.dismantled[coordinator.tabId, default: 0] += 1
+  }
+}
+
+struct TestUIVCRep: UIViewControllerRepresentable {
+  let tracker: RepTracker
+
+  final class Coord {
+    let tracker: RepTracker
+    init(_ t: RepTracker) { self.tracker = t }
+  }
+
+  func makeCoordinator() -> Coord {
+    tracker.coordCreated += 1
+    return Coord(tracker)
+  }
+
+  func makeUIViewController(context: Context) -> UIViewController {
+    tracker.made += 1
+    let vc = UIViewController(nibName: nil, bundle: nil)
+    tracker.createdView = vc.view
+    return vc
+  }
+
+  func updateUIViewController(_ uiViewController: UIViewController, context: Context) {
+    _ = (uiViewController, context)
+    tracker.updated += 1
+  }
+
+  static func dismantleUIViewController(_ uiViewController: UIViewController, coordinator: Coord) {
+    _ = uiViewController
+    coordinator.tracker.dismantled += 1
+  }
+}
+
+struct AlphaNSRep: NSViewRepresentable {
+  let onView: (NSView) -> Void
+  func makeNSView(context: Context) -> NSView {
+    let v = NSView(frame: NSRect(x: 0, y: 0, width: 50, height: 50))
+    v.alphaValue = 0.42
+    onView(v)
+    return v
+  }
+  func updateNSView(_ nsView: NSView, context: Context) {
+    _ = context
+    onView(nsView)
+  }
+}
+
+func testSwiftUIABIReflectionAndLifecycleEdges() {
+  // New @frozen MemoryLayout ground-truth checks
+  checkLayout("Font.Weight", Font.Weight.self, size: 8, align: 8, stride: 8)
+  checkLayout("EnvironmentObject<EnvObjModel>", EnvironmentObject<EnvObjModel>.self, size: 16, align: 8, stride: 16)
+  checkLayout("SceneStorage<Int>", SceneStorage<Int>.self, size: 56, align: 8, stride: 56)
+  checkLayout("Visibility", Visibility.self, size: 1, align: 1, stride: 1)
+  checkLayout("Gradient", Gradient.self, size: 8, align: 8, stride: 8)
+  checkLayout("Gradient.Stop", Gradient.Stop.self, size: 16, align: 8, stride: 16)
+  checkLayout("LinearGradient", LinearGradient.self, size: 40, align: 8, stride: 40)
+  checkLayout("AngularGradient", AngularGradient.self, size: 40, align: 8, stride: 40)
+  checkLayout("Path", Path.self, size: 33, align: 8, stride: 40)
+  checkLayout("EventModifiers", EventModifiers.self, size: 8, align: 8, stride: 8)
+
+  check(LinearGradient.Body.self == _ShapeView<Rectangle, LinearGradient>.self,
+        "LinearGradient.Body == _ShapeView<Rectangle, LinearGradient>")
+  check(AngularGradient.Body.self == _ShapeView<Rectangle, AngularGradient>.self,
+        "AngularGradient.Body == _ShapeView<Rectangle, AngularGradient>")
+  check(Font.Weight.bold != Font.Weight.regular && Font.Weight.semibold != Font.Weight.medium,
+        "Font.Weight distinct Apple CGFloat constants")
+
+  // Path roundedRect storage case
+  var rp = Path(roundedRect: CGRect(x: 4, y: 8, width: 50, height: 20), cornerRadius: 6)
+  check(!rp.isEmpty && rp.boundingRect.size.width == 50 && rp.boundingRect.origin.y == 8,
+        "Path.Storage.roundedRect boundingRect & non-empty")
+  rp.addLine(to: CGPoint(x: 100, y: 100))
+  check(rp.boundingRect.size.width >= 96, "Path.Storage.roundedRect mutates cleanly to .path")
+
+  // View.disabled(_:) nested semantics (disabled(true) wrapping disabled(false) stays disabled!)
+  var seenInnerEnabled = true
+  struct DisabledProbe: View {
+    @Environment(\.isEnabled) var isEnabled
+    let report: (Bool) -> Void
+    var body: some View {
+      report(isEnabled)
+      return Text("probe")
+    }
+  }
+  _ = NSHostingView(rootView: DisabledProbe { seenInnerEnabled = $0 }.disabled(false).disabled(true))
+  check(seenInnerEnabled == false, "nested disabled(false) inside disabled(true) keeps isEnabled == false")
+
+  // Log.runtimeIssuesLog real OSLog & EnvironmentValues() inside evaluation inherits active env
+  let logObj = Log.runtimeIssuesLog
+  check(type(of: logObj) == OSLog.self, "Log.runtimeIssuesLog is real OSLog")
+  var precompiledEnvScheme: ColorScheme = .light
+  struct PrecompiledEnvProbe: View {
+    let report: (ColorScheme) -> Void
+    var body: some View {
+      report(EnvironmentValues().colorScheme)
+      return EmptyView()
+    }
+  }
+  _ = NSHostingView(rootView: PrecompiledEnvProbe { precompiledEnvScheme = $0 }.environment(\.colorScheme, .dark))
+  check(precompiledEnvScheme == .dark, "EnvironmentValues() inside eval inherits active .environment")
+
+  // @EnvironmentObject injection and projected binding mutation
+  let envModel = EnvObjModel()
+  var envObjObserved: String = ""
+  var envObjBinding: Binding<String>? = nil
+  struct EnvObjChild: View {
+    @EnvironmentObject var model: EnvObjModel
+    let onRead: (String, Binding<String>) -> Void
+    var body: some View {
+      onRead(model.label, $model.label)
+      return Text(model.label)
+    }
+  }
+  let envHost = NSHostingView(rootView: EnvObjChild { s, b in
+    envObjObserved = s
+    envObjBinding = b
+  }.environmentObject(envModel))
+  check(envObjObserved == "initial", "@EnvironmentObject reads injected ObservableObject")
+  envObjBinding?.wrappedValue = "updated"
+  RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+  check(envModel.label == "updated" && envObjObserved == "updated",
+        "@EnvironmentObject projected binding mutates & re-renders")
+  _ = envHost
+
+  // @StateObject multi-read + Button closure mutation preserves single persistent instance
+  SOTrackerModel.initCount = 0
+  var soIds: [ObjectIdentifier] = []
+  var soLastN = 0
+  struct StateObjView: View {
+    @StateObject var vm = SOTrackerModel()
+    let onRender: (ObjectIdentifier, ObjectIdentifier, Int) -> Void
+    var body: some View {
+      let id1 = ObjectIdentifier(vm)
+      let id2 = ObjectIdentifier(vm)
+      onRender(id1, id2, vm.n)
+      return VStack {
+        Text("n=\(vm.n)")
+        Button("Bump") {
+          vm.n += 5
+        }
+      }
+    }
+  }
+  let soHC = UIHostingController(rootView: StateObjView { a, b, val in
+    soIds.append(a)
+    soIds.append(b)
+    soLastN = val
+  })
+  // Setting rootView BEFORE accessing .view must NOT force loadView()!
+  check(!soHC.isViewLoaded, "UIHostingController.isViewLoaded is false before .view accessed")
+  soHC.rootView = StateObjView { a, b, val in
+    soIds.append(a)
+    soIds.append(b)
+    soLastN = val
+  }
+  check(!soHC.isViewLoaded, "mutating rootView before loadView does not prematurely load view")
+  let soRootView = soHC.view
+  check(SOTrackerModel.initCount == 1, "@StateObject thunk invoked exactly once (count=\(SOTrackerModel.initCount))")
+  check(soIds.count == 2 && soIds[0] == soIds[1] && soLastN == 10,
+        "@StateObject multi-read in body returns exact same instance")
+  // Trigger live UIButton -> mutates vm.n += 5 -> old button destroyed mid-render (also exercises MRC UAF guard!)
+  let selSend = Selector(("sendActionsForControlEvents:"))
+  for sub in soRootView.subviews {
+    if let obj = sub as? NSObject, obj.responds(to: selSend) {
+      obj.perform(selSend, with: NSNumber(value: 1 << 6))
+      break
+    }
+  }
+  RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+  check(SOTrackerModel.initCount == 1 && soLastN == 15 && soIds.last == soIds.first,
+        "Button mutating @StateObject preserves single instance and survives button rebuild (n=\(soLastN), inits=\(SOTrackerModel.initCount))")
+
+  // Re-entrant Equatable.== in onChange does NOT deadlock
+  let reModel = TestModel()
+  var eqCalls = 0
+  var onChangeFired = 0
+  struct ReentrantOnChangeView: View {
+    @ObservedObject var vm: TestModel
+    let onEq: () -> Void
+    let onChg: () -> Void
+    var body: some View {
+      Text("v=\(vm.count)")
+        .onChange(of: ReentrantEq(id: vm.count, onCompare: onEq)) { _ in
+          onChg()
+        }
+    }
+  }
+  let reHost = NSHostingView(rootView: ReentrantOnChangeView(
+    vm: reModel,
+    onEq: {
+      eqCalls += 1
+      _ = reModel.count
+    },
+    onChg: { onChangeFired += 1 }
+  ))
+  reModel.count = 2
+  RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+  check(eqCalls >= 1 && onChangeFired == 1, "onChange Equatable.== executes outside lock without deadlock")
+  _ = reHost
+
+  // Z-Order Non-Occlusion: background chrome stays BEHIND mounted UIViewRepresentable across state updates!
+  let zTracker = RepTracker()
+  let zModel = TestModel()
+  struct ZOrderRoot: View {
+    @ObservedObject var vm: TestModel
+    let tracker: RepTracker
+    var body: some View {
+      ZStack {
+        Color.black
+        TestUIRep(tracker: tracker, value: vm.count)
+        Color.red
+      }
+    }
+  }
+  let zHC = UIHostingController(rootView: ZOrderRoot(vm: zModel, tracker: zTracker))
+  let zRoot = zHC.view
+  zModel.count = 7
+  RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+  let zSubs = zRoot.subviews
+  let repIdx = zSubs.firstIndex(where: { ($0 as AnyObject) === zTracker.createdView })
+  check(zTracker.made == 1 && zSubs.count == 3 && repIdx == 1,
+        "Z-order preserved [bg, rep, overlay] without recreating representable (made=\(zTracker.made), repIdx=\(String(describing: repIdx)), count=\(zSubs.count))")
+
+  // ForEach tab-0 removal: removing tab 0 keeps tab 1 representable alive and untouched!
+  final class TabsModel: ObservableObject {
+    @Published var tabs: [String] = ["tabA", "tabB", "tabC"]
+  }
+  let tabTracker = TabRepTracker()
+  let tabsModel = TabsModel()
+  struct TabsView: View {
+    @ObservedObject var vm: TabsModel
+    let tracker: TabRepTracker
+    var body: some View {
+      HStack {
+        ForEach(vm.tabs, id: \.self) { tid in
+          TrackedTabUIRep(tabId: tid, tracker: tracker)
+        }
+      }
+    }
+  }
+  let tabHC = UIHostingController(rootView: TabsView(vm: tabsModel, tracker: tabTracker))
+  _ = tabHC.view
+  let tabBViewBefore = tabTracker.views["tabB"].map(ObjectIdentifier.init)
+  tabsModel.tabs.removeFirst() // Close tabA!
+  RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+  let tabBViewAfter = tabTracker.views["tabB"].map(ObjectIdentifier.init)
+  check(tabTracker.dismantled["tabA"] == 1 && tabTracker.dismantled["tabB", default: 0] == 0 &&
+        tabTracker.made["tabB"] == 1 && tabBViewBefore == tabBViewAfter,
+        "ForEach removing tab 0 dismantles tabA while keeping tabB representable alive untouched")
+
+  // NaN / Infinity layout and Color(hue:) safety
+  let nanColor = Color(hue: .nan, saturation: .infinity, brightness: -.infinity, opacity: .nan)
+  let nanView = VStack(spacing: .nan) {
+    nanColor
+    Text("Safe").frame(width: .nan, height: .infinity).padding(.nan).opacity(.nan).cornerRadius(.nan)
+    LazyVGrid(columns: [GridItem(.adaptive(minimum: 0))]) {
+      Text("A")
+      Text("B")
+    }
+  }
+  let nanHost = NSHostingView(rootView: nanView)
+  let nanSz = nanHost.sizeThatFits(in: CGSize(width: CGFloat.nan, height: CGFloat.infinity))
+  check(nanSz.width.isFinite && nanSz.height.isFinite && nanSz.width >= 0 && nanSz.height >= 0,
+        "NaN/Inf Color & layout produce finite non-negative size (\(nanSz))")
+
+  // Multi-thread _SuiContextStack isolation via concurrent UIHostingController.sizeThatFits
+  struct MTEnvProbe: View {
+    let expected: ColorScheme
+    let onCheck: (Bool) -> Void
+    var body: some View {
+      let got = EnvironmentValues().colorScheme
+      onCheck(got == expected)
+      return Text("mt")
+    }
+  }
+  let mtGroup = DispatchGroup()
+  var mtErrors: Int32 = 0
+  let mtLock = NSLock()
+  for t in 0..<8 {
+    mtGroup.enter()
+    DispatchQueue.global().async {
+      let expected: ColorScheme = (t % 2 == 0) ? .dark : .light
+      let hc = UIHostingController(rootView: MTEnvProbe(expected: expected) { ok in
+        if !ok {
+          mtLock.lock(); mtErrors += 1; mtLock.unlock()
+        }
+      }.environment(\.colorScheme, expected))
+      for _ in 0..<40 {
+        _ = hc.sizeThatFits(in: CGSize(width: 200, height: 100))
+      }
+      mtGroup.leave()
+    }
+  }
+  mtGroup.wait()
+  check(mtErrors == 0, "per-thread _SuiContextStack has zero cross-thread env leaks (errors=\(mtErrors))")
+
+  // GeometryReader teardown zero retain cycle
+  weak var weakGeoHC: UIHostingController<GeometryReader<Text>>? = nil
+  autoreleasepool {
+    let ghc = UIHostingController(rootView: GeometryReader { geo in Text("w=\(Int(geo.size.width))") })
+    weakGeoHC = ghc
+    _ = ghc.view
+  }
+  check(weakGeoHC == nil, "GeometryReader UIHostingController deallocates with zero retain cycles")
+
+  // SubscriptionView latest action + cancel on disappear, and .task cancellation
+  let subj = PassthroughSubject<Int, Never>()
+  var recvLog: [String] = []
+  final class SubToggleModel: ObservableObject {
+    @Published var show = true
+    @Published var tag = "v1"
+  }
+  let subModel = SubToggleModel()
+  struct SubTestView: View {
+    @ObservedObject var vm: SubToggleModel
+    let pub: PassthroughSubject<Int, Never>
+    let log: (String) -> Void
+    var body: some View {
+      if vm.show {
+        let curTag = vm.tag
+        Text(curTag).onReceive(pub) { n in
+          log("\(curTag):\(n)")
+        }
+      } else {
+        EmptyView()
+      }
+    }
+  }
+  let subHost = NSHostingView(rootView: SubTestView(vm: subModel, pub: subj) { recvLog.append($0) })
+  subj.send(1)
+  subModel.tag = "v2"
+  RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+  subj.send(2)
+  subModel.show = false
+  RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+  subj.send(3)
+  check(recvLog == ["v1:1", "v2:2"], "SubscriptionView uses latest closure and cancels on disappear (\(recvLog))")
+  _ = subHost
+
+  // .task runs on appear and cancels cleanly on disappear / host teardown
+  final class TaskStateBox: @unchecked Sendable {
+    let lock = NSLock()
+    var started = false
+    var cancelled = false
+    let startedSem = DispatchSemaphore(value: 0)
+    let doneSem = DispatchSemaphore(value: 0)
+  }
+  let taskBox = TaskStateBox()
+  autoreleasepool {
+    let thc = UIHostingController(rootView: Text("async").task {
+      taskBox.lock.withLock { taskBox.started = true }
+      taskBox.startedSem.signal()
+      while !Task.isCancelled {
+        try? await Task.sleep(nanoseconds: 2_000_000)
+      }
+      taskBox.lock.withLock { taskBox.cancelled = true }
+      taskBox.doneSem.signal()
+    })
+    _ = thc.view
+    _ = taskBox.startedSem.wait(timeout: .now() + 1.0)
+  }
+  _ = taskBox.doneSem.wait(timeout: .now() + 1.0)
+  let taskOk = taskBox.lock.withLock { taskBox.started && taskBox.cancelled }
+  check(taskOk, ".task launches on appear and cancels on host teardown")
+
+  // TupleView wrapping a single struct view (Text)
+  let singleTupHost = NSHostingView(rootView: TupleView(Text("solo")))
+  let tupHasSolo = singleTupHost.subviews.contains { sub in
+    if let tf = sub as? NSTextField { return tf.stringValue == "solo" }
+    return false
+  }
+  check(tupHasSolo, "single-element TupleView(Text(\"solo\")) evaluates cleanly")
+
+  // NavigationPath + NavigationStack
+  var navPath = NavigationPath()
+  navPath.append("detail1")
+  navPath.append(2)
+  check(navPath.count == 2 && !navPath.isEmpty, "NavigationPath append & count")
+  navPath.removeLast()
+  check(navPath.count == 1, "NavigationPath removeLast")
+  _ = NSHostingView(rootView: NavigationStack { Text("Home") })
+
+  // OptionSet raw values
+  check(SafeAreaRegions.all.rawValue == UInt.max, "SafeAreaRegions.all == UInt.max")
+  check(ContentShapeKinds.focusEffect.rawValue == (1 << 4) && ContentShapeKinds.accessibility.rawValue == (1 << 6),
+        "ContentShapeKinds focusEffect/accessibility bit positions")
+  check(SubmitTriggers.search.rawValue == (1 << 2), "SubmitTriggers.search == 1 << 2")
+  check(EventModifiers.all.rawValue == 63, "EventModifiers.all == 63")
+
+  // UIViewControllerRepresentable hosting + NSViewRepresentable style preservation
+  let vcTracker = RepTracker()
+  autoreleasepool {
+    let vchc = UIHostingController(rootView: TestUIVCRep(tracker: vcTracker))
+    let rv = vchc.view
+    check(vcTracker.made == 1 && vcTracker.updated == 1 &&
+          rv.subviews.contains(where: { ($0 as AnyObject) === vcTracker.createdView }),
+          "UIViewControllerRepresentable mounted and updated")
+  }
+  check(vcTracker.dismantled == 1, "UIViewControllerRepresentable dismantleUIViewController fired")
+
+  var alphaView: NSView? = nil
+  let alphaHost = NSHostingView(rootView: AlphaNSRep { alphaView = $0 })
+  alphaHost.setFrameSize(NSSize(width: 400, height: 300))
+  check(alphaView != nil && abs(Double(alphaView!.alphaValue) - 0.42) < 0.01,
+        "NSViewRepresentable frame updates do NOT clobber custom alphaValue")
+
+  // UITextField live onChange target/action updates Binding<String>
+  let tfState = State(wrappedValue: "abc")
+  let tfHC = UIHostingController(rootView: TextField("Name", text: tfState.projectedValue))
+  let tfRoot = tfHC.view
+  let selSetText = Selector(("setText:"))
+  for sub in tfRoot.subviews {
+    if let obj = sub as? NSObject, obj.responds(to: selSetText) && obj.responds(to: selSend) {
+      obj.perform(selSetText, with: "hello-edited")
+      obj.perform(selSend, with: NSNumber(value: 1 << 17))
+      break
+    }
+  }
+  check(tfState.wrappedValue == "hello-edited",
+        "UITextField editingChanged action updates SwiftUI Binding (\(tfState.wrappedValue))")
+
+  // LocalizedStringKey literal % and interpolated literal % + KeyboardShortcut
+  let pctLiteral: LocalizedStringKey = "100% done"
+  let pctLitHost = NSHostingView(rootView: Text(pctLiteral))
+  let pctLitStr = (pctLitHost.subviews.compactMap { $0 as? NSTextField }.first)?.stringValue ?? ""
+  check(pctLitStr == "100% done", "LocalizedStringKey literal percent preserved (\(pctLitStr))")
+  let pctInterp: LocalizedStringKey = "100% done: \(42)"
+  let pctInterpHost = NSHostingView(rootView: Text(pctInterp))
+  let pctInterpStr = (pctInterpHost.subviews.compactMap { $0 as? NSTextField }.first)?.stringValue ?? ""
+  check(pctInterpStr == "100% done: 42",
+        "LocalizedStringKey interpolated literal percent preserved (\(pctInterpStr))")
+  let ks = KeyboardShortcut(.return, modifiers: [.command, .shift])
+  check(ks.key == .return && ks.modifiers == [.command, .shift], "KeyboardShortcut uses KeyEquivalent & EventModifiers")
+}
+
 @main
 struct SwiftUIRealTestMain {
   static func main() {
@@ -571,6 +1084,7 @@ struct SwiftUIRealTestMain {
     testAppKitHostingAndLifecycle()
     testUIKitCatalystHosting()
     testConcurrentStateSafety()
+    testSwiftUIABIReflectionAndLifecycleEdges()
     print("t_swiftui_real: \(gPassed) passed, \(gFailed) failed")
     if gFailed > 0 {
       exit(1)

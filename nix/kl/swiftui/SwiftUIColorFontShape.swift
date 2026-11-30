@@ -66,10 +66,15 @@ public struct Color: Hashable, CustomStringConvertible, Sendable {
   }
 
   public init(hue: Double, saturation: Double, brightness: Double, opacity: Double = 1) {
-    let h = ((hue.truncatingRemainder(dividingBy: 1.0)) + 1.0).truncatingRemainder(dividingBy: 1.0) * 6.0
-    let c = brightness * saturation
+    let safeHue = _suiFiniteD(hue, fallback: 0)
+    let safeSat = max(0.0, min(1.0, _suiFiniteD(saturation, fallback: 0)))
+    let safeBri = max(0.0, min(1.0, _suiFiniteD(brightness, fallback: 0)))
+    let safeOp = max(0.0, min(1.0, _suiFiniteD(opacity, fallback: 1)))
+    let hRaw = ((safeHue.truncatingRemainder(dividingBy: 1.0)) + 1.0).truncatingRemainder(dividingBy: 1.0) * 6.0
+    let h = hRaw.isFinite ? max(0.0, min(5.999999, hRaw)) : 0.0
+    let c = safeBri * safeSat
     let x = c * (1.0 - abs(h.truncatingRemainder(dividingBy: 2.0) - 1.0))
-    let m = brightness - c
+    let m = safeBri - c
     let (rr, gg, bb): (Double, Double, Double)
     switch Int(h) {
     case 0: (rr, gg, bb) = (c, x, 0)
@@ -79,7 +84,7 @@ public struct Color: Hashable, CustomStringConvertible, Sendable {
     case 4: (rr, gg, bb) = (x, 0, c)
     default: (rr, gg, bb) = (c, 0, x)
     }
-    self.provider = AnyColorBox(r: rr + m, g: gg + m, b: bb + m, a: opacity)
+    self.provider = AnyColorBox(r: rr + m, g: gg + m, b: bb + m, a: safeOp)
   }
 
   public init(nsColor: NSColor) {
@@ -196,6 +201,22 @@ public protocol ShapeStyle: Sendable {
   static func _makeView<S: Shape>(view: _GraphValue<_ShapeView<S, Self>>, inputs: _ViewInputs) -> _ViewOutputs
   func _apply(to shape: inout _ShapeStyle_Shape)
   static func _apply(to type: inout _ShapeStyle_ShapeType)
+  associatedtype Resolved: ShapeStyle = Never
+  func resolve(in environment: EnvironmentValues) -> Self.Resolved
+}
+
+extension Never: ShapeStyle {
+  public typealias Resolved = Never
+  public static func _makeView<S: Shape>(view: _GraphValue<_ShapeView<S, Never>>, inputs: _ViewInputs) -> _ViewOutputs {
+    return _ViewOutputs()
+  }
+}
+
+extension ShapeStyle where Resolved == Never {
+  public func resolve(in environment: EnvironmentValues) -> Never {
+    _ = environment
+    fatalError("ShapeStyle.resolve(in:) should not be called directly on \(Self.self)")
+  }
 }
 
 extension ShapeStyle {
@@ -300,7 +321,9 @@ public struct Material: ShapeStyle, Sendable {
   }
 }
 
+@frozen
 public struct Gradient: Equatable, Hashable, Sendable {
+  @frozen
   public struct Stop: Equatable, Hashable, Sendable {
     public var color: Color
     public var location: CGFloat
@@ -326,10 +349,14 @@ public struct Gradient: Equatable, Hashable, Sendable {
   }
 }
 
+@frozen
 public struct LinearGradient: ShapeStyle, View, Sendable {
-  public var gradient: Gradient
-  public var startPoint: UnitPoint
-  public var endPoint: UnitPoint
+  @usableFromInline
+  internal var gradient: Gradient
+  @usableFromInline
+  internal var startPoint: UnitPoint
+  @usableFromInline
+  internal var endPoint: UnitPoint
 
   public init(gradient: Gradient, startPoint: UnitPoint, endPoint: UnitPoint) {
     self.gradient = gradient
@@ -343,14 +370,27 @@ public struct LinearGradient: ShapeStyle, View, Sendable {
     self.endPoint = endPoint
   }
 
-  public typealias Body = Never
+  public init(stops: [Gradient.Stop], startPoint: UnitPoint, endPoint: UnitPoint) {
+    self.gradient = Gradient(stops: stops)
+    self.startPoint = startPoint
+    self.endPoint = endPoint
+  }
+
+  public var body: _ShapeView<Rectangle, LinearGradient> {
+    return _ShapeView(shape: Rectangle(), style: self)
+  }
 }
 
+@frozen
 public struct AngularGradient: ShapeStyle, View, Sendable {
-  public var gradient: Gradient
-  public var center: UnitPoint
-  public var startAngle: Angle
-  public var endAngle: Angle
+  @usableFromInline
+  internal var gradient: Gradient
+  @usableFromInline
+  internal var center: UnitPoint
+  @usableFromInline
+  internal var startAngle: Angle
+  @usableFromInline
+  internal var endAngle: Angle
 
   public init(gradient: Gradient, center: UnitPoint, startAngle: Angle = .zero, endAngle: Angle = .zero) {
     self.gradient = gradient
@@ -359,7 +399,38 @@ public struct AngularGradient: ShapeStyle, View, Sendable {
     self.endAngle = endAngle
   }
 
-  public typealias Body = Never
+  public init(colors: [Color], center: UnitPoint, startAngle: Angle, endAngle: Angle) {
+    self.gradient = Gradient(colors: colors)
+    self.center = center
+    self.startAngle = startAngle
+    self.endAngle = endAngle
+  }
+
+  public init(stops: [Gradient.Stop], center: UnitPoint, startAngle: Angle, endAngle: Angle) {
+    self.gradient = Gradient(stops: stops)
+    self.center = center
+    self.startAngle = startAngle
+    self.endAngle = endAngle
+  }
+
+  public init(gradient: Gradient, center: UnitPoint, angle: Angle = .zero) {
+    self.gradient = gradient
+    self.center = center
+    self.startAngle = angle
+    self.endAngle = Angle(degrees: angle.degrees + 360)
+  }
+
+  public init(colors: [Color], center: UnitPoint, angle: Angle = .zero) {
+    self.init(gradient: Gradient(colors: colors), center: center, angle: angle)
+  }
+
+  public init(stops: [Gradient.Stop], center: UnitPoint, angle: Angle = .zero) {
+    self.init(gradient: Gradient(stops: stops), center: center, angle: angle)
+  }
+
+  public var body: _ShapeView<Rectangle, AngularGradient> {
+    return _ShapeView(shape: Rectangle(), style: self)
+  }
 }
 
 /* --- Font (Exact @frozen 8B ABI Layout: AnyFontBox) --- */
@@ -395,19 +466,35 @@ public struct Font: Hashable, Sendable {
   @usableFromInline
   internal var provider: AnyFontBox
 
+  @frozen
   public struct Weight: Hashable, Sendable {
-    internal let _idx: Int32
-    internal init(_ idx: Int32) { self._idx = idx }
+    @usableFromInline
+    internal var value: CGFloat
 
-    public static let ultraLight = Weight(0)
-    public static let thin = Weight(1)
-    public static let light = Weight(2)
-    public static let regular = Weight(3)
-    public static let medium = Weight(4)
-    public static let semibold = Weight(5)
-    public static let bold = Weight(6)
-    public static let heavy = Weight(7)
-    public static let black = Weight(8)
+    @usableFromInline
+    internal init(value: CGFloat) { self.value = value }
+
+    public static let ultraLight = Weight(value: -0.8)
+    public static let thin = Weight(value: -0.6)
+    public static let light = Weight(value: -0.4)
+    public static let regular = Weight(value: 0.0)
+    public static let medium = Weight(value: 0.23)
+    public static let semibold = Weight(value: 0.3)
+    public static let bold = Weight(value: 0.4)
+    public static let heavy = Weight(value: 0.56)
+    public static let black = Weight(value: 0.62)
+
+    internal var _idx: Int32 {
+      if value <= -0.7 { return 0 }
+      if value <= -0.5 { return 1 }
+      if value <= -0.2 { return 2 }
+      if value < 0.15 { return 3 }
+      if value < 0.27 { return 4 }
+      if value < 0.35 { return 5 }
+      if value < 0.48 { return 6 }
+      if value < 0.59 { return 7 }
+      return 8
+    }
   }
 
   public enum Design: Hashable, Sendable {
@@ -587,6 +674,46 @@ public struct StrokeStyle: Equatable, Sendable {
   }
 }
 
+@usableFromInline
+internal struct FixedRoundedRect: Equatable, Sendable {
+  internal var rect: CGRect
+  internal var cornerSize: CGSize
+  internal var style: RoundedCornerStyle
+
+  @usableFromInline
+  internal init(rect: CGRect, cornerSize: CGSize, style: RoundedCornerStyle) {
+    self.rect = rect
+    self.cornerSize = cornerSize
+    self.style = style
+  }
+}
+
+@usableFromInline
+internal struct StrokedPath: Equatable, @unchecked Sendable {
+  internal var path: Path
+  internal var style: StrokeStyle
+
+  @usableFromInline
+  internal init(path: Path, style: StrokeStyle) {
+    self.path = path
+    self.style = style
+  }
+}
+
+@usableFromInline
+internal struct TrimmedPath: Equatable, @unchecked Sendable {
+  internal var path: Path
+  internal var from: CGFloat
+  internal var to: CGFloat
+
+  @usableFromInline
+  internal init(path: Path, from: CGFloat, to: CGFloat) {
+    self.path = path
+    self.from = from
+    self.to = to
+  }
+}
+
 @frozen
 public struct Path: Equatable, @unchecked Sendable {
   @usableFromInline
@@ -607,6 +734,9 @@ public struct Path: Equatable, @unchecked Sendable {
     case empty
     case rect(CGRect)
     case ellipse(CGRect)
+    indirect case roundedRect(FixedRoundedRect)
+    indirect case stroked(StrokedPath)
+    indirect case trimmed(TrimmedPath)
     case path(PathBox)
   }
 
@@ -635,8 +765,7 @@ public struct Path: Equatable, @unchecked Sendable {
   }
 
   public init(roundedRect rect: CGRect, cornerSize: CGSize, style: RoundedCornerStyle = .continuous) {
-    _ = (cornerSize, style)
-    self.storage = .rect(rect)
+    self.storage = .roundedRect(FixedRoundedRect(rect: rect, cornerSize: cornerSize, style: style))
   }
 
   public init(roundedRect rect: CGRect, cornerRadius: CGFloat, style: RoundedCornerStyle = .continuous) {
@@ -653,6 +782,9 @@ public struct Path: Equatable, @unchecked Sendable {
     switch storage {
     case .empty: return true
     case .rect(let r), .ellipse(let r): return r.size.width <= 0 || r.size.height <= 0
+    case .roundedRect(let fr): return fr.rect.size.width <= 0 || fr.rect.size.height <= 0
+    case .stroked(let sp): return sp.path.isEmpty
+    case .trimmed(let tp): return tp.path.isEmpty || tp.from >= tp.to
     case .path(let box): return box.elements.isEmpty
     }
   }
@@ -663,6 +795,12 @@ public struct Path: Equatable, @unchecked Sendable {
       return CGRect(origin: CGPoint(x: 0, y: 0), size: CGSize(width: 0, height: 0))
     case .rect(let r), .ellipse(let r):
       return r
+    case .roundedRect(let fr):
+      return fr.rect
+    case .stroked(let sp):
+      return sp.path.boundingRect
+    case .trimmed(let tp):
+      return tp.path.boundingRect
     case .path(let box):
       var minX = CGFloat.greatestFiniteMagnitude
       var minY = CGFloat.greatestFiniteMagnitude
@@ -670,6 +808,7 @@ public struct Path: Equatable, @unchecked Sendable {
       var maxY = -CGFloat.greatestFiniteMagnitude
       var anyPt = false
       func track(_ pt: CGPoint) {
+        guard pt.x.isFinite && pt.y.isFinite else { return }
         anyPt = true
         if pt.x < minX { minX = pt.x }
         if pt.y < minY { minY = pt.y }
@@ -710,6 +849,27 @@ public struct Path: Equatable, @unchecked Sendable {
         .line(to: CGPoint(x: r.origin.x, y: r.origin.y + r.size.height)),
         .closeSubpath,
       ])
+      storage = .path(box)
+      return box
+    case .roundedRect(let fr):
+      let r = fr.rect
+      let box = PathBox(elements: [
+        .move(to: r.origin),
+        .line(to: CGPoint(x: r.origin.x + r.size.width, y: r.origin.y)),
+        .line(to: CGPoint(x: r.origin.x + r.size.width, y: r.origin.y + r.size.height)),
+        .line(to: CGPoint(x: r.origin.x, y: r.origin.y + r.size.height)),
+        .closeSubpath,
+      ])
+      storage = .path(box)
+      return box
+    case .stroked(let sp):
+      var inner = sp.path
+      let box = PathBox(elements: inner._ensureBox().elements)
+      storage = .path(box)
+      return box
+    case .trimmed(let tp):
+      var inner = tp.path
+      let box = PathBox(elements: inner._ensureBox().elements)
       storage = .path(box)
       return box
     }

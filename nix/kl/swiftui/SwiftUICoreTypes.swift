@@ -51,9 +51,13 @@ internal final class _SuiLock: @unchecked Sendable {
 
 internal protocol _SuiInvalidationHost: AnyObject {
   func _suiScheduleInvalidation()
-  func _suiStateSlot<V>(key: String, initial: () -> V) -> AnyLocation<V>
+  func _suiStateSlot<V>(key: String, existing: AnyLocation<V>?, initial: () -> V) -> AnyLocation<V>
   func _suiStateObject<T: ObservableObject>(key: String, create: () -> T) -> T
   func _suiTrackObservable<T: ObservableObject>(_ object: T)
+}
+
+internal protocol _SuiFieldInjector {
+  static func _suiBindAt(_ ptr: UnsafeMutableRawPointer, ctx: _SuiEvalContext, key: String)
 }
 
 internal final class _SuiWeakHostBox {
@@ -68,7 +72,8 @@ internal final class _SuiEvalContext {
   internal var env: EnvironmentValues
   internal var pathStack: [String] = []
   internal var nextChildIdx: [Int] = [0]
-  internal var propCounter: Int = 0
+  internal var propCounters: [Int] = [0]
+  internal var seenStableTags: [[String: Int]] = [[:]]
 
   internal init(host: (any _SuiInvalidationHost)?, env: EnvironmentValues) {
     self.host = host
@@ -80,37 +85,85 @@ internal final class _SuiEvalContext {
     nextChildIdx[nextChildIdx.count - 1] = idx &+ 1
     pathStack.append("\(tag)#\(idx)")
     nextChildIdx.append(0)
-    propCounter = 0
+    propCounters.append(0)
+    seenStableTags.append([:])
+  }
+
+  internal func pushStable(_ tag: String) {
+    let top = seenStableTags.count - 1
+    let dup = seenStableTags[top][tag, default: 0]
+    seenStableTags[top][tag] = dup &+ 1
+    if dup == 0 {
+      pathStack.append(tag)
+    } else {
+      pathStack.append("\(tag)~dup\(dup)")
+    }
+    nextChildIdx.append(0)
+    propCounters.append(0)
+    seenStableTags.append([:])
   }
 
   internal func pop() {
     if pathStack.count > 0 { pathStack.removeLast() }
     if nextChildIdx.count > 1 { nextChildIdx.removeLast() }
+    if propCounters.count > 1 { propCounters.removeLast() }
+    if seenStableTags.count > 1 { seenStableTags.removeLast() }
   }
 
   internal func nextPropKey(_ prefix: String) -> String {
-    let n = propCounter
-    propCounter &+= 1
+    let top = propCounters.count - 1
+    let n = propCounters[top]
+    propCounters[top] = n &+ 1
     return pathStack.joined(separator: "/") + ".\(prefix)\(n)"
   }
 }
 
 internal enum _SuiContextStack {
   private static let _lock = _SuiLock()
-  private static var _stack: [_SuiEvalContext] = []
+  private static var _perThread: [UInt64: [_SuiEvalContext]] = [:]
 
   internal static var current: _SuiEvalContext? {
-    return _lock.withLock { _stack.last }
+    let tid = kido_sui_thread_id()
+    return _lock.withLock { _perThread[tid]?.last }
   }
 
   internal static func withContext<R>(_ ctx: _SuiEvalContext, _ body: () -> R) -> R {
-    _lock.withLock { _stack.append(ctx) }
+    let tid = kido_sui_thread_id()
+    _lock.withLock {
+      _perThread[tid, default: []].append(ctx)
+    }
     defer {
-      let popped: _SuiEvalContext? = _lock.withLock { _stack.popLast() }
+      let popped: _SuiEvalContext? = _lock.withLock {
+        guard var arr = _perThread[tid], !arr.isEmpty else { return nil }
+        let last = arr.removeLast()
+        if arr.isEmpty {
+          _perThread.removeValue(forKey: tid)
+        } else {
+          _perThread[tid] = arr
+        }
+        return last
+      }
       _ = popped
     }
     return body()
   }
+}
+
+@inline(__always)
+internal func _suiFinite(_ v: CGFloat, fallback: CGFloat = 0) -> CGFloat {
+  return v.isFinite ? v : fallback
+}
+
+@inline(__always)
+internal func _suiFiniteD(_ v: Double, fallback: Double = 0) -> Double {
+  return v.isFinite ? v : fallback
+}
+
+@inline(__always)
+internal func _suiClampInt32(_ v: Int) -> Int32 {
+  if v > Int(Int32.max) { return Int32.max }
+  if v < Int(Int32.min) { return Int32.min }
+  return Int32(v)
 }
 
 /* --- Internal Graph & Bridging Types (ABI compatibility placeholders) --- */
@@ -218,6 +271,26 @@ public struct PresentationSizingContext {
   public init() {}
 }
 
+public struct _SceneInputs {
+  public init() {}
+}
+
+public struct _SceneOutputs {
+  public init() {}
+}
+
+public struct _CommandsInputs {
+  public init() {}
+}
+
+public struct _CommandsOutputs {
+  public init() {}
+}
+
+public struct _ResolvedCommands {
+  public init() {}
+}
+
 /* --- Platform-Portable Foundation Aliases (Identical __C.* ABI Mangling) --- */
 
 #if KIDO_SWIFTUI_HOST_TEST
@@ -231,16 +304,32 @@ public typealias _SuiUserDefaults = NSUserDefaults
 /* --- Log --- */
 
 public enum Log {
-  public static let runtimeIssuesLog: OSLog = {
-    let raw: AnyObject = kido_sui_runtime_issues_log()
-    return unsafeBitCast(raw, to: OSLog.self)
-  }()
+#if KIDO_SWIFTUI_HOST_TEST
+  public static let runtimeIssuesLog: OSLog = OSLog(
+    subsystem: "com.apple.runtime-issues",
+    category: "SwiftUI"
+  )
+#else
+  public static let runtimeIssuesLog: OSLog = OS_os_log.create(
+    subsystem: "com.apple.runtime-issues",
+    category: "SwiftUI"
+  )
+#endif
 }
 
 /* --- Geometry, Alignment, and Basic Value Types --- */
 
 public protocol AlignmentID {
   static func defaultValue(in context: ViewDimensions) -> CGFloat
+  static func _combineExplicit(childValue: CGFloat, _ n: Int, into parentValue: inout CGFloat?)
+}
+
+extension AlignmentID {
+  public static func _combineExplicit(childValue: CGFloat, _ n: Int, into parentValue: inout CGFloat?) {
+    if n == 0 || parentValue == nil {
+      parentValue = childValue
+    }
+  }
 }
 
 public struct ViewDimensions {
@@ -591,7 +680,7 @@ public struct SafeAreaRegions: OptionSet, Sendable {
 
   public static let container = SafeAreaRegions(rawValue: 1 << 0)
   public static let keyboard = SafeAreaRegions(rawValue: 1 << 1)
-  public static let all: SafeAreaRegions = [.container, .keyboard]
+  public static let all = SafeAreaRegions(rawValue: UInt.max)
 }
 
 @frozen
@@ -716,6 +805,7 @@ public enum UserInterfaceSizeClass: Equatable, Hashable, Sendable {
   case regular
 }
 
+@frozen
 public enum Visibility: CaseIterable, Equatable, Hashable, Sendable {
   case automatic
   case visible
@@ -773,20 +863,22 @@ public struct ButtonBorderShape: Equatable, Hashable, Sendable {
 }
 
 public struct ContentShapeKinds: OptionSet, Sendable {
-  public let rawValue: Int
+  public var rawValue: Int
   public init(rawValue: Int) { self.rawValue = rawValue }
   public static let interaction = ContentShapeKinds(rawValue: 1 << 0)
   public static let dragPreview = ContentShapeKinds(rawValue: 1 << 1)
   public static let contextMenuPreview = ContentShapeKinds(rawValue: 1 << 2)
   public static let hoverEffect = ContentShapeKinds(rawValue: 1 << 3)
-  public static let accessibility = ContentShapeKinds(rawValue: 1 << 4)
+  public static let focusEffect = ContentShapeKinds(rawValue: 1 << 4)
+  public static let accessibility = ContentShapeKinds(rawValue: 1 << 6)
 }
 
 public struct SubmitTriggers: OptionSet, Sendable {
-  public let rawValue: UInt32
-  public init(rawValue: UInt32) { self.rawValue = rawValue }
+  public typealias RawValue = Int
+  public let rawValue: Int
+  public init(rawValue: Int) { self.rawValue = rawValue }
   public static let text = SubmitTriggers(rawValue: 1 << 0)
-  public static let search = SubmitTriggers(rawValue: 1 << 1)
+  public static let search = SubmitTriggers(rawValue: 1 << 2)
 }
 
 public struct TextInputAutocapitalization: Equatable, Hashable, Sendable {
@@ -827,29 +919,75 @@ public struct ToolbarItemPlacement: Sendable {
   public static let keyboard = ToolbarItemPlacement(8)
 }
 
-public struct KeyboardShortcut: Equatable, Hashable, Sendable {
-  public struct Modifiers: OptionSet, Hashable, Sendable {
-    public let rawValue: Int
-    public init(rawValue: Int) { self.rawValue = rawValue }
-    public static let capsLock = Modifiers(rawValue: 1 << 0)
-    public static let shift = Modifiers(rawValue: 1 << 1)
-    public static let control = Modifiers(rawValue: 1 << 2)
-    public static let option = Modifiers(rawValue: 1 << 3)
-    public static let command = Modifiers(rawValue: 1 << 4)
-    public static let numericPad = Modifiers(rawValue: 1 << 5)
-    public static let all: Modifiers = [.capsLock, .shift, .control, .option, .command, .numericPad]
+@frozen
+public struct EventModifiers: OptionSet, Hashable, Sendable {
+  public let rawValue: Int
+  public init(rawValue: Int) { self.rawValue = rawValue }
+  public static let capsLock = EventModifiers(rawValue: 1 << 0)
+  public static let shift = EventModifiers(rawValue: 1 << 1)
+  public static let control = EventModifiers(rawValue: 1 << 2)
+  public static let option = EventModifiers(rawValue: 1 << 3)
+  public static let command = EventModifiers(rawValue: 1 << 4)
+  public static let numericPad = EventModifiers(rawValue: 1 << 5)
+  public static let function = EventModifiers(rawValue: 1 << 6)
+  public static let all: EventModifiers = [.capsLock, .shift, .control, .option, .command, .numericPad]
+}
+
+public struct KeyEquivalent: Hashable, Sendable, ExpressibleByExtendedGraphemeClusterLiteral {
+  public var character: Character
+
+  public init(_ character: Character) {
+    self.character = character
   }
 
-  public let key: Character
-  public let modifiers: Modifiers
+  public init(extendedGraphemeClusterLiteral value: Character) {
+    self.character = value
+  }
 
-  public init(_ key: Character, modifiers: Modifiers = .command) {
+  public static let upArrow = KeyEquivalent("\u{F700}")
+  public static let downArrow = KeyEquivalent("\u{F701}")
+  public static let leftArrow = KeyEquivalent("\u{F702}")
+  public static let rightArrow = KeyEquivalent("\u{F703}")
+  public static let escape = KeyEquivalent("\u{1B}")
+  public static let delete = KeyEquivalent("\u{7F}")
+  public static let deleteForward = KeyEquivalent("\u{F728}")
+  public static let home = KeyEquivalent("\u{F729}")
+  public static let end = KeyEquivalent("\u{F72B}")
+  public static let pageUp = KeyEquivalent("\u{F72C}")
+  public static let pageDown = KeyEquivalent("\u{F72D}")
+  public static let clear = KeyEquivalent("\u{F739}")
+  public static let tab = KeyEquivalent("\t")
+  public static let space = KeyEquivalent(" ")
+  public static let `return` = KeyEquivalent("\r")
+}
+
+public struct KeyboardShortcut: Equatable, Hashable, Sendable {
+  public struct Localization: Equatable, Hashable, Sendable {
+    internal let _raw: UInt8
+    internal init(_ raw: UInt8) { self._raw = raw }
+    public static let automatic = Localization(0)
+    public static let withoutMirroring = Localization(1)
+    public static let custom = Localization(2)
+  }
+
+  public var key: KeyEquivalent
+  public var modifiers: EventModifiers
+  public var localization: Localization
+
+  public init(_ key: KeyEquivalent, modifiers: EventModifiers = .command) {
     self.key = key
     self.modifiers = modifiers
+    self.localization = .automatic
   }
 
-  public static let defaultAction = KeyboardShortcut("\r", modifiers: [])
-  public static let cancelAction = KeyboardShortcut("\u{1B}", modifiers: [])
+  public init(_ key: KeyEquivalent, modifiers: EventModifiers = .command, localization: Localization) {
+    self.key = key
+    self.modifiers = modifiers
+    self.localization = localization
+  }
+
+  public static let defaultAction = KeyboardShortcut(.return, modifiers: [])
+  public static let cancelAction = KeyboardShortcut(.escape, modifiers: [])
 }
 
 /* --- Drag & Drop --- */

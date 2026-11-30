@@ -86,6 +86,7 @@
 @property (nonatomic, retain) UIColor *backgroundColor;
 @property (nonatomic, readonly, copy) NSArray *subviews;
 - (void)addSubview:(UIView *)view;
+- (void)bringSubviewToFront:(UIView *)view;
 - (void)removeFromSuperview;
 - (void)setNeedsLayout;
 - (void)layoutIfNeeded;
@@ -132,6 +133,13 @@
     [view retain];
     [view removeFromSuperview];
     view->_superview = self;
+    [_subviews addObject:view];
+    [view release];
+}
+- (void)bringSubviewToFront:(UIView *)view {
+    if (!view || view->_superview != self) return;
+    [view retain];
+    [_subviews removeObjectIdenticalTo:view];
     [_subviews addObject:view];
     [view release];
 }
@@ -213,9 +221,14 @@
 }
 @end
 
-@interface UITextField : UIView
+@interface UITextField : UIView {
+    id _target;
+    SEL _action;
+}
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic, copy) NSString *placeholder;
+- (void)addTarget:(id)target action:(SEL)action forControlEvents:(NSUInteger)events;
+- (void)sendActionsForControlEvents:(NSUInteger)events;
 @end
 
 @implementation UITextField
@@ -224,6 +237,17 @@
     [_text release];
     [_placeholder release];
     [super dealloc];
+}
+- (void)addTarget:(id)target action:(SEL)action forControlEvents:(NSUInteger)events {
+    (void)events;
+    _target = target;
+    _action = action;
+}
+- (void)sendActionsForControlEvents:(NSUInteger)events {
+    (void)events;
+    if (_target && _action && [_target respondsToSelector:_action]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(_target, _action, self);
+    }
 }
 @end
 

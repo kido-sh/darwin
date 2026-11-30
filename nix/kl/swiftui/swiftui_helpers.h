@@ -28,26 +28,24 @@ typedef struct kido_sui_rgba {
     double a;
 } kido_sui_rgba_t;
 
-/* Thread-safe non-recursive mutex & monotonic ID generator */
+/* Thread-safe non-recursive mutex, thread ID, & monotonic ID generator */
 void * _Nonnull kido_sui_mutex_create(void);
 void kido_sui_mutex_destroy(void * _Nonnull m);
 void kido_sui_mutex_lock(void * _Nonnull m);
 void kido_sui_mutex_unlock(void * _Nonnull m);
 uint64_t kido_sui_next_id(void);
+uint64_t kido_sui_thread_id(void);
 
 /* Coalesced main-queue async trampoline */
 void kido_sui_main_async(void (* _Nonnull fn)(void * _Nullable ctx), void * _Nullable ctx);
 bool kido_sui_is_main_thread(void);
 
-/* Runtime issues OSLog handle */
-NSObject * _Nonnull kido_sui_runtime_issues_log(void);
-
 /* Color conversions (bridged dynamically to NSColor and UIColor) */
 kido_sui_rgba_t kido_sui_rgba_from_nscolor(id _Nullable color);
 kido_sui_rgba_t kido_sui_rgba_from_uicolor(id _Nullable color);
-NSObject * _Nonnull kido_sui_nscolor_from_rgba(double r, double g, double b, double a)
+NSObject * _Nullable kido_sui_nscolor_from_rgba(double r, double g, double b, double a)
     __attribute__((ns_returns_retained));
-NSObject * _Nonnull kido_sui_uicolor_from_rgba(double r, double g, double b, double a)
+NSObject * _Nullable kido_sui_uicolor_from_rgba(double r, double g, double b, double a)
     __attribute__((ns_returns_retained));
 
 /* UserDefaults backing for @AppStorage */
@@ -83,8 +81,10 @@ NSObject * _Nullable kido_sui_ak_make_toggle(CGRect frame, const char * _Nonnull
 NSObject * _Nullable kido_sui_ak_make_textfield(CGRect frame, const char * _Nonnull text, const char * _Nonnull placeholder, void (^ _Nonnull onChange)(const char * _Nonnull))
     __attribute__((ns_returns_retained));
 void kido_sui_ak_apply_style(id _Nonnull view, CGRect frame, bool hasBg, kido_sui_rgba_t bg, double radius, double alpha, bool hidden, bool clip);
+void kido_sui_ak_set_frame(id _Nonnull view, CGRect frame);
 void kido_sui_ak_remove_subview(id _Nonnull view);
 void kido_sui_ak_add_subview(id _Nonnull parent, id _Nonnull child);
+void kido_sui_ak_bring_to_front(id _Nonnull parent, id _Nonnull child);
 void kido_sui_ak_set_needs_display(id _Nonnull view);
 void kido_sui_ak_run_app(id _Nonnull rootView, const char * _Nonnull title, double width, double height);
 
@@ -104,9 +104,12 @@ NSObject * _Nullable kido_sui_ui_make_image(CGRect frame, id _Nullable uiImage, 
 void kido_sui_ui_apply_style(id _Nonnull view, CGRect frame, bool hasBg, kido_sui_rgba_t bg, double radius, double alpha, bool hidden, bool clip, bool hitTest);
 void kido_sui_ui_remove_subview(id _Nonnull view);
 void kido_sui_ui_add_subview(id _Nonnull parent, id _Nonnull child);
+void kido_sui_ui_bring_to_front(id _Nonnull parent, id _Nonnull child);
 void kido_sui_ui_set_frame(id _Nonnull view, CGRect frame);
 void kido_sui_ui_trigger_button(id _Nonnull button);
 void kido_sui_ak_trigger_button(id _Nonnull button);
+void kido_sui_ui_trigger_textfield(id _Nonnull field, const char * _Nonnull newText);
+void kido_sui_ak_trigger_textfield(id _Nonnull field, const char * _Nonnull newText);
 
 #ifdef __cplusplus
 }

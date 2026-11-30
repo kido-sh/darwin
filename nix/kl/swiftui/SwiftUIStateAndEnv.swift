@@ -14,52 +14,164 @@ import Foundation
 @_exported import KidoSwiftUIShim
 @_implementationOnly import KidoSwiftUIHelpers
 
-/* --- Internal DynamicProperty Host Binder --- */
+/* --- Internal DynamicProperty Host & Field Binders --- */
 
 internal protocol _SuiDynamicPropertyBinder {
   func _suiBindToHost(_ host: any _SuiInvalidationHost)
 }
 
-extension State: _SuiDynamicPropertyBinder {
+extension State: _SuiDynamicPropertyBinder, _SuiFieldInjector {
   internal func _suiBindToHost(_ host: any _SuiInvalidationHost) {
     _location?._attach(host: host)
   }
+
+  internal mutating func _suiBindInPlace(ctx: _SuiEvalContext, key: String) {
+    guard let host = ctx.host else { return }
+    let slot = host._suiStateSlot(key: key, existing: _location) { self._value }
+    slot._attach(host: host)
+    _location = slot
+  }
+
+  internal static func _suiBindAt(_ ptr: UnsafeMutableRawPointer, ctx: _SuiEvalContext, key: String) {
+    ptr.assumingMemoryBound(to: Self.self).pointee._suiBindInPlace(ctx: ctx, key: key)
+  }
 }
 
-extension Binding: _SuiDynamicPropertyBinder {
+extension Binding: _SuiDynamicPropertyBinder, _SuiFieldInjector {
   internal func _suiBindToHost(_ host: any _SuiInvalidationHost) {
     location._attach(host: host)
   }
-}
 
-extension ObservedObject: _SuiDynamicPropertyBinder {
-  internal func _suiBindToHost(_ host: any _SuiInvalidationHost) {
-    host._suiTrackObservable(wrappedValue)
+  internal static func _suiBindAt(_ ptr: UnsafeMutableRawPointer, ctx: _SuiEvalContext, key: String) {
+    _ = key
+    if let host = ctx.host {
+      ptr.assumingMemoryBound(to: Self.self).pointee.location._attach(host: host)
+    }
   }
 }
 
-extension StateObject: _SuiDynamicPropertyBinder {
+extension ObservedObject: _SuiDynamicPropertyBinder, _SuiFieldInjector {
   internal func _suiBindToHost(_ host: any _SuiInvalidationHost) {
     host._suiTrackObservable(wrappedValue)
   }
+
+  internal static func _suiBindAt(_ ptr: UnsafeMutableRawPointer, ctx: _SuiEvalContext, key: String) {
+    _ = key
+    if let host = ctx.host {
+      host._suiTrackObservable(ptr.assumingMemoryBound(to: Self.self).pointee.wrappedValue)
+    }
+  }
 }
 
-extension AppStorage: _SuiDynamicPropertyBinder {
+extension StateObject: _SuiDynamicPropertyBinder, _SuiFieldInjector {
+  internal func _suiBindToHost(_ host: any _SuiInvalidationHost) {
+    if case .object(let obs) = storage {
+      host._suiTrackObservable(obs.wrappedValue)
+    }
+  }
+
+  internal mutating func _suiBindInPlace(ctx: _SuiEvalContext, key: String) {
+    guard let host = ctx.host else { return }
+    switch storage {
+    case .initially(let thunk):
+      let obj = host._suiStateObject(key: key, create: thunk)
+      host._suiTrackObservable(obj)
+      storage = .object(ObservedObject(wrappedValue: obj))
+    case .object(let obs):
+      host._suiTrackObservable(obs.wrappedValue)
+    }
+  }
+
+  internal static func _suiBindAt(_ ptr: UnsafeMutableRawPointer, ctx: _SuiEvalContext, key: String) {
+    ptr.assumingMemoryBound(to: Self.self).pointee._suiBindInPlace(ctx: ctx, key: key)
+  }
+}
+
+extension AppStorage: _SuiDynamicPropertyBinder, _SuiFieldInjector {
   internal func _suiBindToHost(_ host: any _SuiInvalidationHost) {
     location._attach(host: host)
   }
+
+  internal static func _suiBindAt(_ ptr: UnsafeMutableRawPointer, ctx: _SuiEvalContext, key: String) {
+    _ = key
+    if let host = ctx.host {
+      ptr.assumingMemoryBound(to: Self.self).pointee.location._attach(host: host)
+    }
+  }
 }
 
-extension FocusState: _SuiDynamicPropertyBinder {
+extension SceneStorage: _SuiDynamicPropertyBinder, _SuiFieldInjector {
+  internal func _suiBindToHost(_ host: any _SuiInvalidationHost) {
+    _location?._attach(host: host)
+  }
+
+  internal mutating func _suiBindInPlace(ctx: _SuiEvalContext, key: String) {
+    guard let host = ctx.host else { return }
+    let slotKey = "scene.\(_key)#\(key)"
+    let slot = host._suiStateSlot(key: slotKey, existing: _location) { self._value }
+    slot._attach(host: host)
+    _location = slot
+  }
+
+  internal static func _suiBindAt(_ ptr: UnsafeMutableRawPointer, ctx: _SuiEvalContext, key: String) {
+    ptr.assumingMemoryBound(to: Self.self).pointee._suiBindInPlace(ctx: ctx, key: key)
+  }
+}
+
+extension FocusState: _SuiDynamicPropertyBinder, _SuiFieldInjector {
   internal func _suiBindToHost(_ host: any _SuiInvalidationHost) {
     location?._attach(host: host)
   }
+
+  internal mutating func _suiBindInPlace(ctx: _SuiEvalContext, key: String) {
+    guard let host = ctx.host else { return }
+    let slot = host._suiStateSlot(key: key, existing: location) { self.value }
+    slot._attach(host: host)
+    location = slot
+  }
+
+  internal static func _suiBindAt(_ ptr: UnsafeMutableRawPointer, ctx: _SuiEvalContext, key: String) {
+    ptr.assumingMemoryBound(to: Self.self).pointee._suiBindInPlace(ctx: ctx, key: key)
+  }
 }
 
-/* --- DynamicProperty Protocol --- */
+extension GestureState: _SuiDynamicPropertyBinder, _SuiFieldInjector {
+  internal func _suiBindToHost(_ host: any _SuiInvalidationHost) {
+    state._suiBindToHost(host)
+  }
+
+  internal static func _suiBindAt(_ ptr: UnsafeMutableRawPointer, ctx: _SuiEvalContext, key: String) {
+    ptr.assumingMemoryBound(to: Self.self).pointee.state._suiBindInPlace(ctx: ctx, key: key)
+  }
+}
+
+extension Environment: _SuiFieldInjector {
+  internal static func _suiBindAt(_ ptr: UnsafeMutableRawPointer, ctx: _SuiEvalContext, key: String) {
+    _ = key
+    let typed = ptr.assumingMemoryBound(to: Self.self)
+    if case .keyPath(let kp) = typed.pointee.content {
+      typed.pointee.content = .value(ctx.env[keyPath: kp])
+    }
+  }
+}
+
+extension EnvironmentObject: _SuiFieldInjector {
+  internal static func _suiBindAt(_ ptr: UnsafeMutableRawPointer, ctx: _SuiEvalContext, key: String) {
+    _ = key
+    let typed = ptr.assumingMemoryBound(to: Self.self)
+    if let obj = ctx.env[keyPath: ObjectType.environmentStore] {
+      typed.pointee._store = obj
+      typed.pointee._seed &+= 1
+      ctx.host?._suiTrackObservable(obj)
+    } else if let existing = typed.pointee._store {
+      ctx.host?._suiTrackObservable(existing)
+    }
+  }
+}
+
+/* --- DynamicProperty Protocol (Exact Apple Requirement Order) --- */
 
 public protocol DynamicProperty {
-  mutating func update()
   static func _makeProperty<V>(
     in buffer: inout _DynamicPropertyBuffer,
     container: _GraphValue<V>,
@@ -67,10 +179,11 @@ public protocol DynamicProperty {
     inputs: inout _GraphInputs
   )
   static var _propertyBehaviors: UInt32 { get }
+  static var _propertyStorageSize: Int? { get }
+  mutating func update()
 }
 
 extension DynamicProperty {
-  public mutating func update() {}
   public static func _makeProperty<V>(
     in buffer: inout _DynamicPropertyBuffer,
     container: _GraphValue<V>,
@@ -78,6 +191,8 @@ extension DynamicProperty {
     inputs: inout _GraphInputs
   ) {}
   public static var _propertyBehaviors: UInt32 { return 0 }
+  public static var _propertyStorageSize: Int? { return nil }
+  public mutating func update() {}
 }
 
 /* --- AnyLocation Storage Graph (Thread-Safe, Weak-Host Invalidation) --- */
@@ -228,7 +343,7 @@ public struct State<Value>: DynamicProperty {
     self._value = value
     if let ctx = _SuiContextStack.current, let host = ctx.host {
       let key = ctx.nextPropKey("st")
-      self._location = host._suiStateSlot(key: key) { value }
+      self._location = host._suiStateSlot(key: key, existing: nil) { value }
     } else {
       self._location = _SuiBoxLocation(value)
     }
@@ -395,26 +510,6 @@ public struct ObservedObject<ObjectType: ObservableObject>: DynamicProperty {
 
 /* --- @StateObject (Exact @frozen ABI Layout: enum Storage) --- */
 
-internal enum _SuiStateObjectFallback {
-  private static let _lock = _SuiLock()
-  private static var _cache: [String: AnyObject] = [:]
-
-  internal static func getOrCreate<T: ObservableObject>(key: String, create: () -> T) -> T {
-    if let existing = _lock.withLock({ _cache[key] as? T }) {
-      return existing
-    }
-    let created = create()
-    let winner: T = _lock.withLock {
-      if let existing = _cache[key] as? T {
-        return existing
-      }
-      _cache[key] = created
-      return created
-    }
-    return winner
-  }
-}
-
 @frozen
 @propertyWrapper
 public struct StateObject<ObjectType: ObservableObject>: DynamicProperty {
@@ -442,7 +537,7 @@ public struct StateObject<ObjectType: ObservableObject>: DynamicProperty {
       return obs.wrappedValue
     case .initially(let thunk):
       if let ctx = _SuiContextStack.current, let host = ctx.host {
-        let key = ctx.nextPropKey("so")
+        let key = ctx.pathStack.joined(separator: "/") + ".so_unpatched_\(ObjectIdentifier(ObjectType.self))"
         let obj = host._suiStateObject(key: key, create: thunk)
         host._suiTrackObservable(obj)
         return obj
@@ -653,24 +748,49 @@ extension AppStorage where Value: ExpressibleByNilLiteral {
   }
 }
 
-/* --- @SceneStorage --- */
+/* --- @SceneStorage (Exact @frozen 56B ABI Layout) --- */
 
+@usableFromInline
+internal class SceneStorageTransformBox {
+  @usableFromInline
+  internal init() {}
+}
+
+@frozen
 @propertyWrapper
 public struct SceneStorage<Value>: DynamicProperty {
-  private var _storage: State<Value>
+  @usableFromInline
+  internal var _key: String
+  @usableFromInline
+  internal var _domain: String?
+  @usableFromInline
+  internal var _value: Value
+  @usableFromInline
+  internal var _location: AnyLocation<Value>?
+  @usableFromInline
+  internal var _transformBox: SceneStorageTransformBox
 
   public var wrappedValue: Value {
-    get { _storage.wrappedValue }
-    nonmutating set { _storage.wrappedValue = newValue }
+    get { return _location?._get() ?? _value }
+    nonmutating set { _location?._set(newValue, transaction: Transaction()) }
   }
 
   public var projectedValue: Binding<Value> {
-    return _storage.projectedValue
+    let loc = _location ?? _SuiBoxLocation(_value)
+    return Binding(transaction: Transaction(), location: loc, _value: loc._get())
   }
 
   public init(wrappedValue: Value, _ key: String) {
-    _ = key
-    self._storage = State(wrappedValue: wrappedValue)
+    self._key = key
+    self._domain = nil
+    self._value = wrappedValue
+    if let ctx = _SuiContextStack.current, let host = ctx.host {
+      let slotKey = "scene.\(key)#\(ctx.nextPropKey("sc"))"
+      self._location = host._suiStateSlot(key: slotKey, existing: nil) { wrappedValue }
+    } else {
+      self._location = _SuiBoxLocation(wrappedValue)
+    }
+    self._transformBox = SceneStorageTransformBox()
   }
 }
 
@@ -710,7 +830,7 @@ public struct FocusState<Value: Hashable>: DynamicProperty {
     self.resetValue = false
     if let ctx = _SuiContextStack.current, let host = ctx.host {
       let key = ctx.nextPropKey("fs")
-      self.location = host._suiStateSlot(key: key) { false }
+      self.location = host._suiStateSlot(key: key, existing: nil) { false }
     } else {
       self.location = _SuiBoxLocation(false)
     }
@@ -721,7 +841,7 @@ public struct FocusState<Value: Hashable>: DynamicProperty {
     self.resetValue = nil
     if let ctx = _SuiContextStack.current, let host = ctx.host {
       let key = ctx.nextPropKey("fs")
-      self.location = host._suiStateSlot(key: key) { nil }
+      self.location = host._suiStateSlot(key: key, existing: nil) { nil }
     } else {
       self.location = _SuiBoxLocation(nil)
     }
@@ -848,7 +968,13 @@ public struct EnvironmentValues {
   public var labelsHidden: Bool = false
   internal var _dismissAction: DismissAction = DismissAction()
 
-  public init() {}
+  public init() {
+    if let cur = _SuiContextStack.current {
+      self = cur.env
+    }
+  }
+
+  internal init(_empty: Void) {}
 
   public var dismiss: DismissAction {
     return _dismissAction
@@ -864,6 +990,30 @@ public struct EnvironmentValues {
     set {
       _storage[ObjectIdentifier(key)] = newValue
     }
+  }
+}
+
+internal struct _SuiEnvObjBox<T: ObservableObject>: Hashable {
+  internal init() {}
+}
+
+extension EnvironmentValues {
+  internal subscript<T: ObservableObject>(_envObj box: _SuiEnvObjBox<T>) -> T? {
+    get {
+      _ = box
+      return _envObjects[ObjectIdentifier(T.self)] as? T
+    }
+    set {
+      _ = box
+      _envObjects[ObjectIdentifier(T.self)] = newValue
+    }
+  }
+}
+
+extension ObservableObject {
+  @usableFromInline
+  internal static var environmentStore: WritableKeyPath<EnvironmentValues, Self?> {
+    return \EnvironmentValues.[_envObj: _SuiEnvObjBox<Self>()]
   }
 }
 
@@ -898,29 +1048,61 @@ public struct Environment<Value>: DynamicProperty {
   }
 }
 
+@frozen
 @propertyWrapper
 public struct EnvironmentObject<ObjectType: ObservableObject>: DynamicProperty {
-  private var _fallback: ObjectType?
+  @dynamicMemberLookup
+  @frozen
+  public struct Wrapper {
+    @usableFromInline
+    internal let root: ObjectType
 
-  public init() {
-    self._fallback = nil
+    @usableFromInline
+    internal init(root: ObjectType) {
+      self.root = root
+    }
+
+    public subscript<Subject>(
+      dynamicMember keyPath: ReferenceWritableKeyPath<ObjectType, Subject>
+    ) -> Binding<Subject> {
+      let loc = _SuiRefKeyPathLocation(root: root, keyPath: keyPath)
+      return Binding<Subject>(transaction: Transaction(), location: loc, _value: root[keyPath: keyPath])
+    }
   }
 
+  @usableFromInline
+  internal var _store: ObjectType?
+
+  @usableFromInline
+  internal var _seed: Int = 0
+
+  @inlinable
   public var wrappedValue: ObjectType {
-    if let ctx = _SuiContextStack.current,
-       let obj = ctx.env._envObjects[ObjectIdentifier(ObjectType.self)] as? ObjectType
-    {
-      ctx.host?._suiTrackObservable(obj)
-      return obj
+    get {
+      guard let store = _store else { error() }
+      return store
     }
-    if let fb = _fallback {
-      return fb
-    }
+  }
+
+  @usableFromInline
+  internal func error() -> Never {
     fatalError("No ObservableObject of type \(ObjectType.self) found in EnvironmentValues")
   }
 
-  public var projectedValue: ObservedObject<ObjectType>.Wrapper {
-    return ObservedObject<ObjectType>.Wrapper(root: wrappedValue)
+  public init() {
+    if let ctx = _SuiContextStack.current,
+       let obj = ctx.env[keyPath: ObjectType.environmentStore]
+    {
+      self._store = obj
+      ctx.host?._suiTrackObservable(obj)
+    } else {
+      self._store = nil
+    }
+    self._seed = 0
+  }
+
+  public var projectedValue: EnvironmentObject<ObjectType>.Wrapper {
+    return Wrapper(root: wrappedValue)
   }
 }
 

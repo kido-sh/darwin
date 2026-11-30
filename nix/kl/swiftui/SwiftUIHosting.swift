@@ -73,21 +73,44 @@ public struct NSViewControllerRepresentableContext<Representable: NSViewControll
   public let coordinator: Representable.Coordinator
   public var transaction: Transaction
   public var environment: EnvironmentValues
+
+  internal init(coordinator: Representable.Coordinator, transaction: Transaction, environment: EnvironmentValues) {
+    self.coordinator = coordinator
+    self.transaction = transaction
+    self.environment = environment
+  }
 }
 
 public protocol NSViewControllerRepresentable: View where Self.Body == Never {
   associatedtype NSViewControllerType: NSViewController
-  associatedtype Coordinator = Void
   func makeNSViewController(context: Self.Context) -> Self.NSViewControllerType
   func updateNSViewController(_ nsViewController: Self.NSViewControllerType, context: Self.Context)
   static func dismantleNSViewController(_ nsViewController: Self.NSViewControllerType, coordinator: Self.Coordinator)
+  associatedtype Coordinator = Void
   func makeCoordinator() -> Self.Coordinator
+  func _identifiedViewTree(in nsViewController: Self.NSViewControllerType) -> _IdentifiedViewTree
+  func sizeThatFits(_ proposal: ProposedViewSize, nsViewController: Self.NSViewControllerType, context: Self.Context) -> CGSize?
+  static var _invalidatesSizeOnConstraintChanges: Bool { get }
+  static func _layoutOptions(_ provider: Self.NSViewControllerType) -> Self.LayoutOptions
   typealias Context = NSViewControllerRepresentableContext<Self>
+  typealias LayoutOptions = _PlatformViewRepresentableLayoutOptions
 }
 
 extension NSViewControllerRepresentable {
   public static func dismantleNSViewController(_ nsViewController: Self.NSViewControllerType, coordinator: Self.Coordinator) {}
+  public func _identifiedViewTree(in nsViewController: Self.NSViewControllerType) -> _IdentifiedViewTree { return .empty }
+  public func sizeThatFits(_ proposal: ProposedViewSize, nsViewController: Self.NSViewControllerType, context: Self.Context) -> CGSize? { return nil }
+  public static var _invalidatesSizeOnConstraintChanges: Bool { return true }
+  public static func _layoutOptions(_ provider: Self.NSViewControllerType) -> Self.LayoutOptions { return [] }
   public var body: Never { fatalError("NSViewControllerRepresentable.body should never be called") }
+
+  public static func _makeView(view: _GraphValue<Self>, inputs: _ViewInputs) -> _ViewOutputs {
+    return _ViewOutputs()
+  }
+
+  public static func _makeViewList(view: _GraphValue<Self>, inputs: _ViewListInputs) -> _ViewListOutputs {
+    return _ViewListOutputs()
+  }
 }
 
 extension NSViewControllerRepresentable where Coordinator == Void {
@@ -152,21 +175,42 @@ public struct UIViewControllerRepresentableContext<Representable: UIViewControll
   public let coordinator: Representable.Coordinator
   public var transaction: Transaction
   public var environment: EnvironmentValues
+
+  internal init(coordinator: Representable.Coordinator, transaction: Transaction, environment: EnvironmentValues) {
+    self.coordinator = coordinator
+    self.transaction = transaction
+    self.environment = environment
+  }
 }
 
 public protocol UIViewControllerRepresentable: View where Self.Body == Never {
   associatedtype UIViewControllerType: UIViewController
-  associatedtype Coordinator = Void
   func makeUIViewController(context: Self.Context) -> Self.UIViewControllerType
   func updateUIViewController(_ uiViewController: Self.UIViewControllerType, context: Self.Context)
   static func dismantleUIViewController(_ uiViewController: Self.UIViewControllerType, coordinator: Self.Coordinator)
+  associatedtype Coordinator = Void
   func makeCoordinator() -> Self.Coordinator
+  func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: Self.UIViewControllerType, context: Self.Context) -> CGSize?
+  func _identifiedViewTree(in uiViewController: Self.UIViewControllerType) -> _IdentifiedViewTree
+  static func _layoutOptions(_ provider: Self.UIViewControllerType) -> Self.LayoutOptions
   typealias Context = UIViewControllerRepresentableContext<Self>
+  typealias LayoutOptions = _PlatformViewRepresentableLayoutOptions
 }
 
 extension UIViewControllerRepresentable {
   public static func dismantleUIViewController(_ uiViewController: Self.UIViewControllerType, coordinator: Self.Coordinator) {}
+  public func sizeThatFits(_ proposal: ProposedViewSize, uiViewController: Self.UIViewControllerType, context: Self.Context) -> CGSize? { return nil }
+  public func _identifiedViewTree(in uiViewController: Self.UIViewControllerType) -> _IdentifiedViewTree { return .empty }
+  public static func _layoutOptions(_ provider: Self.UIViewControllerType) -> Self.LayoutOptions { return [] }
   public var body: Never { fatalError("UIViewControllerRepresentable.body should never be called") }
+
+  public static func _makeView(view: _GraphValue<Self>, inputs: _ViewInputs) -> _ViewOutputs {
+    return _ViewOutputs()
+  }
+
+  public static func _makeViewList(view: _GraphValue<Self>, inputs: _ViewListInputs) -> _ViewListOutputs {
+    return _ViewListOutputs()
+  }
 }
 
 extension UIViewControllerRepresentable where Coordinator == Void {
@@ -245,7 +289,10 @@ internal indirect enum _SuiNode {
   case overlay(base: _SuiNode, overlay: _SuiNode, alignment: Alignment, isBackground: Bool)
   case representable(_SuiRepOps)
   case lifecycle(key: String, onAppear: (() -> Void)?, onDisappear: (() -> Void)?, child: _SuiNode)
+  case task(key: String, priority: TaskPriority, action: @Sendable () async -> Void, child: _SuiNode)
 }
+
+internal let kSuiMaxDepth: Int = 128
 
 internal protocol _SuiViewEvaluator {
   func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode
@@ -273,7 +320,7 @@ extension Group: _SuiViewEvaluator where Content: View {
 
 extension IDView: _SuiViewEvaluator {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
-    ctx.push("id_\(id.hashValue)")
+    ctx.pushStable("id.\(type(of: id)):\(String(describing: id))")
     defer { ctx.pop() }
     return _suiEvaluateView(content, in: ctx)
   }
@@ -316,7 +363,7 @@ extension _SuiArrayView: _SuiViewEvaluator {
 extension TupleView: _SuiViewEvaluator {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
     let mirror = Mirror(reflecting: value)
-    if mirror.children.isEmpty {
+    if mirror.displayStyle != .tuple {
       if let v = value as? any View {
         return _suiEvalExistential(v, in: ctx)
       }
@@ -339,7 +386,7 @@ extension ForEach: _SuiViewEvaluator where Content: View {
     var nodes: [_SuiNode] = []
     for el in data {
       let idVal = _idProvider(el)
-      ctx.push("fe_\(idVal.hashValue)")
+      ctx.pushStable("fe.\(type(of: idVal)):\(String(describing: idVal))")
       nodes.append(_suiEvaluateView(content(el), in: ctx))
       ctx.pop()
     }
@@ -570,10 +617,10 @@ extension ScrollView: _SuiViewEvaluator {
 extension GeometryReader: _SuiViewEvaluator {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
     let envCopy = ctx.env
-    let hostWeak = ctx.host
+    let hostRef = ctx.host
     let pathSnap = ctx.pathStack
     let bodyFn = content
-    return .geometry { proxy in
+    return .geometry { [weak hostWeak = hostRef] proxy in
       let subCtx = _SuiEvalContext(host: hostWeak, env: envCopy)
       subCtx.pathStack = pathSnap
       return _SuiContextStack.withContext(subCtx) {
@@ -629,15 +676,26 @@ extension _LayoutRoot: _SuiLayoutRootBridge {
   }
 }
 
+internal final class _SuiSubActionBox<Output> {
+  internal var action: (Output) -> Void
+  internal init(_ action: @escaping (Output) -> Void) {
+    self.action = action
+  }
+}
+
 extension SubscriptionView: _SuiViewEvaluator {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
     if let core = ctx.host as? _SuiHostCore {
       let key = ctx.nextPropKey("sub")
-      core._registerSubscription(key: key) { [publisher, action] in
-        publisher.sink { val in
-          action(val)
+      core._registerSubscription(
+        key: key,
+        action: action,
+        make: { [publisher] box in
+          publisher.sink { val in
+            box.action(val)
+          }
         }
-      }
+      )
     }
     return _suiEvaluateView(content, in: ctx)
   }
@@ -821,6 +879,10 @@ extension _SuiTagModifier: _SuiModifierEvaluator {
     if let tap = onTap {
       return .button(title: _suiExtractText(from: child) ?? "", fg: ctx.env.foregroundColor ?? .primary, action: tap, child: child)
     }
+    if let act = taskAction {
+      let key = ctx.nextPropKey("tsk")
+      return .task(key: key, priority: taskPriority ?? .userInitiated, action: act, child: child)
+    }
     if let isPres = presented, isPres.wrappedValue, let makeModal = modalContent {
       let modalNode = _suiEvaluateView(makeModal(), in: ctx)
       return .overlay(base: child, overlay: modalNode, alignment: .center, isBackground: false)
@@ -862,6 +924,37 @@ internal func _suiEvalNSRep<R: NSViewRepresentable>(_ rep: R, in ctx: _SuiEvalCo
   return .representable(ops)
 }
 
+internal func _suiEvalNSVCRep<R: NSViewControllerRepresentable>(_ rep: R, in ctx: _SuiEvalContext) -> _SuiNode {
+  let key = ctx.nextPropKey("nsvcrep")
+  let envSnap = ctx.env
+  let ops = _SuiRepOps(
+    key: key,
+    isUIKit: false,
+    makeView: {
+      let coord = rep.makeCoordinator()
+      let rctx = NSViewControllerRepresentableContext<R>(coordinator: coord, transaction: Transaction(), environment: envSnap)
+      let vc = rep.makeNSViewController(context: rctx)
+      rep.updateNSViewController(vc, context: rctx)
+      return (vc.view, (vc, coord))
+    },
+    updateView: { _, boxObj in
+      guard let pair = boxObj as? (R.NSViewControllerType, R.Coordinator) else { return }
+      let rctx = NSViewControllerRepresentableContext<R>(coordinator: pair.1, transaction: Transaction(), environment: envSnap)
+      rep.updateNSViewController(pair.0, context: rctx)
+    },
+    sizeThatFits: { prop, _, boxObj in
+      guard let pair = boxObj as? (R.NSViewControllerType, R.Coordinator) else { return nil }
+      let rctx = NSViewControllerRepresentableContext<R>(coordinator: pair.1, transaction: Transaction(), environment: envSnap)
+      return rep.sizeThatFits(prop, nsViewController: pair.0, context: rctx)
+    },
+    dismantleView: { _, boxObj in
+      guard let pair = boxObj as? (R.NSViewControllerType, R.Coordinator) else { return }
+      R.dismantleNSViewController(pair.0, coordinator: pair.1)
+    }
+  )
+  return .representable(ops)
+}
+
 internal func _suiEvalUIRep<R: UIViewRepresentable>(_ rep: R, in ctx: _SuiEvalContext) -> _SuiNode {
   let key = ctx.nextPropKey("uirep")
   let envSnap = ctx.env
@@ -893,44 +986,177 @@ internal func _suiEvalUIRep<R: UIViewRepresentable>(_ rep: R, in ctx: _SuiEvalCo
   return .representable(ops)
 }
 
-internal func _suiEvalExistential(_ v: any View, in ctx: _SuiEvalContext) -> _SuiNode {
-  return _suiEvaluateView(v, in: ctx)
+internal func _suiEvalUIVCRep<R: UIViewControllerRepresentable>(_ rep: R, in ctx: _SuiEvalContext) -> _SuiNode {
+  let key = ctx.nextPropKey("uivcrep")
+  let envSnap = ctx.env
+  let ops = _SuiRepOps(
+    key: key,
+    isUIKit: true,
+    makeView: {
+      let coord = rep.makeCoordinator()
+      let rctx = UIViewControllerRepresentableContext<R>(coordinator: coord, transaction: Transaction(), environment: envSnap)
+      let vc = rep.makeUIViewController(context: rctx)
+      rep.updateUIViewController(vc, context: rctx)
+      return (vc.view, (vc, coord))
+    },
+    updateView: { _, boxObj in
+      guard let pair = boxObj as? (R.UIViewControllerType, R.Coordinator) else { return }
+      let rctx = UIViewControllerRepresentableContext<R>(coordinator: pair.1, transaction: Transaction(), environment: envSnap)
+      rep.updateUIViewController(pair.0, context: rctx)
+    },
+    sizeThatFits: { prop, _, boxObj in
+      guard let pair = boxObj as? (R.UIViewControllerType, R.Coordinator) else { return nil }
+      let rctx = UIViewControllerRepresentableContext<R>(coordinator: pair.1, transaction: Transaction(), environment: envSnap)
+      return rep.sizeThatFits(prop, uiViewController: pair.0, context: rctx)
+    },
+    dismantleView: { _, boxObj in
+      guard let pair = boxObj as? (R.UIViewControllerType, R.Coordinator) else { return }
+      R.dismantleUIViewController(pair.0, coordinator: pair.1)
+    }
+  )
+  return .representable(ops)
 }
 
-internal func _suiEvaluateView<V: View>(_ view: V, in ctx: _SuiEvalContext) -> _SuiNode {
-  if let host = ctx.host {
-    let mirror = Mirror(reflecting: view)
-    for child in mirror.children {
-      if let binder = child.value as? any _SuiDynamicPropertyBinder {
-        binder._suiBindToHost(host)
+/* --- Swift 5 ABI StructMetadata Field-Offset DynamicProperty Injector --- */
+
+internal enum _SuiFieldOffsetCache {
+  private static let _lock = _SuiLock()
+  private static var _cache: [ObjectIdentifier: [Int]] = [:]
+
+  internal static func offsets(for type: Any.Type) -> [Int]? {
+    let tid = ObjectIdentifier(type)
+    if let hit = _lock.withLock({ _cache[tid] }) {
+      return hit
+    }
+    let meta = unsafeBitCast(type, to: UnsafeRawPointer.self)
+    let kind = meta.load(as: UInt.self)
+    // Swift 5 ABI MetadataKind::Struct == 0x200
+    guard kind == 0x200 else { return nil }
+    let desc = meta.load(fromByteOffset: MemoryLayout<UInt>.stride, as: UnsafeRawPointer.self)
+    let numFields = Int(desc.load(fromByteOffset: 20, as: UInt32.self))
+    let vecWordOff = Int(desc.load(fromByteOffset: 24, as: UInt32.self))
+    var res: [Int] = []
+    if numFields > 0 && vecWordOff > 0 {
+      res.reserveCapacity(numFields)
+      let vecBase = meta.advanced(by: vecWordOff * MemoryLayout<UInt>.stride)
+      for i in 0..<numFields {
+        res.append(Int(vecBase.load(fromByteOffset: i * 4, as: UInt32.self)))
       }
     }
+    _lock.withLock { _cache[tid] = res }
+    return res
   }
+}
+
+internal func _suiUpdateDynamicPropertyAt<P: DynamicProperty>(_ type: P.Type, ptr: UnsafeMutableRawPointer) {
+  ptr.assumingMemoryBound(to: P.self).pointee.update()
+}
+
+internal func _suiInjectStructFields(
+  basePtr: UnsafeMutableRawPointer,
+  byteCount: Int,
+  value: Any,
+  type: Any.Type,
+  in ctx: _SuiEvalContext,
+  depth: Int
+) {
+  guard depth < 16 else { return }
+  let mirror = Mirror(reflecting: value)
+  guard mirror.displayStyle == .struct else { return }
+  guard let offsets = _SuiFieldOffsetCache.offsets(for: type) else {
+    if let host = ctx.host {
+      for child in mirror.children {
+        if let binder = child.value as? any _SuiDynamicPropertyBinder {
+          binder._suiBindToHost(host)
+        }
+      }
+    }
+    return
+  }
+  var idx = 0
+  for child in mirror.children {
+    guard idx < offsets.count else { break }
+    let off = offsets[idx]
+    idx += 1
+    guard off >= 0 && off <= byteCount else { continue }
+    let fieldPtr = basePtr.advanced(by: off)
+    let fieldType: Any.Type = Swift.type(of: child.value)
+    if let injType = fieldType as? any _SuiFieldInjector.Type {
+      let propKey = ctx.nextPropKey("dp\(idx - 1)_")
+      injType._suiBindAt(fieldPtr, ctx: ctx, key: propKey)
+    } else if let dpType = fieldType as? any DynamicProperty.Type {
+      ctx.push("dp\(idx - 1)")
+      _suiInjectStructFields(
+        basePtr: fieldPtr,
+        byteCount: byteCount - off,
+        value: child.value,
+        type: fieldType,
+        in: ctx,
+        depth: depth + 1
+      )
+      _suiUpdateDynamicPropertyAt(dpType, ptr: fieldPtr)
+      ctx.pop()
+    }
+  }
+}
+
+internal func _suiEvalExistential(_ v: any View, in ctx: _SuiEvalContext, depth: Int = 0) -> _SuiNode {
+  return _suiEvaluateView(v, in: ctx, depth: depth)
+}
+
+internal func _suiEvaluateView<V: View>(_ view: V, in ctx: _SuiEvalContext, depth: Int = 0) -> _SuiNode {
+  guard depth < kSuiMaxDepth else { return .empty }
+  // Fast path: built-in primitive views do not hold user DynamicProperty fields.
   if let eval = view as? any _SuiViewEvaluator {
     return eval._suiEval(in: ctx)
   }
-  if let nsRep = view as? any NSViewRepresentable {
+  ctx.push(String(describing: V.self))
+  defer { ctx.pop() }
+
+  var mutableView = view
+  let size = MemoryLayout<V>.size
+  if size > 0 {
+    withUnsafeMutableBytes(of: &mutableView) { buf in
+      if let base = buf.baseAddress {
+        _suiInjectStructFields(
+          basePtr: base,
+          byteCount: buf.count,
+          value: view,
+          type: V.self,
+          in: ctx,
+          depth: 0
+        )
+      }
+    }
+  }
+
+  if let nsRep = mutableView as? any NSViewRepresentable {
     return _suiEvalNSRep(nsRep, in: ctx)
   }
-  if let uiRep = view as? any UIViewRepresentable {
+  if let nsVCRep = mutableView as? any NSViewControllerRepresentable {
+    return _suiEvalNSVCRep(nsVCRep, in: ctx)
+  }
+  if let uiRep = mutableView as? any UIViewRepresentable {
     return _suiEvalUIRep(uiRep, in: ctx)
+  }
+  if let uiVCRep = mutableView as? any UIViewControllerRepresentable {
+    return _suiEvalUIVCRep(uiVCRep, in: ctx)
   }
   if V.Body.self == Never.self {
     return .empty
   }
-  ctx.push(String(describing: V.self))
-  defer { ctx.pop() }
-  return _suiEvaluateView(view.body, in: ctx)
+  return _suiEvaluateView(mutableView.body, in: ctx, depth: depth + 1)
 }
 
-internal func _suiFlatten(_ node: _SuiNode) -> [_SuiNode] {
+internal func _suiFlatten(_ node: _SuiNode, depth: Int = 0) -> [_SuiNode] {
+  guard depth < kSuiMaxDepth else { return [] }
   switch node {
   case .empty:
     return []
   case .group(let children):
     var out: [_SuiNode] = []
     for c in children {
-      out.append(contentsOf: _suiFlatten(c))
+      out.append(contentsOf: _suiFlatten(c, depth: depth + 1))
     }
     return out
   default:
@@ -938,18 +1164,19 @@ internal func _suiFlatten(_ node: _SuiNode) -> [_SuiNode] {
   }
 }
 
-internal func _suiExtractText(from node: _SuiNode) -> String? {
+internal func _suiExtractText(from node: _SuiNode, depth: Int = 0) -> String? {
+  guard depth < kSuiMaxDepth else { return nil }
   switch node {
   case .text(let s, _, _, _): return s
   case .group(let cs), .vstack(_, _, let cs), .hstack(_, _, let cs), .zstack(_, let cs):
     for c in cs {
-      if let s = _suiExtractText(from: c) { return s }
+      if let s = _suiExtractText(from: c, depth: depth + 1) { return s }
     }
     return nil
   case .fixedFrame(_, _, _, let c), .flexFrame(_, _, _, _, _, _, _, let c),
        .padding(_, let c), .styled(_, let c), .lifecycle(_, _, _, let c),
-       .overlay(let c, _, _, _):
-    return _suiExtractText(from: c)
+       .task(_, _, _, let c), .overlay(let c, _, _, _):
+    return _suiExtractText(from: c, depth: depth + 1)
   default:
     return nil
   }
@@ -962,22 +1189,44 @@ internal struct _SuiLaidOutItem {
   internal let node: _SuiNode
 }
 
-internal func _suiIsFlexible(_ node: _SuiNode) -> Bool {
+internal func _suiIsFlexible(_ node: _SuiNode, depth: Int = 0) -> Bool {
+  guard depth < kSuiMaxDepth else { return false }
   switch node {
   case .spacer, .color, .shape, .geometry, .scroll:
     return true
   case .flexFrame(_, _, let maxW, _, _, let maxH, _, _):
     return maxW == .infinity || maxH == .infinity
-  case .styled(_, let c), .lifecycle(_, _, _, let c), .padding(_, let c):
-    return _suiIsFlexible(c)
+  case .styled(_, let c), .lifecycle(_, _, _, let c), .task(_, _, _, let c), .padding(_, let c):
+    return _suiIsFlexible(c, depth: depth + 1)
   default:
     return false
   }
 }
 
-internal func _suiMeasure(_ node: _SuiNode, proposal: ProposedViewSize, mounted: [String: (AnyObject, Any)]) -> CGSize {
-  let propW = proposal.width ?? 320
-  let propH = proposal.height ?? 240
+internal func _suiSafeSize(_ w: CGFloat, _ h: CGFloat) -> CGSize {
+  return CGSize(width: max(0, _suiFinite(w, fallback: 0)), height: max(0, _suiFinite(h, fallback: 0)))
+}
+
+internal func _suiSafeRect(_ x: CGFloat, _ y: CGFloat, _ w: CGFloat, _ h: CGFloat) -> CGRect {
+  return CGRect(
+    origin: CGPoint(x: _suiFinite(x, fallback: 0), y: _suiFinite(y, fallback: 0)),
+    size: _suiSafeSize(w, h)
+  )
+}
+
+internal func _suiMeasure(
+  _ node: _SuiNode,
+  proposal: ProposedViewSize,
+  mounted: [String: (AnyObject, Any)],
+  depth: Int = 0
+) -> CGSize {
+  guard depth < kSuiMaxDepth else { return CGSize(width: 0, height: 0) }
+  let rawPropW = proposal.width.map { _suiFinite($0, fallback: 320) }
+  let rawPropH = proposal.height.map { _suiFinite($0, fallback: 240) }
+  let propW = max(0, rawPropW ?? 320)
+  let propH = max(0, rawPropH ?? 240)
+  let safeProp = ProposedViewSize(width: rawPropW.map { max(0, $0) }, height: rawPropH.map { max(0, $0) })
+
   switch node {
   case .empty:
     return CGSize(width: 0, height: 0)
@@ -985,71 +1234,77 @@ internal func _suiMeasure(_ node: _SuiNode, proposal: ProposedViewSize, mounted:
     var w: CGFloat = 0
     var h: CGFloat = 0
     for c in children {
-      let s = _suiMeasure(c, proposal: proposal, mounted: mounted)
+      let s = _suiMeasure(c, proposal: safeProp, mounted: mounted, depth: depth + 1)
       w = max(w, s.width)
       h = max(h, s.height)
     }
-    return CGSize(width: w, height: h)
+    return _suiSafeSize(w, h)
   case .text(let str, let font, _, _):
-    let pt = font.provider.size
-    let estW = min(propW, max(pt * 0.6, CGFloat(str.count) * pt * 0.58))
-    let lines = max(1, Int((Double(CGFloat(str.count) * pt * 0.58) / max(1.0, Double(propW))).rounded(.up)))
-    let estH = CGFloat(lines) * (pt * 1.35)
-    return CGSize(width: estW, height: estH)
+    let pt = max(1, _suiFinite(font.provider.size, fallback: 14))
+    let rawW = max(pt * 0.6, CGFloat(str.count) * pt * 0.58)
+    let estW = min(propW, rawW)
+    let denom = max(1.0, Double(propW))
+    let rawLines = (Double(CGFloat(str.count) * pt * 0.58) / denom).rounded(.up)
+    let clampedLines = min(10000.0, max(1.0, _suiFiniteD(rawLines, fallback: 1.0)))
+    let estH = CGFloat(Int(clampedLines)) * (pt * 1.35)
+    return _suiSafeSize(estW, estH)
   case .color, .shape:
-    return CGSize(width: proposal.width ?? 10, height: proposal.height ?? 10)
+    return _suiSafeSize(safeProp.width ?? 10, safeProp.height ?? 10)
   case .image(let img):
     if img.provider.resizable {
-      return CGSize(width: proposal.width ?? 24, height: proposal.height ?? 24)
+      return _suiSafeSize(safeProp.width ?? 24, safeProp.height ?? 24)
     }
     return CGSize(width: 20, height: 20)
   case .spacer(let minLen):
-    let m = minLen ?? 8
+    let m = max(0, _suiFinite(minLen ?? 8, fallback: 8))
     return CGSize(width: m, height: m)
   case .divider:
-    return CGSize(width: proposal.width ?? 10, height: 1)
+    return _suiSafeSize(safeProp.width ?? 10, 1)
   case .button(let title, _, _, let child):
     if let c = child {
-      let cs = _suiMeasure(c, proposal: proposal, mounted: mounted)
-      return CGSize(width: max(cs.width, 24), height: max(cs.height, 22))
+      let cs = _suiMeasure(c, proposal: safeProp, mounted: mounted, depth: depth + 1)
+      return _suiSafeSize(max(cs.width, 24), max(cs.height, 22))
     }
-    return CGSize(width: max(44, CGFloat(title.count) * 8.5 + 16), height: 28)
+    return _suiSafeSize(max(44, CGFloat(title.count) * 8.5 + 16), 28)
   case .toggle(let title, _):
-    return CGSize(width: max(60, CGFloat(title.count) * 8.5 + 36), height: 26)
+    return _suiSafeSize(max(60, CGFloat(title.count) * 8.5 + 36), 26)
   case .textField(_, _):
-    return CGSize(width: min(propW, 200), height: 28)
+    return _suiSafeSize(min(propW, 200), 28)
   case .progress:
-    return CGSize(width: min(propW, 120), height: 20)
-  case .vstack(_, let spacing, let children):
+    return _suiSafeSize(min(propW, 120), 20)
+  case .vstack(_, let rawSpacing, let children):
     if children.isEmpty { return CGSize(width: 0, height: 0) }
+    let spacing = max(0, _suiFinite(rawSpacing, fallback: 8))
     var totalH: CGFloat = CGFloat(max(0, children.count - 1)) * spacing
     var maxW: CGFloat = 0
     for c in children {
-      let s = _suiMeasure(c, proposal: ProposedViewSize(width: proposal.width, height: nil), mounted: mounted)
+      let s = _suiMeasure(c, proposal: ProposedViewSize(width: safeProp.width, height: nil), mounted: mounted, depth: depth + 1)
       maxW = max(maxW, s.width)
       totalH += s.height
     }
-    return CGSize(width: maxW, height: totalH)
-  case .hstack(_, let spacing, let children):
+    return _suiSafeSize(maxW, totalH)
+  case .hstack(_, let rawSpacing, let children):
     if children.isEmpty { return CGSize(width: 0, height: 0) }
+    let spacing = max(0, _suiFinite(rawSpacing, fallback: 8))
     var totalW: CGFloat = CGFloat(max(0, children.count - 1)) * spacing
     var maxH: CGFloat = 0
     for c in children {
-      let s = _suiMeasure(c, proposal: ProposedViewSize(width: nil, height: proposal.height), mounted: mounted)
+      let s = _suiMeasure(c, proposal: ProposedViewSize(width: nil, height: safeProp.height), mounted: mounted, depth: depth + 1)
       totalW += s.width
       maxH = max(maxH, s.height)
     }
-    return CGSize(width: totalW, height: maxH)
+    return _suiSafeSize(totalW, maxH)
   case .zstack(_, let children):
     var maxW: CGFloat = 0
     var maxH: CGFloat = 0
     for c in children {
-      let s = _suiMeasure(c, proposal: proposal, mounted: mounted)
+      let s = _suiMeasure(c, proposal: safeProp, mounted: mounted, depth: depth + 1)
       maxW = max(maxW, s.width)
       maxH = max(maxH, s.height)
     }
-    return CGSize(width: maxW, height: maxH)
-  case .vgrid(let cols, _, let spacing, let children):
+    return _suiSafeSize(maxW, maxH)
+  case .vgrid(let cols, _, let rawSpacing, let children):
+    let spacing = max(0, _suiFinite(rawSpacing, fallback: 8))
     let colCount = max(1, _suiGridColCount(cols, availableWidth: propW))
     let colW = max(1, (propW - CGFloat(colCount - 1) * spacing) / CGFloat(colCount))
     let rows = (children.count + colCount - 1) / colCount
@@ -1059,105 +1314,129 @@ internal func _suiMeasure(_ node: _SuiNode, proposal: ProposedViewSize, mounted:
       for cIdx in 0..<colCount {
         let i = r * colCount + cIdx
         if i < children.count {
-          let s = _suiMeasure(children[i], proposal: ProposedViewSize(width: colW, height: nil), mounted: mounted)
+          let s = _suiMeasure(children[i], proposal: ProposedViewSize(width: colW, height: nil), mounted: mounted, depth: depth + 1)
           rowH = max(rowH, s.height)
         }
       }
       totalH += rowH
     }
-    return CGSize(width: propW, height: totalH)
+    return _suiSafeSize(propW, totalH)
   case .scroll(_, let child):
-    let cs = _suiMeasure(child, proposal: proposal, mounted: mounted)
-    return CGSize(width: proposal.width ?? cs.width, height: proposal.height ?? cs.height)
+    let cs = _suiMeasure(child, proposal: safeProp, mounted: mounted, depth: depth + 1)
+    return _suiSafeSize(safeProp.width ?? cs.width, safeProp.height ?? cs.height)
   case .geometry:
-    return CGSize(width: propW, height: propH)
+    return _suiSafeSize(propW, propH)
   case .customLayout(let measureFn, _, let children):
+    let nextDepth = depth + 1
     let subviews = LayoutSubviews(children.map { child in
       LayoutSubview(
-        measure: { p in _suiMeasure(child, proposal: p, mounted: mounted) },
+        measure: { p in _suiMeasure(child, proposal: p, mounted: mounted, depth: nextDepth) },
         place: { _, _, _ in }
       )
     })
-    return measureFn(proposal, subviews)
-  case .fixedFrame(let w, let h, _, let child):
-    let subProp = ProposedViewSize(width: w ?? proposal.width, height: h ?? proposal.height)
-    let cs = _suiMeasure(child, proposal: subProp, mounted: mounted)
-    return CGSize(width: w ?? cs.width, height: h ?? cs.height)
+    let s = measureFn(safeProp, subviews)
+    return _suiSafeSize(s.width, s.height)
+  case .fixedFrame(let rawW, let rawH, _, let child):
+    let w = rawW.map { max(0, _suiFinite($0, fallback: 0)) }
+    let h = rawH.map { max(0, _suiFinite($0, fallback: 0)) }
+    let subProp = ProposedViewSize(width: w ?? safeProp.width, height: h ?? safeProp.height)
+    let cs = _suiMeasure(child, proposal: subProp, mounted: mounted, depth: depth + 1)
+    return _suiSafeSize(w ?? cs.width, h ?? cs.height)
   case .flexFrame(let minW, let idealW, let maxW, let minH, let idealH, let maxH, _, let child):
-    var subW = proposal.width ?? idealW
-    if let mw = maxW, let sw = subW { subW = min(sw, mw) }
-    if let mn = minW, let sw = subW { subW = max(sw, mn) }
-    var subH = proposal.height ?? idealH
-    if let mh = maxH, let sh = subH { subH = min(sh, mh) }
-    if let mn = minH, let sh = subH { subH = max(sh, mn) }
-    let cs = _suiMeasure(child, proposal: ProposedViewSize(width: subW, height: subH), mounted: mounted)
+    let safeMinW = minW.map { max(0, _suiFinite($0, fallback: 0)) }
+    let safeIdealW = idealW.map { max(0, _suiFinite($0, fallback: 0)) }
+    let safeMinH = minH.map { max(0, _suiFinite($0, fallback: 0)) }
+    let safeIdealH = idealH.map { max(0, _suiFinite($0, fallback: 0)) }
+    var subW = safeProp.width ?? safeIdealW
+    if let mw = maxW, mw.isFinite, let sw = subW { subW = min(sw, max(0, mw)) }
+    if let mn = safeMinW, let sw = subW { subW = max(sw, mn) }
+    var subH = safeProp.height ?? safeIdealH
+    if let mh = maxH, mh.isFinite, let sh = subH { subH = min(sh, max(0, mh)) }
+    if let mn = safeMinH, let sh = subH { subH = max(sh, mn) }
+    let cs = _suiMeasure(child, proposal: ProposedViewSize(width: subW, height: subH), mounted: mounted, depth: depth + 1)
     var rw = cs.width
-    if let mn = minW { rw = max(rw, mn) }
+    if let mn = safeMinW { rw = max(rw, mn) }
     if let mw = maxW {
-      if mw == .infinity, let pw = proposal.width { rw = max(rw, pw) }
-      else { rw = min(rw, mw) }
+      if mw == .infinity, let pw = safeProp.width { rw = max(rw, pw) }
+      else if mw.isFinite { rw = min(rw, max(0, mw)) }
     }
     var rh = cs.height
-    if let mn = minH { rh = max(rh, mn) }
+    if let mn = safeMinH { rh = max(rh, mn) }
     if let mh = maxH {
-      if mh == .infinity, let ph = proposal.height { rh = max(rh, ph) }
-      else { rh = min(rh, mh) }
+      if mh == .infinity, let ph = safeProp.height { rh = max(rh, ph) }
+      else if mh.isFinite { rh = min(rh, max(0, mh)) }
     }
-    return CGSize(width: rw, height: rh)
+    return _suiSafeSize(rw, rh)
   case .padding(let ins, let child):
-    let subW = proposal.width.map { max(0, $0 - ins.leading - ins.trailing) }
-    let subH = proposal.height.map { max(0, $0 - ins.top - ins.bottom) }
-    let cs = _suiMeasure(child, proposal: ProposedViewSize(width: subW, height: subH), mounted: mounted)
-    return CGSize(width: cs.width + ins.leading + ins.trailing, height: cs.height + ins.top + ins.bottom)
-  case .styled(_, let child), .lifecycle(_, _, _, let child), .overlay(let child, _, _, _):
-    return _suiMeasure(child, proposal: proposal, mounted: mounted)
+    let t = _suiFinite(ins.top, fallback: 0)
+    let l = _suiFinite(ins.leading, fallback: 0)
+    let b = _suiFinite(ins.bottom, fallback: 0)
+    let r = _suiFinite(ins.trailing, fallback: 0)
+    let subW = safeProp.width.map { max(0, $0 - l - r) }
+    let subH = safeProp.height.map { max(0, $0 - t - b) }
+    let cs = _suiMeasure(child, proposal: ProposedViewSize(width: subW, height: subH), mounted: mounted, depth: depth + 1)
+    return _suiSafeSize(cs.width + l + r, cs.height + t + b)
+  case .styled(_, let child), .lifecycle(_, _, _, let child), .task(_, _, _, let child), .overlay(let child, _, _, _):
+    return _suiMeasure(child, proposal: safeProp, mounted: mounted, depth: depth + 1)
   case .representable(let ops):
-    if let pair = mounted[ops.key], let sz = ops.sizeThatFits(proposal, pair.0, pair.1) {
-      return sz
+    if let pair = mounted[ops.key], let sz = ops.sizeThatFits(safeProp, pair.0, pair.1) {
+      return _suiSafeSize(sz.width, sz.height)
     }
-    return CGSize(width: propW, height: propH)
+    return _suiSafeSize(propW, propH)
   }
 }
 
 internal func _suiGridColCount(_ cols: [GridItem], availableWidth: CGFloat) -> Int {
   guard !cols.isEmpty else { return 1 }
   if cols.count == 1, case .adaptive(let minW, _) = cols[0].size {
-    return max(1, Int(availableWidth / max(1, minW)))
+    let safeAvail = max(0, _suiFinite(availableWidth, fallback: 0))
+    let safeMin = max(1, _suiFinite(minW, fallback: 1))
+    let ratio = Double(safeAvail) / Double(safeMin)
+    let clamped = min(1024.0, max(1.0, _suiFiniteD(ratio, fallback: 1.0)))
+    return Int(clamped)
   }
-  return cols.count
+  return min(1024, max(1, cols.count))
 }
 
 internal func _suiAlignOffsetX(_ alignment: HorizontalAlignment, containerW: CGFloat, childW: CGFloat) -> CGFloat {
+  let cw = _suiFinite(containerW, fallback: 0)
+  let sw = _suiFinite(childW, fallback: 0)
   switch alignment.key._rawBits {
   case AlignmentKey._leadingBits: return 0
-  case AlignmentKey._trailingBits: return max(0, containerW - childW)
-  default: return (containerW - childW) * 0.5
+  case AlignmentKey._trailingBits: return max(0, cw - sw)
+  default: return (cw - sw) * 0.5
   }
 }
 
 internal func _suiAlignOffsetY(_ alignment: VerticalAlignment, containerH: CGFloat, childH: CGFloat) -> CGFloat {
+  let ch = _suiFinite(containerH, fallback: 0)
+  let sh = _suiFinite(childH, fallback: 0)
   switch alignment.key._rawBits {
   case AlignmentKey._topBits: return 0
-  case AlignmentKey._bottomBits: return max(0, containerH - childH)
-  default: return (containerH - childH) * 0.5
+  case AlignmentKey._bottomBits: return max(0, ch - sh)
+  default: return (ch - sh) * 0.5
   }
 }
 
 internal func _suiCollectFrames(
   _ node: _SuiNode,
-  in rect: CGRect,
+  in rawRect: CGRect,
   mounted: [String: (AnyObject, Any)],
-  into out: inout [_SuiLaidOutItem]
+  into out: inout [_SuiLaidOutItem],
+  depth: Int = 0
 ) {
+  guard depth < kSuiMaxDepth else { return }
+  let rect = _suiSafeRect(rawRect.origin.x, rawRect.origin.y, rawRect.size.width, rawRect.size.height)
   switch node {
   case .empty:
     return
   case .group(let children):
     for c in children {
-      _suiCollectFrames(c, in: rect, mounted: mounted, into: &out)
+      _suiCollectFrames(c, in: rect, mounted: mounted, into: &out, depth: depth + 1)
     }
-  case .vstack(let align, let spacing, let children):
+  case .vstack(let align, let rawSpacing, let children):
     guard !children.isEmpty else { return }
+    let spacing = max(0, _suiFinite(rawSpacing, fallback: 8))
     let totalSpacing = CGFloat(max(0, children.count - 1)) * spacing
     var sizes: [CGSize] = []
     var flexIndices: [Int] = []
@@ -1167,7 +1446,7 @@ internal func _suiCollectFrames(
         sizes.append(CGSize(width: rect.size.width, height: 0))
         flexIndices.append(idx)
       } else {
-        let s = _suiMeasure(c, proposal: ProposedViewSize(width: rect.size.width, height: nil), mounted: mounted)
+        let s = _suiMeasure(c, proposal: ProposedViewSize(width: rect.size.width, height: nil), mounted: mounted, depth: depth + 1)
         sizes.append(s)
         fixedH += s.height
       }
@@ -1175,18 +1454,19 @@ internal func _suiCollectFrames(
     let remH = max(0, rect.size.height - fixedH - totalSpacing)
     let perFlex = flexIndices.isEmpty ? 0 : remH / CGFloat(flexIndices.count)
     for idx in flexIndices {
-      let s = _suiMeasure(children[idx], proposal: ProposedViewSize(width: rect.size.width, height: perFlex), mounted: mounted)
-      sizes[idx] = CGSize(width: min(rect.size.width, s.width), height: perFlex)
+      let s = _suiMeasure(children[idx], proposal: ProposedViewSize(width: rect.size.width, height: perFlex), mounted: mounted, depth: depth + 1)
+      sizes[idx] = _suiSafeSize(min(rect.size.width, s.width), perFlex)
     }
     var curY = rect.origin.y
     for (idx, c) in children.enumerated() {
       let s = sizes[idx]
       let ox = rect.origin.x + _suiAlignOffsetX(align, containerW: rect.size.width, childW: s.width)
-      _suiCollectFrames(c, in: CGRect(origin: CGPoint(x: ox, y: curY), size: s), mounted: mounted, into: &out)
+      _suiCollectFrames(c, in: _suiSafeRect(ox, curY, s.width, s.height), mounted: mounted, into: &out, depth: depth + 1)
       curY += s.height + spacing
     }
-  case .hstack(let align, let spacing, let children):
+  case .hstack(let align, let rawSpacing, let children):
     guard !children.isEmpty else { return }
+    let spacing = max(0, _suiFinite(rawSpacing, fallback: 8))
     let totalSpacing = CGFloat(max(0, children.count - 1)) * spacing
     var sizes: [CGSize] = []
     var flexIndices: [Int] = []
@@ -1196,7 +1476,7 @@ internal func _suiCollectFrames(
         sizes.append(CGSize(width: 0, height: rect.size.height))
         flexIndices.append(idx)
       } else {
-        let s = _suiMeasure(c, proposal: ProposedViewSize(width: nil, height: rect.size.height), mounted: mounted)
+        let s = _suiMeasure(c, proposal: ProposedViewSize(width: nil, height: rect.size.height), mounted: mounted, depth: depth + 1)
         sizes.append(s)
         fixedW += s.width
       }
@@ -1204,24 +1484,25 @@ internal func _suiCollectFrames(
     let remW = max(0, rect.size.width - fixedW - totalSpacing)
     let perFlex = flexIndices.isEmpty ? 0 : remW / CGFloat(flexIndices.count)
     for idx in flexIndices {
-      let s = _suiMeasure(children[idx], proposal: ProposedViewSize(width: perFlex, height: rect.size.height), mounted: mounted)
-      sizes[idx] = CGSize(width: perFlex, height: min(rect.size.height, s.height))
+      let s = _suiMeasure(children[idx], proposal: ProposedViewSize(width: perFlex, height: rect.size.height), mounted: mounted, depth: depth + 1)
+      sizes[idx] = _suiSafeSize(perFlex, min(rect.size.height, s.height))
     }
     var curX = rect.origin.x
     for (idx, c) in children.enumerated() {
       let s = sizes[idx]
       let oy = rect.origin.y + _suiAlignOffsetY(align, containerH: rect.size.height, childH: s.height)
-      _suiCollectFrames(c, in: CGRect(origin: CGPoint(x: curX, y: oy), size: s), mounted: mounted, into: &out)
+      _suiCollectFrames(c, in: _suiSafeRect(curX, oy, s.width, s.height), mounted: mounted, into: &out, depth: depth + 1)
       curX += s.width + spacing
     }
   case .zstack(let align, let children):
     for c in children {
-      let s = _suiMeasure(c, proposal: ProposedViewSize(rect.size), mounted: mounted)
+      let s = _suiMeasure(c, proposal: ProposedViewSize(rect.size), mounted: mounted, depth: depth + 1)
       let ox = rect.origin.x + _suiAlignOffsetX(align.horizontal, containerW: rect.size.width, childW: s.width)
       let oy = rect.origin.y + _suiAlignOffsetY(align.vertical, containerH: rect.size.height, childH: s.height)
-      _suiCollectFrames(c, in: CGRect(origin: CGPoint(x: ox, y: oy), size: s), mounted: mounted, into: &out)
+      _suiCollectFrames(c, in: _suiSafeRect(ox, oy, s.width, s.height), mounted: mounted, into: &out, depth: depth + 1)
     }
-  case .vgrid(let cols, _, let spacing, let children):
+  case .vgrid(let cols, _, let rawSpacing, let children):
+    let spacing = max(0, _suiFinite(rawSpacing, fallback: 8))
     let colCount = max(1, _suiGridColCount(cols, availableWidth: rect.size.width))
     let colW = max(1, (rect.size.width - CGFloat(colCount - 1) * spacing) / CGFloat(colCount))
     let rows = (children.count + colCount - 1) / colCount
@@ -1232,92 +1513,93 @@ internal func _suiCollectFrames(
       for cIdx in 0..<colCount {
         let i = r * colCount + cIdx
         if i < children.count {
-          let s = _suiMeasure(children[i], proposal: ProposedViewSize(width: colW, height: nil), mounted: mounted)
+          let s = _suiMeasure(children[i], proposal: ProposedViewSize(width: colW, height: nil), mounted: mounted, depth: depth + 1)
           rowSizes.append(s)
           rowH = max(rowH, s.height)
         }
       }
       for cIdx in 0..<rowSizes.count {
         let i = r * colCount + cIdx
-        let cellRect = CGRect(
-          origin: CGPoint(x: rect.origin.x + CGFloat(cIdx) * (colW + spacing), y: curY),
-          size: CGSize(width: colW, height: rowH)
-        )
-        _suiCollectFrames(children[i], in: cellRect, mounted: mounted, into: &out)
+        let cellRect = _suiSafeRect(rect.origin.x + CGFloat(cIdx) * (colW + spacing), curY, colW, rowH)
+        _suiCollectFrames(children[i], in: cellRect, mounted: mounted, into: &out, depth: depth + 1)
       }
       curY += rowH + spacing
     }
   case .scroll(_, let child):
-    let cs = _suiMeasure(child, proposal: ProposedViewSize(width: rect.size.width, height: nil), mounted: mounted)
-    let childRect = CGRect(origin: rect.origin, size: CGSize(width: max(rect.size.width, cs.width), height: max(rect.size.height, cs.height)))
-    _suiCollectFrames(child, in: childRect, mounted: mounted, into: &out)
+    let cs = _suiMeasure(child, proposal: ProposedViewSize(width: rect.size.width, height: nil), mounted: mounted, depth: depth + 1)
+    let childRect = _suiSafeRect(rect.origin.x, rect.origin.y, max(rect.size.width, cs.width), max(rect.size.height, cs.height))
+    _suiCollectFrames(child, in: childRect, mounted: mounted, into: &out, depth: depth + 1)
   case .geometry(let makeNode):
     let proxy = GeometryProxy(size: rect.size, globalOrigin: rect.origin)
-    _suiCollectFrames(makeNode(proxy), in: rect, mounted: mounted, into: &out)
+    _suiCollectFrames(makeNode(proxy), in: rect, mounted: mounted, into: &out, depth: depth + 1)
   case .customLayout(_, let placeFn, let children):
     var placed: [(Int, CGRect)] = []
+    let nextDepth = depth + 1
     let subviews = LayoutSubviews(children.enumerated().map { idx, child in
       LayoutSubview(
-        measure: { p in _suiMeasure(child, proposal: p, mounted: mounted) },
+        measure: { p in _suiMeasure(child, proposal: p, mounted: mounted, depth: nextDepth) },
         place: { pt, anchor, prop in
-          let sz = _suiMeasure(child, proposal: prop, mounted: mounted)
-          let ox = pt.x - anchor.x * sz.width
-          let oy = pt.y - anchor.y * sz.height
-          placed.append((idx, CGRect(origin: CGPoint(x: ox, y: oy), size: sz)))
+          let sz = _suiMeasure(child, proposal: prop, mounted: mounted, depth: nextDepth)
+          let ox = _suiFinite(pt.x, fallback: 0) - _suiFinite(anchor.x, fallback: 0) * sz.width
+          let oy = _suiFinite(pt.y, fallback: 0) - _suiFinite(anchor.y, fallback: 0) * sz.height
+          placed.append((idx, _suiSafeRect(ox, oy, sz.width, sz.height)))
         }
       )
     })
     placeFn(rect, ProposedViewSize(rect.size), subviews)
     for (idx, r) in placed {
-      _suiCollectFrames(children[idx], in: r, mounted: mounted, into: &out)
+      _suiCollectFrames(children[idx], in: r, mounted: mounted, into: &out, depth: nextDepth)
     }
-  case .fixedFrame(let w, let h, let align, let child):
-    let fw = w ?? rect.size.width
-    let fh = h ?? rect.size.height
+  case .fixedFrame(let rawW, let rawH, let align, let child):
+    let fw = rawW.map { max(0, _suiFinite($0, fallback: 0)) } ?? rect.size.width
+    let fh = rawH.map { max(0, _suiFinite($0, fallback: 0)) } ?? rect.size.height
     let ox = rect.origin.x + _suiAlignOffsetX(align.horizontal, containerW: rect.size.width, childW: fw)
     let oy = rect.origin.y + _suiAlignOffsetY(align.vertical, containerH: rect.size.height, childH: fh)
-    _suiCollectFrames(child, in: CGRect(origin: CGPoint(x: ox, y: oy), size: CGSize(width: fw, height: fh)), mounted: mounted, into: &out)
+    _suiCollectFrames(child, in: _suiSafeRect(ox, oy, fw, fh), mounted: mounted, into: &out, depth: depth + 1)
   case .flexFrame(let minW, _, let maxW, let minH, _, let maxH, let align, let child):
     var fw = rect.size.width
-    if let mw = maxW, mw != .infinity { fw = min(fw, mw) }
-    if let mn = minW { fw = max(fw, mn) }
+    if let mw = maxW, mw.isFinite { fw = min(fw, max(0, mw)) }
+    if let mn = minW, mn.isFinite { fw = max(fw, max(0, mn)) }
     var fh = rect.size.height
-    if let mh = maxH, mh != .infinity { fh = min(fh, mh) }
-    if let mn = minH { fh = max(fh, mn) }
+    if let mh = maxH, mh.isFinite { fh = min(fh, max(0, mh)) }
+    if let mn = minH, mn.isFinite { fh = max(fh, max(0, mn)) }
     let ox = rect.origin.x + _suiAlignOffsetX(align.horizontal, containerW: rect.size.width, childW: fw)
     let oy = rect.origin.y + _suiAlignOffsetY(align.vertical, containerH: rect.size.height, childH: fh)
-    _suiCollectFrames(child, in: CGRect(origin: CGPoint(x: ox, y: oy), size: CGSize(width: fw, height: fh)), mounted: mounted, into: &out)
+    _suiCollectFrames(child, in: _suiSafeRect(ox, oy, fw, fh), mounted: mounted, into: &out, depth: depth + 1)
   case .padding(let ins, let child):
-    let inner = CGRect(
-      origin: CGPoint(x: rect.origin.x + ins.leading, y: rect.origin.y + ins.top),
-      size: CGSize(
-        width: max(0, rect.size.width - ins.leading - ins.trailing),
-        height: max(0, rect.size.height - ins.top - ins.bottom)
-      )
+    let t = _suiFinite(ins.top, fallback: 0)
+    let l = _suiFinite(ins.leading, fallback: 0)
+    let b = _suiFinite(ins.bottom, fallback: 0)
+    let r = _suiFinite(ins.trailing, fallback: 0)
+    let inner = _suiSafeRect(
+      rect.origin.x + l,
+      rect.origin.y + t,
+      max(0, rect.size.width - l - r),
+      max(0, rect.size.height - t - b)
     )
-    _suiCollectFrames(child, in: inner, mounted: mounted, into: &out)
+    _suiCollectFrames(child, in: inner, mounted: mounted, into: &out, depth: depth + 1)
   case .styled(let st, let child):
     if st.backgroundColor != nil || st.cornerRadius > 0 || st.hidden || st.opacity < 1.0 {
       out.append(_SuiLaidOutItem(frame: rect, node: .styled(st, .empty)))
     }
     if !st.hidden {
-      _suiCollectFrames(child, in: rect, mounted: mounted, into: &out)
+      _suiCollectFrames(child, in: rect, mounted: mounted, into: &out, depth: depth + 1)
     }
   case .overlay(let base, let ov, let align, let isBackground):
-    let ovSize = _suiMeasure(ov, proposal: ProposedViewSize(rect.size), mounted: mounted)
+    let ovSize = _suiMeasure(ov, proposal: ProposedViewSize(rect.size), mounted: mounted, depth: depth + 1)
     let ox = rect.origin.x + _suiAlignOffsetX(align.horizontal, containerW: rect.size.width, childW: ovSize.width)
     let oy = rect.origin.y + _suiAlignOffsetY(align.vertical, containerH: rect.size.height, childH: ovSize.height)
-    let ovRect = CGRect(origin: CGPoint(x: ox, y: oy), size: ovSize)
+    let ovRect = _suiSafeRect(ox, oy, ovSize.width, ovSize.height)
     if isBackground {
-      _suiCollectFrames(ov, in: ovRect, mounted: mounted, into: &out)
-      _suiCollectFrames(base, in: rect, mounted: mounted, into: &out)
+      _suiCollectFrames(ov, in: ovRect, mounted: mounted, into: &out, depth: depth + 1)
+      _suiCollectFrames(base, in: rect, mounted: mounted, into: &out, depth: depth + 1)
     } else {
-      _suiCollectFrames(base, in: rect, mounted: mounted, into: &out)
-      _suiCollectFrames(ov, in: ovRect, mounted: mounted, into: &out)
+      _suiCollectFrames(base, in: rect, mounted: mounted, into: &out, depth: depth + 1)
+      _suiCollectFrames(ov, in: ovRect, mounted: mounted, into: &out, depth: depth + 1)
     }
-  case .lifecycle(_, _, _, let child):
+  case .lifecycle(_, _, _, let child), .task(_, _, _, let child):
     out.append(_SuiLaidOutItem(frame: rect, node: node))
-    _suiCollectFrames(child, in: rect, mounted: mounted, into: &out)
+    _suiCollectFrames(child, in: rect, mounted: mounted, into: &out, depth: depth + 1)
   default:
     out.append(_SuiLaidOutItem(frame: rect, node: node))
   }
@@ -1325,13 +1607,24 @@ internal func _suiCollectFrames(
 
 /* --- Shared Thread-Safe Host Core (Zero Retain Cycles, Coalesced Updates) --- */
 
+internal final class _SuiWeakObjRef {
+  internal weak var obj: AnyObject?
+  internal init(_ obj: AnyObject) {
+    self.obj = obj
+  }
+}
+
+internal let kSuiMaxRenderPasses: Int = 16
+
 internal final class _SuiHostCore: _SuiInvalidationHost {
   private let _lock = _SuiLock()
   private var _stateSlots: [String: AnyObject] = [:]
   private var _stateObjects: [String: AnyObject] = [:]
-  private var _trackedObjIds: Set<ObjectIdentifier> = []
-  private var _cancellables: [AnyCancellable] = []
-  private var _subKeys: Set<String> = []
+  private var _obsSubs: [ObjectIdentifier: (weak: _SuiWeakObjRef, canc: AnyCancellable)] = [:]
+  private var _passObsIds: Set<ObjectIdentifier> = []
+  private var _viewSubs: [String: (box: AnyObject, canc: AnyCancellable)] = [:]
+  private var _passSubKeys: Set<String> = []
+  private var _activeTasks: [String: Task<Void, Never>] = [:]
   private var _prevValues: [String: Any] = [:]
   private var _appearedKeys: Set<String> = []
   private var _disappearCallbacks: [String: () -> Void] = [:]
@@ -1340,85 +1633,142 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
   internal var _chromeSubviews: [AnyObject] = []
   internal var _lastLaidOut: [_SuiLaidOutItem] = []
   internal var _renderCount: Int = 0
-  internal var _isDirty: Bool = true
+  private var _isDirty: Bool = true
+  private var _isRendering: Bool = false
   private var _updateScheduled: Bool = false
+  private var _lastIsUIKit: Bool = false
 
   internal var _onTriggerRender: (() -> Void)?
 
   internal init() {}
 
-  internal func _suiStateSlot<V>(key: String, initial: () -> V) -> AnyLocation<V> {
-    if let existing = _lock.withLock({ _stateSlots[key] as? AnyLocation<V> }) {
-      return existing
+  internal func _suiStateSlot<V>(
+    key: String,
+    existing: AnyLocation<V>?,
+    initial: () -> V
+  ) -> AnyLocation<V> {
+    if let hit = _lock.withLock({ _stateSlots[key] as? AnyLocation<V> }) {
+      return hit
     }
-    let created = _SuiBoxLocation<V>(initial())
+    let created: AnyLocation<V> = existing ?? _SuiBoxLocation<V>(initial())
     created._attach(host: self)
+    var discard: AnyObject? = nil
     let winner: AnyLocation<V> = _lock.withLock {
-      if let existing = _stateSlots[key] as? AnyLocation<V> {
-        return existing
+      if let hit = _stateSlots[key] as? AnyLocation<V> {
+        discard = created
+        return hit
       }
       _stateSlots[key] = created
       return created
     }
+    _ = discard
     return winner
   }
 
   internal func _suiStateObject<T: ObservableObject>(key: String, create: () -> T) -> T {
-    if let existing = _lock.withLock({ _stateObjects[key] as? T }) {
-      return existing
+    if let hit = _lock.withLock({ _stateObjects[key] as? T }) {
+      return hit
     }
     let created = create()
+    var discard: AnyObject? = nil
     let winner: T = _lock.withLock {
-      if let existing = _stateObjects[key] as? T {
-        return existing
+      if let hit = _stateObjects[key] as? T {
+        discard = created
+        return hit
       }
       _stateObjects[key] = created
       return created
     }
+    _ = discard
     return winner
   }
 
   internal func _suiTrackObservable<T: ObservableObject>(_ object: T) {
     let oid = ObjectIdentifier(object)
+    var staleCanc: AnyCancellable? = nil
     let needsSub = _lock.withLock { () -> Bool in
-      if _trackedObjIds.contains(oid) { return false }
-      _trackedObjIds.insert(oid)
+      _passObsIds.insert(oid)
+      if let entry = _obsSubs[oid] {
+        if entry.weak.obj === object {
+          return false
+        }
+        staleCanc = _obsSubs.removeValue(forKey: oid)?.canc
+      }
       return true
     }
+    staleCanc?.cancel()
+    staleCanc = nil
     guard needsSub else { return }
+
     let canc = object.objectWillChange.sink { [weak self] _ in
       // ObservableObject.objectWillChange fires in willSet; always defer to next
       // main-queue turn so @Published mutations have committed before re-render!
       self?._suiScheduleDeferredInvalidation()
     }
+    let weakRef = _SuiWeakObjRef(object)
+    var racedCanc: AnyCancellable? = nil
     _lock.withLock {
-      _cancellables.append(canc)
+      if let prev = _obsSubs[oid] {
+        if prev.weak.obj === object {
+          racedCanc = canc
+          return
+        }
+        racedCanc = prev.canc
+      }
+      _obsSubs[oid] = (weakRef, canc)
     }
+    racedCanc?.cancel()
   }
 
-  internal func _registerSubscription(key: String, make: () -> AnyCancellable) {
-    let needsSub = _lock.withLock { () -> Bool in
-      if _subKeys.contains(key) { return false }
-      _subKeys.insert(key)
-      return true
+  internal func _registerSubscription<Output>(
+    key: String,
+    action: @escaping (Output) -> Void,
+    make: (_SuiSubActionBox<Output>) -> AnyCancellable
+  ) {
+    var oldAction: ((Output) -> Void)? = nil
+    let existingBox: _SuiSubActionBox<Output>? = _lock.withLock {
+      _passSubKeys.insert(key)
+      return _viewSubs[key]?.box as? _SuiSubActionBox<Output>
     }
-    guard needsSub else { return }
-    let canc = make()
+    if let box = existingBox {
+      oldAction = box.action
+      box.action = action
+      _ = oldAction
+      return
+    }
+    let box = _SuiSubActionBox<Output>(action)
+    let canc = make(box)
+    var racedCanc: AnyCancellable? = nil
+    var racedBox: AnyObject? = nil
     _lock.withLock {
-      _cancellables.append(canc)
+      if let prev = _viewSubs[key] {
+        racedCanc = canc
+        racedBox = box
+        _ = prev
+      } else {
+        _viewSubs[key] = (box, canc)
+      }
     }
+    racedCanc?.cancel()
+    _ = racedBox
   }
 
   internal func _checkValueChange<V: Equatable>(key: String, current: V, action: (V) -> Void) {
-    let changed: Bool = _lock.withLock {
-      if let prev = _prevValues[key] as? V {
-        if prev == current { return false }
-        _prevValues[key] = current
-        return true
+    // Snapshot under lock; run user Equatable.== and drop previous values outside lock!
+    let prevAny: Any? = _lock.withLock { _prevValues[key] }
+    let changed: Bool
+    if let prev = prevAny as? V {
+      if prev == current {
+        return
       }
-      _prevValues[key] = current
-      return false
+      changed = true
+    } else {
+      changed = false
     }
+    let dropped: Any? = _lock.withLock {
+      return _prevValues.updateValue(current, forKey: key)
+    }
+    _ = dropped
     if changed {
       action(current)
     }
@@ -1445,18 +1795,24 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
   }
 
   internal func _suiScheduleInvalidation() {
-    let shouldSchedule = _lock.withLock { () -> Bool in
+    let (shouldRunNow, shouldScheduleAsync, cb): (Bool, Bool, (() -> Void)?) = _lock.withLock {
       _isDirty = true
-      if _updateScheduled { return false }
+      if _isRendering {
+        // Active render loop will pick up _isDirty on its next bounded pass.
+        return (false, false, nil)
+      }
+      if _updateScheduled {
+        return (false, false, nil)
+      }
+      if kido_sui_is_main_thread() {
+        return (true, false, _onTriggerRender)
+      }
       _updateScheduled = true
-      return true
+      return (false, true, nil)
     }
-    guard shouldSchedule else { return }
-    let cb = _lock.withLock { _onTriggerRender }
-    if kido_sui_is_main_thread() {
-      _lock.withLock { _updateScheduled = false }
+    if shouldRunNow {
       cb?()
-    } else {
+    } else if shouldScheduleAsync {
       let ptr = Unmanaged.passRetained(self).toOpaque()
       kido_sui_main_async({ raw in
         guard let raw = raw else { return }
@@ -1477,10 +1833,82 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
     containerView: AnyObject,
     isUIKit: Bool
   ) {
+    let canEnter = _lock.withLock { () -> Bool in
+      if _isRendering {
+        _isDirty = true
+        return false
+      }
+      _isRendering = true
+      _isDirty = false
+      return true
+    }
+    guard canEnter else { return }
+
+    var pass = 0
+    var overflowDirty = false
+    while true {
+      pass += 1
+      _runSingleRenderPass(
+        rootView: rootView,
+        bounds: bounds,
+        env: env,
+        containerView: containerView,
+        isUIKit: isUIKit
+      )
+      let shouldContinue: Bool = _lock.withLock {
+        if _isDirty && pass < kSuiMaxRenderPasses {
+          _isDirty = false
+          return true
+        }
+        if _isDirty {
+          overflowDirty = true
+        }
+        _isRendering = false
+        return false
+      }
+      if !shouldContinue {
+        break
+      }
+    }
+    if overflowDirty {
+      _suiScheduleDeferredInvalidation()
+    }
+  }
+
+  private func _runSingleRenderPass<Content: View>(
+    rootView: Content,
+    bounds: CGRect,
+    env: EnvironmentValues,
+    containerView: AnyObject,
+    isUIKit: Bool
+  ) {
+    _lastIsUIKit = isUIKit
+    _lock.withLock {
+      _passObsIds.removeAll(keepingCapacity: true)
+      _passSubKeys.removeAll(keepingCapacity: true)
+    }
+
     let ctx = _SuiEvalContext(host: self, env: env)
     let tree = _SuiContextStack.withContext(ctx) {
       _suiEvaluateView(rootView, in: ctx)
     }
+
+    // Prune observable and SubscriptionView subscriptions no longer in the active tree.
+    let (deadObsCancs, deadViewSubs): ([AnyCancellable], [(box: AnyObject, canc: AnyCancellable)]) = _lock.withLock {
+      var obsOut: [AnyCancellable] = []
+      let deadOids = _obsSubs.keys.filter { !_passObsIds.contains($0) || _obsSubs[$0]?.weak.obj == nil }
+      for oid in deadOids {
+        if let e = _obsSubs.removeValue(forKey: oid) { obsOut.append(e.canc) }
+      }
+      var viewOut: [(box: AnyObject, canc: AnyCancellable)] = []
+      let deadKeys = _viewSubs.keys.filter { !_passSubKeys.contains($0) }
+      for k in deadKeys {
+        if let e = _viewSubs.removeValue(forKey: k) { viewOut.append(e) }
+      }
+      return (obsOut, viewOut)
+    }
+    for c in deadObsCancs { c.cancel() }
+    for e in deadViewSubs { e.canc.cancel() }
 
     var repSnapshots: [String: (AnyObject, Any)] = [:]
     for (k, v) in _mountedReps {
@@ -1491,9 +1919,8 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
     _suiCollectFrames(tree, in: bounds, mounted: repSnapshots, into: &items)
     _lastLaidOut = items
     _renderCount &+= 1
-    _isDirty = false
 
-    // Remove previous ephemeral chrome views (NEVER tearing down live representables!).
+    // Remove previous ephemeral chrome views (NEVER detaching live representables!).
     for oldChrome in _chromeSubviews {
       if isUIKit { kido_sui_ui_remove_subview(oldChrome) }
       else { kido_sui_ak_remove_subview(oldChrome) }
@@ -1502,19 +1929,26 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
 
     var seenReps: Set<String> = []
     var seenLifecycle: Set<String> = []
+    var seenTasks: Set<String> = []
     var appearToFire: [() -> Void] = []
 
+    // Walk items in exact back-to-front paint order:
+    //  - New chrome views append to the front.
+    //  - Existing mounted representables are brought to the current front in place
+    //    (zero removeFromSuperview/recreation on UIKit), preventing background chrome
+    //    from ever occluding live GPU/PTY representables!
     for item in items {
       switch item.node {
       case .representable(let ops):
         seenReps.insert(ops.key)
         if let existing = _mountedReps[ops.key] {
-          // Live update in-place: zero view recreation, zero GPU layer disruption!
           ops.updateView(existing.view, existing.coordinator)
           if ops.isUIKit {
             kido_sui_ui_set_frame(existing.view, item.frame)
+            kido_sui_ui_bring_to_front(containerView, existing.view)
           } else {
-            kido_sui_ak_apply_style(existing.view, item.frame, false, kido_sui_rgba_t(r: 0, g: 0, b: 0, a: 0), 0, 1, false, false)
+            kido_sui_ak_set_frame(existing.view, item.frame)
+            kido_sui_ak_bring_to_front(containerView, existing.view)
           }
         } else {
           let pair = ops.makeView()
@@ -1523,7 +1957,7 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
             kido_sui_ui_set_frame(pair.view, item.frame)
             kido_sui_ui_add_subview(containerView, pair.view)
           } else {
-            kido_sui_ak_apply_style(pair.view, item.frame, false, kido_sui_rgba_t(r: 0, g: 0, b: 0, a: 0), 0, 1, false, false)
+            kido_sui_ak_set_frame(pair.view, item.frame)
             kido_sui_ak_add_subview(containerView, pair.view)
           }
         }
@@ -1536,11 +1970,29 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
           if let a = onAppear { appearToFire.append(a) }
         }
 
+      case .task(let key, let prio, let act, _):
+        seenTasks.insert(key)
+        let shouldSpawn = _lock.withLock { _activeTasks[key] == nil }
+        if shouldSpawn {
+          let t = Task<Void, Never>(priority: prio) { await act() }
+          var racedTask: Task<Void, Never>? = nil
+          _lock.withLock {
+            if _activeTasks[key] == nil {
+              _activeTasks[key] = t
+            } else {
+              racedTask = t
+            }
+          }
+          racedTask?.cancel()
+        }
+
       case .text(let s, let font, let col, let lineLim):
         let rgba = col._resolvedRGBA(in: env.colorScheme)
+        let safeLimit = _suiClampInt32(max(0, lineLim ?? 0))
+        let safePt = Double(max(1, _suiFinite(font.provider.size, fallback: 14)))
         let v: AnyObject? = isUIKit
-          ? kido_sui_ui_make_label(item.frame, s, Double(font.provider.size), font.provider.weightIdx, rgba, Int32(lineLim ?? 0))
-          : kido_sui_ak_make_label(item.frame, s, Double(font.provider.size), font.provider.weightIdx, rgba)
+          ? kido_sui_ui_make_label(item.frame, s, safePt, font.provider.weightIdx, rgba, safeLimit)
+          : kido_sui_ak_make_label(item.frame, s, safePt, font.provider.weightIdx, rgba)
         if let v = v {
           if isUIKit { kido_sui_ui_add_subview(containerView, v) }
           else { kido_sui_ak_add_subview(containerView, v) }
@@ -1560,8 +2012,9 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
 
       case .shape(let col, let rad, let isCircle):
         let rgba = col._resolvedRGBA(in: env.colorScheme)
-        let effectiveRad = isCircle ? Double(min(item.frame.size.width, item.frame.size.height) * 0.5)
-          : Double(min(rad, min(item.frame.size.width, item.frame.size.height) * 0.5))
+        let halfMin = min(item.frame.size.width, item.frame.size.height) * 0.5
+        let safeRad = max(0, _suiFinite(rad, fallback: 0))
+        let effectiveRad = isCircle ? Double(halfMin) : Double(min(safeRad, halfMin))
         let v: AnyObject? = isUIKit
           ? kido_sui_ui_make_box(item.frame, rgba, effectiveRad, 1, false)
           : kido_sui_ak_make_box(item.frame, rgba, effectiveRad, 1, false)
@@ -1574,10 +2027,12 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
       case .styled(let st, _):
         if let bg = st.backgroundColor {
           let rgba = bg._resolvedRGBA(in: env.colorScheme)
-          let rad = Double(min(st.cornerRadius, min(item.frame.size.width, item.frame.size.height) * 0.5))
+          let halfMin = min(item.frame.size.width, item.frame.size.height) * 0.5
+          let rad = Double(min(max(0, _suiFinite(st.cornerRadius, fallback: 0)), halfMin))
+          let op = max(0.0, min(1.0, _suiFiniteD(st.opacity, fallback: 1.0)))
           let v: AnyObject? = isUIKit
-            ? kido_sui_ui_make_box(item.frame, rgba, rad, st.opacity, st.hidden)
-            : kido_sui_ak_make_box(item.frame, rgba, rad, st.opacity, st.hidden)
+            ? kido_sui_ui_make_box(item.frame, rgba, rad, op, st.hidden)
+            : kido_sui_ak_make_box(item.frame, rgba, rad, op, st.hidden)
           if let v = v {
             if isUIKit { kido_sui_ui_add_subview(containerView, v) }
             else { kido_sui_ak_add_subview(containerView, v) }
@@ -1663,6 +2118,17 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
       }
     }
 
+    // Cancel .task handles that disappeared from the view tree (outside lock!).
+    let deadTasks: [Task<Void, Never>] = _lock.withLock {
+      var out: [Task<Void, Never>] = []
+      let removed = _activeTasks.keys.filter { !seenTasks.contains($0) }
+      for k in removed {
+        if let t = _activeTasks.removeValue(forKey: k) { out.append(t) }
+      }
+      return out
+    }
+    for t in deadTasks { t.cancel() }
+
     // Fire disappear for removed lifecycle nodes.
     let removedLC = _appearedKeys.filter { !seenLifecycle.contains($0) }
     for key in removedLC {
@@ -1696,18 +2162,33 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
   }
 
   internal func _teardown() {
-    let (cancs, slots, objs, prevs): ([AnyCancellable], [String: AnyObject], [String: AnyObject], [String: Any]) = _lock.withLock {
-      let c = _cancellables; _cancellables.removeAll()
+    let (obsCancs, viewSubs, tasks, slots, objs, prevs, oldTrigger): (
+      [AnyCancellable],
+      [(box: AnyObject, canc: AnyCancellable)],
+      [Task<Void, Never>],
+      [String: AnyObject],
+      [String: AnyObject],
+      [String: Any],
+      (() -> Void)?
+    ) = _lock.withLock {
+      let oc = _obsSubs.values.map { $0.canc }; _obsSubs.removeAll()
+      let vs = Array(_viewSubs.values); _viewSubs.removeAll()
+      let ts = Array(_activeTasks.values); _activeTasks.removeAll()
       let s = _stateSlots; _stateSlots.removeAll()
       let o = _stateObjects; _stateObjects.removeAll()
       let p = _prevValues; _prevValues.removeAll()
-      _trackedObjIds.removeAll()
-      _subKeys.removeAll()
-      _onTriggerRender = nil
-      return (c, s, o, p)
+      _passObsIds.removeAll()
+      _passSubKeys.removeAll()
+      let tr = _onTriggerRender; _onTriggerRender = nil
+      _isDirty = false
+      _isRendering = false
+      _updateScheduled = false
+      return (oc, vs, ts, s, o, p, tr)
     }
-    for c in cancs { c.cancel() }
-    _ = (slots, objs, prevs)
+    for c in obsCancs { c.cancel() }
+    for e in viewSubs { e.canc.cancel() }
+    for t in tasks { t.cancel() }
+    _ = (slots, objs, prevs, oldTrigger)
 
     let reps = _mountedReps
     _mountedReps.removeAll()
@@ -1720,9 +2201,11 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
     let chromes = _chromeSubviews
     _chromeSubviews.removeAll()
     for v in chromes {
-      kido_sui_ui_remove_subview(v)
-      kido_sui_ak_remove_subview(v)
+      if _lastIsUIKit { kido_sui_ui_remove_subview(v) }
+      else { kido_sui_ak_remove_subview(v) }
     }
+
+    _lastLaidOut.removeAll()
 
     let disappears = Array(_disappearCallbacks.values)
     _disappearCallbacks.removeAll()
@@ -1735,7 +2218,7 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
 
 open class NSHostingView<Content: View>: NSView {
   internal let _core = _SuiHostCore()
-  internal var _env = EnvironmentValues()
+  internal var _env = EnvironmentValues(_empty: ())
 
   public var rootView: Content {
     didSet {
@@ -1814,7 +2297,7 @@ open class NSHostingController<Content: View>: NSViewController {
 
 open class UIHostingController<Content: View>: UIViewController {
   internal let _core = _SuiHostCore()
-  internal var _env = EnvironmentValues()
+  internal var _env = EnvironmentValues(_empty: ())
   private var _sizingOptions: UIHostingControllerSizingOptions = []
 
   public var rootView: Content {
@@ -1860,6 +2343,7 @@ open class UIHostingController<Content: View>: UIViewController {
   }
 
   internal func _renderNow() {
+    guard self.isViewLoaded else { return }
     let hostView = self.view
     let b = CGRect(origin: CGPoint(x: 0, y: 0), size: hostView.bounds.size)
     _core._evaluateAndLayout(rootView: rootView, bounds: b, env: _env, containerView: hostView, isUIKit: true)
@@ -1872,13 +2356,14 @@ open class UIHostingController<Content: View>: UIViewController {
 
 /* --- App.main() Scene Launcher --- */
 
-internal func _suiLaunchScene<S: Scene>(_ scene: S) {
+internal func _suiLaunchScene<S: Scene>(_ scene: S, depth: Int = 0) {
+  guard depth < kSuiMaxDepth else { return }
   if let wg = scene as? any _SuiWindowGroupLauncher {
     wg._launch()
     return
   }
   if S.Body.self != Never.self {
-    _suiLaunchScene(scene.body)
+    _suiLaunchScene(scene.body, depth: depth + 1)
   }
 }
 

@@ -866,7 +866,15 @@ public struct LocalizedStringKey: Equatable, ExpressibleByStringInterpolation {
     }
 
     public mutating func appendLiteral(_ literal: String) {
-      _key.append(literal)
+      if literal.contains("%") {
+        _hasFormatting = true
+        for ch in literal {
+          if ch == "%" { _key.append("%%") }
+          else { _key.append(ch) }
+        }
+      } else {
+        _key.append(literal)
+      }
     }
 
     public mutating func appendInterpolation(_ string: String) {
@@ -910,7 +918,7 @@ public struct LocalizedStringKey: Equatable, ExpressibleByStringInterpolation {
     let ptr = kido_sui_localized_copy_utf8(bundle, key, tableName)
     let localized = String(cString: ptr)
     kido_sui_free_utf8(ptr)
-    if !hasFormatting || arguments.isEmpty {
+    if !hasFormatting {
       return localized
     }
     var out = ""
@@ -918,21 +926,71 @@ public struct LocalizedStringKey: Equatable, ExpressibleByStringInterpolation {
     var i = localized.startIndex
     while i < localized.endIndex {
       let ch = localized[i]
-      if ch == "%", localized.index(after: i) < localized.endIndex, argIdx < arguments.count {
-        var j = localized.index(after: i)
-        if localized[j] == "%" {
-          out.append("%")
-          i = localized.index(after: j)
-          continue
-        }
-        while j < localized.endIndex && !"diouxXfFeEgGaAcsp@".contains(localized[j]) {
-          j = localized.index(after: j)
-        }
-        if j < localized.endIndex {
-          out.append(arguments[argIdx].rendered)
-          argIdx += 1
-          i = localized.index(after: j)
-          continue
+      if ch == "%" {
+        let next = localized.index(after: i)
+        if next < localized.endIndex {
+          if localized[next] == "%" {
+            out.append("%")
+            i = localized.index(after: next)
+            continue
+          }
+          var j = next
+          // Optional positional argument index: [1-9][0-9]*$
+          var posArg: Int? = nil
+          let digitStart = j
+          while j < localized.endIndex && localized[j] >= "0" && localized[j] <= "9" {
+            j = localized.index(after: j)
+          }
+          if j > digitStart && j < localized.endIndex && localized[j] == "$" {
+            if let num = Int(localized[digitStart..<j]), num >= 1 {
+              posArg = num - 1
+            }
+            j = localized.index(after: j)
+          } else {
+            j = next
+          }
+          // Optional flags: - + # 0 (exclude space to avoid swallowing literal "100% done")
+          while j < localized.endIndex && "-+#0".contains(localized[j]) {
+            j = localized.index(after: j)
+          }
+          // Optional width
+          while j < localized.endIndex && localized[j] >= "0" && localized[j] <= "9" {
+            j = localized.index(after: j)
+          }
+          // Optional precision
+          if j < localized.endIndex && localized[j] == "." {
+            j = localized.index(after: j)
+            while j < localized.endIndex && localized[j] >= "0" && localized[j] <= "9" {
+              j = localized.index(after: j)
+            }
+          }
+          // Optional length modifiers: hh, h, ll, l, q, j, z, t, L
+          if j < localized.endIndex {
+            let c = localized[j]
+            if c == "h" || c == "l" {
+              j = localized.index(after: j)
+              if j < localized.endIndex && localized[j] == c {
+                j = localized.index(after: j)
+              }
+            } else if "qjztL".contains(c) {
+              j = localized.index(after: j)
+            }
+          }
+          // Conversion specifier
+          if j < localized.endIndex && "diouxXfFeEgGaAcsp@".contains(localized[j]) {
+            let resolvedIdx: Int
+            if let p = posArg {
+              resolvedIdx = p
+            } else {
+              resolvedIdx = argIdx
+              argIdx += 1
+            }
+            if resolvedIdx >= 0 && resolvedIdx < arguments.count {
+              out.append(arguments[resolvedIdx].rendered)
+            }
+            i = localized.index(after: j)
+            continue
+          }
         }
       }
       out.append(ch)
@@ -1748,10 +1806,44 @@ public struct NavigationView<Content: View>: View {
   public typealias Body = Never
 }
 
+public struct NavigationPath: Equatable {
+  internal var _elements: [AnyHashable] = []
+
+  public var count: Int { return _elements.count }
+  public var isEmpty: Bool { return _elements.isEmpty }
+
+  public init() {}
+
+  public init<S: Sequence>(_ elements: S) where S.Element: Hashable {
+    self._elements = elements.map { AnyHashable($0) }
+  }
+
+  public mutating func append<V: Hashable>(_ value: V) {
+    _elements.append(AnyHashable(value))
+  }
+
+  public mutating func removeLast(_ k: Int = 1) {
+    let n = max(0, min(k, _elements.count))
+    if n > 0 { _elements.removeLast(n) }
+  }
+}
+
 public struct NavigationStack<Data, Root: View>: View {
   internal var root: Root
 
-  public init(@ViewBuilder root: () -> Root) where Data == Never {
+  public init(@ViewBuilder root: () -> Root) where Data == NavigationPath {
+    self.root = root()
+  }
+
+  public init(path: Binding<NavigationPath>, @ViewBuilder root: () -> Root) where Data == NavigationPath {
+    _ = path
+    self.root = root()
+  }
+
+  public init(path: Binding<Data>, @ViewBuilder root: () -> Root)
+    where Data: MutableCollection, Data: RandomAccessCollection, Data: RangeReplaceableCollection, Data.Element: Hashable
+  {
+    _ = path
     self.root = root()
   }
 

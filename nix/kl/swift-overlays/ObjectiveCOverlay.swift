@@ -34,13 +34,13 @@ public struct ObjCBool: ExpressibleByBooleanLiteral, CustomStringConvertible {
 }
 
 @_semantics("convertToObjectiveC")
-@inlinable
+@_transparent
 public func _convertBoolToObjCBool(_ x: Bool) -> ObjCBool {
   return ObjCBool(x)
 }
 
 @_semantics("convertFromObjectiveC")
-@inlinable
+@_transparent
 public func _convertObjCBoolToBool(_ x: ObjCBool) -> Bool {
   return x.boolValue
 }

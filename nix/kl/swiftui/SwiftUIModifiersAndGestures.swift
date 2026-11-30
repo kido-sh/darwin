@@ -736,6 +736,8 @@ internal struct _SuiTagModifier: ViewModifier {
   internal let presented: Binding<Bool>?
   internal let modalContent: (() -> AnyView)?
   internal let onDismiss: (() -> Void)?
+  internal let taskPriority: TaskPriority?
+  internal let taskAction: (@Sendable () async -> Void)?
 
   internal init(
     kind: Int = 0,
@@ -746,7 +748,9 @@ internal struct _SuiTagModifier: ViewModifier {
     navTitle: String? = nil,
     presented: Binding<Bool>? = nil,
     modalContent: (() -> AnyView)? = nil,
-    onDismiss: (() -> Void)? = nil
+    onDismiss: (() -> Void)? = nil,
+    taskPriority: TaskPriority? = nil,
+    taskAction: (@Sendable () async -> Void)? = nil
   ) {
     self.kind = kind
     self.tapCount = tapCount
@@ -757,6 +761,8 @@ internal struct _SuiTagModifier: ViewModifier {
     self.presented = presented
     self.modalContent = modalContent
     self.onDismiss = onDismiss
+    self.taskPriority = taskPriority
+    self.taskAction = taskAction
   }
 
   internal typealias Body = Never
@@ -1089,7 +1095,10 @@ extension View {
 
   @inlinable
   public func disabled(_ disabled: Bool) -> some View {
-    return environment(\.isEnabled, !disabled)
+    return modifier(_EnvironmentKeyTransformModifier(
+      keyPath: \.isEnabled,
+      transform: { $0 = $0 && !disabled }
+    ))
   }
 
   @inlinable
@@ -1100,10 +1109,9 @@ extension View {
     return modifier(_EnvironmentKeyWritingModifier(keyPath: keyPath, value: value))
   }
 
+  @inlinable
   public func environmentObject<T: ObservableObject>(_ object: T) -> some View {
-    return modifier(_EnvironmentKeyTransformModifier(keyPath: \EnvironmentValues._envObjects) { map in
-      map[ObjectIdentifier(T.self)] = object
-    })
+    return environment(T.environmentStore, object)
   }
 
   @inlinable
@@ -1355,6 +1363,10 @@ extension View {
     return modifier(_SuiTagModifier(kind: 13))
   }
 
+  public func keyboardShortcut(_ key: KeyEquivalent, modifiers: EventModifiers = .command) -> some View {
+    return keyboardShortcut(KeyboardShortcut(key, modifiers: modifiers))
+  }
+
   public func disableAutocorrection(_ disable: Bool?) -> some View {
     _ = disable
     return modifier(_SuiTagModifier(kind: 14))
@@ -1550,9 +1562,7 @@ extension View {
   }
 
   public func task(priority: TaskPriority = .userInitiated, _ action: @escaping @Sendable () async -> Void) -> some View {
-    return onAppear {
-      Task(priority: priority) { await action() }
-    }
+    return modifier(_SuiTagModifier(kind: 43, taskPriority: priority, taskAction: action))
   }
 
   public func onContinuousHover(
@@ -1602,6 +1612,13 @@ extension View {
 public protocol Scene {
   associatedtype Body: Scene
   @SceneBuilder var body: Self.Body { get }
+  static func _makeScene(scene: _GraphValue<Self>, inputs: _SceneInputs) -> _SceneOutputs
+}
+
+extension Scene {
+  public static func _makeScene(scene: _GraphValue<Self>, inputs: _SceneInputs) -> _SceneOutputs {
+    return _SceneOutputs()
+  }
 }
 
 extension Scene where Body == Never {
@@ -1630,6 +1647,15 @@ public struct _SuiTupleScene<S0: Scene, S1: Scene>: Scene {
 public protocol Commands {
   associatedtype Body: Commands
   var body: Self.Body { get }
+  static func _makeCommands(content: _GraphValue<Self>, inputs: _CommandsInputs) -> _CommandsOutputs
+  func _resolve(into resolved: inout _ResolvedCommands)
+}
+
+extension Commands {
+  public static func _makeCommands(content: _GraphValue<Self>, inputs: _CommandsInputs) -> _CommandsOutputs {
+    return _CommandsOutputs()
+  }
+  public func _resolve(into resolved: inout _ResolvedCommands) {}
 }
 
 extension Commands where Body == Never {
