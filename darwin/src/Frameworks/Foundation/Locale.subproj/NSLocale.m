@@ -9,8 +9,10 @@
 #import <Foundation/NSLocale.h>
 #import <Foundation/NSString.h>
 #import <Foundation/NSArray.h>
+#import <Foundation/NSZone.h>
 #include <CoreFoundation/CFLocale.h>
 #include <CoreFoundation/ForFoundationOnly.h>
+#include <dispatch/dispatch.h>
 
 extern Boolean _CFIsObjC(CFTypeID typeID, void *obj);
 
@@ -20,8 +22,30 @@ NSLocaleKey const NSLocaleCountryCode = @"kCFLocaleCountryCodeKey";
 NSLocaleKey const NSLocaleDecimalSeparator = @"kCFLocaleDecimalSeparatorKey";
 NSLocaleKey const NSLocaleGroupingSeparator = @"kCFLocaleGroupingSeparatorKey";
 
+@interface NSPlaceholderLocale : NSLocale
+@end
+
+@implementation NSPlaceholderLocale
+- (id)retain { return self; }
+- (oneway void)release {}
+- (id)autorelease { return self; }
+- (NSUInteger)retainCount { return NSUIntegerMax; }
+@end
+
 /* Bridged onto CFLocale, so instances are CF objects. */
 @implementation NSLocale
+
++ (instancetype)allocWithZone:(NSZone *)zone {
+    static NSPlaceholderLocale *placeholder;
+    static dispatch_once_t once;
+
+    if (self != [NSLocale class])
+        return [super allocWithZone:zone];
+    dispatch_once(&once, ^{
+        placeholder = NSAllocateObject([NSPlaceholderLocale class], 0, NULL);
+    });
+    return (id)placeholder;
+}
 
 + (NSLocale *)currentLocale {
     CFLocaleRef loc = CFLocaleCopyCurrent();

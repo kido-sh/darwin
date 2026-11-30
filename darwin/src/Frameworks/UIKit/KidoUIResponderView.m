@@ -1575,6 +1575,7 @@ static UIView *kui_view_for_layout_item(id item)
 - (void)kidoLayoutConstraintDidDeactivate:(id)constraint
 {
     if (!constraint) return;
+    KUI_HOLD_LOCAL(holdConstraint, constraint);
     UIView *cur = self;
     uint32_t d = 0u;
     while (cur && d < kUiMaxTreeDepth) {
@@ -1593,6 +1594,7 @@ static UIView *kui_view_for_layout_item(id item)
     UIView *anc = (v1 && v2) ? [v1 kuiCommonAncestorWithView:v2] : (v1 ?: v2);
     if (anc)
         [anc removeConstraint:constraint];
+    KUI_DROP_LOCAL(holdConstraint);
 }
 
 - (void)_pdLayoutConstraints

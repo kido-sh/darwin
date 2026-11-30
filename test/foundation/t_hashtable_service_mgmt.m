@@ -41,15 +41,27 @@
 
 @interface KidoHTProbe : NSObject {
     int _tag;
+    KidoTestHashTable *_reentrantTbl;
+    id _reentrantPeer;
+    BOOL *_sawPeerInDealloc;
 }
 @property (nonatomic) int tag;
+@property (nonatomic, assign) KidoTestHashTable *reentrantTbl;
+@property (nonatomic, assign) id reentrantPeer;
+@property (nonatomic, assign) BOOL *sawPeerInDealloc;
 @end
 
 @implementation KidoHTProbe
-@synthesize tag = _tag;
-- (NSUInteger)hash { return (NSUInteger)_tag; }
+@synthesize tag = _tag, reentrantTbl = _reentrantTbl, reentrantPeer = _reentrantPeer, sawPeerInDealloc = _sawPeerInDealloc;
+- (NSUInteger)hash { return (NSUInteger)(_tag & 7); } /* Collide intentionally to exercise probe chains */
 - (BOOL)isEqual:(id)other {
     return [other isKindOfClass:[KidoHTProbe class]] && ((KidoHTProbe *)other)->_tag == _tag;
+}
+- (void)dealloc {
+    if (_reentrantTbl != nil && _reentrantPeer != nil && _sawPeerInDealloc != NULL) {
+        *_sawPeerInDealloc = [_reentrantTbl containsObject:_reentrantPeer];
+    }
+    [super dealloc];
 }
 @end
 #endif
@@ -157,6 +169,24 @@ static void testHashTableLifetimeAndProbing(void)
         /* 5. Capacity overflow returns nil cleanly with zero SIGFPE. */
         assert([[KidoTestHashTable alloc] initWithOptions:0x00u capacity:NSUIntegerMax] == nil);
         assert(KidoTestCreateHashTable(KidoTestObjectHashCallBacks, NSUIntegerMax) == nil);
+
+        /* 6. Re-entrant dealloc during NSHashRemove sees shifted probe chain intact. */
+        KidoTestHashTable *reTbl = [KidoTestHashTable strongObjectsHashTable];
+        KidoHTProbe *first = [[KidoHTProbe alloc] init];
+        KidoHTProbe *second = [[KidoHTProbe alloc] init];
+        first.tag = 1;  /* hash 1 */
+        second.tag = 9; /* hash 1 -> collides into next probe slot */
+        BOOL sawPeer = NO;
+        first.reentrantTbl = reTbl;
+        first.reentrantPeer = second;
+        first.sawPeerInDealloc = &sawPeer;
+        [reTbl addObject:first];
+        [reTbl addObject:second];
+        [first release]; /* reTbl now holds sole ref to first */
+        [reTbl removeObject:first];
+        assert(sawPeer == YES);
+        assert([reTbl containsObject:second]);
+        [second release];
     }
 }
 #endif

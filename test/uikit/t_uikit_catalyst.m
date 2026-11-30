@@ -1227,18 +1227,25 @@ static void testAssetsCarConstraintsAndTextFieldEdges(void)
             CHECK(!dangling.isActive, "Detached host constraint stays safe after UIView/UILayoutGuide dealloc");
             KUI_RELEASE(dangling);
 
-            /* Grandparent-owned constraint removed on deactivation and on removeFromSuperview */
+            /* Grandparent-owned constraint removed on deactivation (sole strong ref in gp->_constraints) */
             UIView *gp = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(0, 0, 500, 500)]);
             UIView *mid = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(0, 0, 400, 400)]);
             UIView *gc = KUI_AUTORELEASE([[UIView alloc] initWithFrame:KUI_RECT_ZERO]);
             [gp addSubview:mid];
             [mid addSubview:gc];
-            id<KidoTestLayoutConstraint> gpc1 = [(id<KidoTestLayoutAnchor>)gc.leadingAnchor
-                constraintEqualToAnchor:gp.leadingAnchor constant:10.0];
-            gpc1.active = YES;
+            @autoreleasepool {
+                id<KidoTestLayoutConstraint> gpc1 = [(id<KidoTestLayoutAnchor>)gc.leadingAnchor
+                    constraintEqualToAnchor:gp.leadingAnchor constant:10.0];
+                gpc1.active = YES;
+            }
             CHECK(gp.constraints.count == 1u, "Grandparent owns cross-level constraint");
-            gpc1.active = NO;
-            CHECK(gp.constraints.count == 0u, "Deactivating removes grandparent-owned constraint");
+            /* Now gp->_constraints holds the SOLE strong reference to gpc1 under MRC! */
+            @autoreleasepool {
+                id<KidoTestLayoutConstraint> soleRef = gp.constraints.firstObject;
+                soleRef.active = NO;
+            }
+            CHECK(gp.constraints.count == 0u,
+                  "Deactivating sole-ref grandparent constraint has zero MRC UAF");
 
             id<KidoTestLayoutConstraint> gpc2 = [(id<KidoTestLayoutAnchor>)gc.topAnchor
                 constraintEqualToAnchor:gp.topAnchor constant:20.0];
@@ -1248,7 +1255,7 @@ static void testAssetsCarConstraintsAndTextFieldEdges(void)
             CHECK(gp.constraints.count == 0u, "removeFromSuperview cleans ancestor constraints referencing descendants");
         }
 
-        /* 4. UITextField invalidates _attributedText on plain-text edits while preserving setAttributedText:. */
+        /* 4. UITextField invalidates _attributedText on all plain-text edits while preserving setAttributedText:. */
         {
             UITextField *tf = KUI_AUTORELEASE([[UITextField alloc] initWithFrame:CGRectMake(0, 0, 200, 30)]);
             NSAttributedString *as = KUI_AUTORELEASE([[NSAttributedString alloc] initWithString:@"styled"]);
@@ -1261,6 +1268,16 @@ static void testAssetsCarConstraintsAndTextFieldEdges(void)
             [tf deleteBackward];
             CHECK([tf.text isEqualToString:@"styled"] && [tf.attributedText.string isEqualToString:@"styled"],
                   "deleteBackward invalidates stale _attributedText");
+            tf.attributedText = as;
+            UITextRange *rng = [UITextRange kidoRangeWithStart:[UITextPosition kidoPositionWithOffset:0]
+                                                           end:[UITextPosition kidoPositionWithOffset:6]];
+            [tf replaceRange:rng withText:@"rep"];
+            CHECK([tf.attributedText.string isEqualToString:@"rep"],
+                  "replaceRange invalidates stale _attributedText");
+            tf.attributedText = as;
+            [tf setMarkedText:@"ime" selectedRange:NSMakeRange(3, 0)];
+            CHECK([tf.attributedText.string isEqualToString:@"styledime"],
+                  "setMarkedText invalidates stale _attributedText");
             tf.text = @"plain";
             CHECK([tf.attributedText.string isEqualToString:@"plain"],
                   "setText invalidates stale _attributedText");

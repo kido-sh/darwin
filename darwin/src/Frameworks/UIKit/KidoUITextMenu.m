@@ -352,6 +352,11 @@ static id kui_copy_or_retain(id obj)
 - (void)replaceRange:(UITextRange *)range withText:(NSString *)text
 {
     if (!range) return;
+    if (_attributedText) {
+        NSAttributedString *oldAttr = _attributedText;
+        _attributedText = nil;
+        KUI_RELEASE(oldAttr);
+    }
     NSInteger len = (NSInteger)_buffer.length;
     NSInteger s = range.start.kidoOffset;
     NSInteger e = range.end.kidoOffset;
@@ -366,6 +371,11 @@ static id kui_copy_or_retain(id obj)
 
 - (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange
 {
+    if (_attributedText) {
+        NSAttributedString *oldAttr = _attributedText;
+        _attributedText = nil;
+        KUI_RELEASE(oldAttr);
+    }
     NSInteger len = (NSInteger)_buffer.length;
     NSInteger s = len;
     NSInteger e = len;

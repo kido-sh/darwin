@@ -404,7 +404,7 @@ KidoIOSurfaceHasToken(KidoIOSurfaceRef s)
     if (!s || s->abi.magic != KIDO_IOSURF_MAGIC)
         return false;
     pthread_mutex_lock(&s->meta_lock);
-    bool has = (s->abi.has_token != 0) && !token_is_zero(s->abi.token);
+    bool has = (__atomic_load_n(&s->abi.has_token, __ATOMIC_ACQUIRE) != 0u) && !token_is_zero(s->abi.token);
     pthread_mutex_unlock(&s->meta_lock);
     return has;
 }
@@ -415,7 +415,7 @@ KidoIOSurfaceGetToken(KidoIOSurfaceRef s, uint8_t outToken[KIDO_IOSURF_TOK_LEN])
     if (!s || !outToken || s->abi.magic != KIDO_IOSURF_MAGIC)
         return false;
     pthread_mutex_lock(&s->meta_lock);
-    bool ok = (s->abi.has_token != 0) && !token_is_zero(s->abi.token);
+    bool ok = (__atomic_load_n(&s->abi.has_token, __ATOMIC_ACQUIRE) != 0u) && !token_is_zero(s->abi.token);
     if (ok)
         memcpy(outToken, s->abi.token, KIDO_IOSURF_TOK_LEN);
     pthread_mutex_unlock(&s->meta_lock);
@@ -429,7 +429,7 @@ KidoIOSurfaceSetToken(KidoIOSurfaceRef s, const uint8_t token[KIDO_IOSURF_TOK_LE
         return false;
     pthread_mutex_lock(&s->meta_lock);
     memcpy(s->abi.token, token, KIDO_IOSURF_TOK_LEN);
-    s->abi.has_token = 1u;
+    __atomic_store_n(&s->abi.has_token, 1u, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&s->meta_lock);
     return true;
 }
@@ -443,7 +443,7 @@ KidoIOSurfaceCreateXPCObject(KidoIOSurfaceRef s)
     if (!x)
         return NULL;
     pthread_mutex_lock(&s->meta_lock);
-    bool hasTok = (s->abi.has_token != 0) && !token_is_zero(s->abi.token);
+    bool hasTok = (__atomic_load_n(&s->abi.has_token, __ATOMIC_ACQUIRE) != 0u) && !token_is_zero(s->abi.token);
     x->magic = KIDO_IOSURF_XPC_MAGIC;
     x->version = KIDO_IOSURF_VER;
     x->width = s->abi.width;

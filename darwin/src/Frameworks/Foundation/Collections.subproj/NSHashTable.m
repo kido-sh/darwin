@@ -592,9 +592,9 @@ void NSHashRemove(NSHashTable *table, const void *element) {
     const void *removed = table->_elements[index];
     table->_elements[index] = NULL;
     table->_count--;
-    table->_callBacks.release(table, (void *)removed);
 
-    /* Reinsert the rest of the probe run directly without retain/release churn. */
+    /* Reinsert the rest of the probe run BEFORE releasing removed so a
+     * re-entrant dealloc never observes a probe hole or mutates mid-shift. */
     NSUInteger next = (index + 1) % table->_capacity;
     while (table->_elements[next] != NULL) {
         const void *moved = table->_elements[next];
@@ -603,6 +603,7 @@ void NSHashRemove(NSHashTable *table, const void *element) {
         table->_elements[dst] = moved;
         next = (next + 1) % table->_capacity;
     }
+    table->_callBacks.release(table, (void *)removed);
 }
 
 static void weakCompactOrResize(NSHashTable *table, BOOL forceGrow) {
@@ -668,7 +669,10 @@ static void weakCompactOrResize(NSHashTable *table, BOOL forceGrow) {
         objc_initWeak(&newSlots[idx], obj);
         table->_usedSlots++;
         table->_count++;
-        [obj release];
+    }
+    /* Release temporary strong refs only after table state is 100% consistent. */
+    for (NSUInteger i = 0; i < liveCount; i++) {
+        [liveObjs[i] release];
     }
     free(liveObjs);
 }

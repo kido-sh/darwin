@@ -864,14 +864,15 @@ typedef BOOL (*kui_bom_kv_cb)(const uint8_t *k, uint32_t klen, const uint8_t *v,
 
 enum {
     kUiBomMaxNodes    = 65536u,
+    kUiBomMaxEntries  = 262144u,
     kUiCarMinBytes    = 32u,
     kUiCarMaxBytes    = 32u * 1024u * 1024u,
 };
 
 static BOOL kui_bom_walk_node(const kui_bom_ctx_t *ctx, uint32_t nodeBlk, uint32_t depth,
-                              uint32_t *nodeBudget, kui_bom_kv_cb cb, void *ud)
+                              uint32_t *nodeBudget, uint32_t *entryBudget, kui_bom_kv_cb cb, void *ud)
 {
-    if (depth > 16u || !nodeBudget || *nodeBudget == 0u) return NO;
+    if (depth > 16u || !nodeBudget || *nodeBudget == 0u || !entryBudget || *entryBudget == 0u) return NO;
     (*nodeBudget)--;
     const uint8_t *nb = NULL;
     uint32_t nlen = 0u;
@@ -880,10 +881,11 @@ static BOOL kui_bom_walk_node(const kui_bom_ctx_t *ctx, uint32_t nodeBlk, uint32
     uint16_t count = kui_read_be16(nb + 2);
     if (12ULL + (uint64_t)count * 8ULL > (uint64_t)nlen) return NO;
     for (uint16_t i = 0u; i < count; i++) {
-        if (*nodeBudget == 0u) return NO;
+        if (*nodeBudget == 0u || *entryBudget == 0u) return NO;
         uint32_t vIdx = kui_read_be32(nb + 12u + (uint32_t)i * 8u);
         uint32_t kIdx = kui_read_be32(nb + 16u + (uint32_t)i * 8u);
         if (isLeaf) {
+            (*entryBudget)--;
             const uint8_t *kp = NULL, *vp = NULL;
             uint32_t kl = 0u, vl = 0u;
             if (kui_bom_block(ctx, kIdx, &kp, &kl) && kui_bom_block(ctx, vIdx, &vp, &vl)) {
@@ -891,7 +893,7 @@ static BOOL kui_bom_walk_node(const kui_bom_ctx_t *ctx, uint32_t nodeBlk, uint32
                     return YES;
             }
         } else {
-            if (kui_bom_walk_node(ctx, vIdx, depth + 1u, nodeBudget, cb, ud))
+            if (kui_bom_walk_node(ctx, vIdx, depth + 1u, nodeBudget, entryBudget, cb, ud))
                 return YES;
         }
     }
@@ -899,15 +901,15 @@ static BOOL kui_bom_walk_node(const kui_bom_ctx_t *ctx, uint32_t nodeBlk, uint32
 }
 
 static BOOL kui_bom_walk_tree(const kui_bom_ctx_t *ctx, uint32_t treeBlk,
-                              uint32_t *nodeBudget, kui_bom_kv_cb cb, void *ud)
+                              uint32_t *nodeBudget, uint32_t *entryBudget, kui_bom_kv_cb cb, void *ud)
 {
-    if (!nodeBudget || *nodeBudget == 0u) return NO;
+    if (!nodeBudget || *nodeBudget == 0u || !entryBudget || *entryBudget == 0u) return NO;
     const uint8_t *tb = NULL;
     uint32_t tlen = 0u;
     if (!kui_bom_block(ctx, treeBlk, &tb, &tlen) || tlen < 20u) return NO;
     if (memcmp(tb, "tree", 4) != 0) return NO;
     uint32_t rootBlk = kui_read_be32(tb + 8);
-    return kui_bom_walk_node(ctx, rootBlk, 0u, nodeBudget, cb, ud);
+    return kui_bom_walk_node(ctx, rootBlk, 0u, nodeBudget, entryBudget, cb, ud);
 }
 
 typedef struct kui_car_facet_q {
@@ -1100,7 +1102,8 @@ UIColor *KidoUILookupCarColorAtPath(NSString *name, NSString *carPath)
     fq.name = utf8;
     fq.nameLen = strlen(utf8);
     uint32_t budget = kUiBomMaxNodes;
-    kui_bom_walk_tree(&ctx, fkBlk, &budget, kui_car_facet_cb, &fq);
+    uint32_t entryBudget = kUiBomMaxEntries;
+    kui_bom_walk_tree(&ctx, fkBlk, &budget, &entryBudget, kui_car_facet_cb, &fq);
     if (!fq.found) {
         free(buf);
         return nil;
@@ -1112,7 +1115,8 @@ UIColor *KidoUILookupCarColorAtPath(NSString *name, NSString *carPath)
     rq.idPos = idPos;
     rq.appearPos = appearPos;
     budget = kUiBomMaxNodes;
-    kui_bom_walk_tree(&ctx, rendBlk, &budget, kui_car_rend_cb, &rq);
+    entryBudget = kUiBomMaxEntries;
+    kui_bom_walk_tree(&ctx, rendBlk, &budget, &entryBudget, kui_car_rend_cb, &rq);
     free(buf);
 
     if (!rq.hasLight && !rq.hasDark)

@@ -63,12 +63,14 @@ void KidoAKDetachConstraintsForView(NSView *view)
 - (void)kidoLayoutConstraintDidDeactivate:(NSLayoutConstraint *)constraint
 {
     if (!constraint) return;
-    NSView *v1 = [constraint.firstItem isKindOfClass:[NSView class]] ? (NSView *)constraint.firstItem : nil;
-    NSView *v2 = [constraint.secondItem isKindOfClass:[NSView class]] ? (NSView *)constraint.secondItem : nil;
+    NSLayoutConstraint *held = KAK_RETAIN(constraint);
+    NSView *v1 = [held.firstItem isKindOfClass:[NSView class]] ? (NSView *)held.firstItem : nil;
+    NSView *v2 = [held.secondItem isKindOfClass:[NSView class]] ? (NSView *)held.secondItem : nil;
     NSView *host = kak_common_ancestor(v1, v2) ?: self;
-    [host removeConstraint:constraint];
+    [host removeConstraint:held];
     if (host != self)
-        [self removeConstraint:constraint];
+        [self removeConstraint:held];
+    KAK_RELEASE(held);
 }
 
 @end
