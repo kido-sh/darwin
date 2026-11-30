@@ -28,6 +28,7 @@
 #include <sys/attr.h>
 #include <sys/event.h>
 #include <sys/fsgetpath.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/vnode.h>
@@ -299,10 +300,54 @@ test_aliases_and_libdyld(void)
     }
 }
 
+static void
+test_sanitizer_runtime_exports(void)
+{
+    void *(*mmap_p)(void *, size_t, int, int, int, off_t);
+    int (*munmap_p)(void *, size_t);
+    pid_t (*fork_p)(void);
+    malloc_zone_t ***zones;
+    int32_t *nzones;
+    void *page;
+    pid_t pid;
+    int status;
+
+    /* Go's race runtime and compiler-rt bind these by flat namespace */
+    mmap_p = (void *(*)(void *, size_t, int, int, int, off_t))dlsym(RTLD_DEFAULT, "__mmap");
+    munmap_p = (int (*)(void *, size_t))dlsym(RTLD_DEFAULT, "__munmap");
+    fork_p = (pid_t (*)(void))dlsym(RTLD_DEFAULT, "__fork");
+    zones = (malloc_zone_t ***)dlsym(RTLD_DEFAULT, "malloc_zones");
+    nzones = (int32_t *)dlsym(RTLD_DEFAULT, "malloc_num_zones");
+    CHECK(mmap_p != NULL);
+    CHECK(munmap_p != NULL);
+    CHECK(fork_p != NULL);
+    CHECK(zones != NULL);
+    CHECK(nzones != NULL);
+    if (mmap_p != NULL && munmap_p != NULL) {
+        page = mmap_p(NULL, 16384, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        CHECK(page != MAP_FAILED);
+        if (page != MAP_FAILED) {
+            ((volatile char *)page)[0] = 1;
+            CHECK(munmap_p(page, 16384) == 0);
+        }
+    }
+    if (fork_p != NULL) {
+        pid = fork_p();
+        if (pid == 0)
+            _exit(7);
+        CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 7);
+    }
+    if (zones != NULL && nzones != NULL) {
+        free(malloc(16));
+        CHECK(*nzones > 0 && (*zones)[0] != NULL);
+    }
+}
+
 int
 main(void)
 {
     test_libc_and_kernel_exports();
     test_aliases_and_libdyld();
+    test_sanitizer_runtime_exports();
     return checks_done("exports");
 }
