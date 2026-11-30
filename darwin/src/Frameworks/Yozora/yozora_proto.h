@@ -122,6 +122,7 @@ enum yz_win_role {
 #define YZ_WIN_FLAG_FLOATING     (1u << 3)
 #define YZ_WIN_FLAG_STATUS_LEVEL (1u << 4)
 #define YZ_WIN_FLAG_POPUP_LEVEL  (1u << 5)
+#define YZ_WIN_FLAG_SUBSURFACE   (1u << 6)
 
 #define YZ_TILED_LEFT   (1u << 0)
 #define YZ_TILED_RIGHT  (1u << 1)

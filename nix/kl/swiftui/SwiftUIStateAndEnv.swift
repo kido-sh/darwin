@@ -941,7 +941,7 @@ public struct EnvironmentValues {
   private var _storage: [ObjectIdentifier: Any] = [:]
   internal var _envObjects: [ObjectIdentifier: AnyObject] = [:]
 
-  public var colorScheme: ColorScheme = .light
+  public var colorScheme: ColorScheme = kido_sui_ui_is_dark_mode() ? .dark : .light
   public var controlSize: ControlSize = .regular
   public var displayScale: CGFloat = 2.0
   public var dynamicTypeSize: DynamicTypeSize = .large
@@ -967,6 +967,7 @@ public struct EnvironmentValues {
   public var _buttonBorderShape: ButtonBorderShape = .automatic
   public var labelsHidden: Bool = false
   internal var _dismissAction: DismissAction = DismissAction()
+  internal var _buttonStyleApply: ((ButtonRole?, AnyView, Bool) -> AnyView)? = nil
 
   public init() {
     if let cur = _SuiContextStack.current {
@@ -1128,8 +1129,24 @@ public struct _PreferenceValue<Key: PreferenceKey> {
 
 @usableFromInline
 internal class AnchorValueBoxBase<Value> {
-  internal let value: Value
+  internal var value: Value
+  internal var makeFromRect: ((CGRect) -> Value)?
+  internal var rect: CGRect = CGRect(origin: CGPoint(x: 0, y: 0), size: CGSize(width: 0, height: 0))
   internal init(_ value: Value) { self.value = value }
+  internal init(initial: Value, makeFromRect: @escaping (CGRect) -> Value) {
+    self.value = initial
+    self.makeFromRect = makeFromRect
+  }
+  internal func resolve(relativeTo origin: CGPoint) -> Value {
+    if let fn = makeFromRect {
+      let rel = CGRect(
+        origin: CGPoint(x: rect.origin.x - origin.x, y: rect.origin.y - origin.y),
+        size: rect.size
+      )
+      return fn(rel)
+    }
+    return value
+  }
 }
 
 @usableFromInline
@@ -1146,11 +1163,19 @@ public struct Anchor<Value> {
     self.box = AnchorValueBoxBase(value)
   }
 
+  internal init(_box: AnchorValueBoxBase<Value>) {
+    self.box = _box
+  }
+
   internal var _resolvedValue: Value { box.value }
+
+  internal func _resolve(relativeTo origin: CGPoint) -> Value {
+    return box.resolve(relativeTo: origin)
+  }
 
   @frozen
   public struct Source {
-    private var box: AnchorBoxBase<Value>
+    internal var box: AnchorBoxBase<Value>
 
     internal init(_ make: @escaping (CGRect) -> Value) {
       self.box = AnchorBoxBase(make)
@@ -1158,6 +1183,12 @@ public struct Anchor<Value> {
 
     internal func _resolve(in rect: CGRect) -> Anchor<Value> {
       return Anchor<Value>(box.makeValue(rect))
+    }
+
+    internal func _makeLiveAnchor() -> (Anchor<Value>, AnchorValueBoxBase<Value>) {
+      let zero = CGRect(origin: CGPoint(x: 0, y: 0), size: CGSize(width: 0, height: 0))
+      let vBox = AnchorValueBoxBase<Value>(initial: box.makeValue(zero), makeFromRect: box.makeValue)
+      return (Anchor<Value>(_box: vBox), vBox)
     }
   }
 }

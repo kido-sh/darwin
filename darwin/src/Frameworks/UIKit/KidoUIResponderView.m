@@ -117,6 +117,7 @@
     NSInteger _type;
     NSTimeInterval _timestamp;
     CGFloat _force;
+    BOOL _kidoReachedWindow;
 }
 
 @synthesize window = _window;
@@ -126,6 +127,9 @@
 @synthesize type = _type;
 @synthesize timestamp = _timestamp;
 @synthesize force = _force;
+
+- (BOOL)kidoReachedWindow { return _kidoReachedWindow; }
+- (void)setKidoReachedWindow:(BOOL)reached { _kidoReachedWindow = reached; }
 
 - (instancetype)initWithKidoWindow:(UIWindow *)window
                          responder:(UIResponder *)resp
@@ -1834,6 +1838,10 @@ static void kui_apply_constraint_to_box(kui_solved_box_t *box, NSInteger attr, C
         return;
     _safeAreaInsets = insets;
     [self safeAreaInsetsDidChange];
+    SEL vcSaSel = sel_registerName("viewSafeAreaInsetsDidChange");
+    if (_viewController && [_viewController respondsToSelector:vcSaSel]) {
+        ((void (*)(id, SEL))objc_msgSend)(_viewController, vcSaSel);
+    }
     NSArray *subSnap = KUI_COPY(_subviews);
     for (UIView *sv in subSnap)
         [sv kuiSetSafeAreaInsets:insets depth:depth + 1u];
@@ -2015,6 +2023,10 @@ static void kui_apply_constraint_to_box(kui_solved_box_t *box, NSInteger attr, C
     [_layer insertSublayer:view.layer atIndex:(unsigned)clamped];
     UIWindow *targetWin = [self isKindOfClass:[UIWindow class]] ? (UIWindow *)self : _window;
     [view kidoSetWindow:targetWin];
+    if (_safeAreaInsets.top != 0.0 || _safeAreaInsets.left != 0.0 ||
+        _safeAreaInsets.bottom != 0.0 || _safeAreaInsets.right != 0.0) {
+        [view kidoSetSafeAreaInsets:_safeAreaInsets];
+    }
     [view didMoveToSuperview];
     [self setNeedsLayout];
     KUI_DROP_LOCAL(holdView);
@@ -2476,26 +2488,126 @@ static CAIOSurfaceLayer *kui_find_standalone_iosurface_in_layer(CALayer *layer, 
     return [self kidoFindIOSurfaceLayerDepth:0u];
 }
 
+static void kui_view_add_rrect(const kido_ui_cg_vtable_t *cg, CGMutablePathRef p, CGRect r, CGFloat rad)
+{
+    CGFloat x0 = r.origin.x, y0 = r.origin.y;
+    CGFloat x1 = x0 + r.size.width, y1 = y0 + r.size.height;
+    CGFloat rr = fmin(rad, fmin(r.size.width, r.size.height) * 0.5);
+    if (rr <= 0.25) {
+        cg->pathAddRect(p, NULL, r);
+        return;
+    }
+    cg->pathMoveTo(p, NULL, x0 + rr, y0);
+    cg->pathAddLineTo(p, NULL, x1 - rr, y0);
+    cg->pathAddArc(p, NULL, x1 - rr, y0 + rr, rr, -M_PI_2, 0.0, false);
+    cg->pathAddLineTo(p, NULL, x1, y1 - rr);
+    cg->pathAddArc(p, NULL, x1 - rr, y1 - rr, rr, 0.0, M_PI_2, false);
+    cg->pathAddLineTo(p, NULL, x0 + rr, y1);
+    cg->pathAddArc(p, NULL, x0 + rr, y1 - rr, rr, M_PI_2, M_PI, false);
+    cg->pathAddLineTo(p, NULL, x0, y0 + rr);
+    cg->pathAddArc(p, NULL, x0 + rr, y0 + rr, rr, M_PI, M_PI + M_PI_2, false);
+    cg->pathCloseSubpath(p);
+}
+
+static BOOL kui_layer_rgba(const kido_ui_cg_vtable_t *cg, CGColorRef c,
+                           CGFloat *r, CGFloat *g, CGFloat *b, CGFloat *a)
+{
+    if (!c || !cg->colorGetComponents || !cg->colorGetNumComponents) return NO;
+    size_t n = cg->colorGetNumComponents(c);
+    const CGFloat *comps = cg->colorGetComponents(c);
+    if (!comps || n == 0u) return NO;
+    if (n >= 4u) {
+        *r = comps[0]; *g = comps[1]; *b = comps[2]; *a = comps[3];
+        return YES;
+    }
+    if (n == 2u) {
+        *r = *g = *b = comps[0]; *a = comps[1];
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL kui_view_active_iosurface_cutout(UIView *view, CGRect *outRect)
+{
+    if (!view) return NO;
+    CAIOSurfaceLayer *sl = kui_find_standalone_iosurface_in_layer(view.layer, view, 0u);
+    if (!sl) return NO;
+    KidoCAIOSurfaceState st;
+    memset(&st, 0, sizeof(st));
+    [sl kidoCopyIOSurfaceState:&st];
+    BOOL active = (st.surface != NULL && st.width > 0u && st.height > 0u);
+    KidoCAIOSurfaceStateRelease(&st);
+    if (active && outRect) {
+        if (sl == view.layer)
+            *outRect = view.bounds;
+        else
+            *outRect = [sl convertRect:sl.bounds toLayer:view.layer];
+    }
+    return active;
+}
+
 - (void)kidoRenderIntoCGContext:(CGContextRef)ctx depth:(uint32_t)depth
 {
     if (!ctx || depth >= kUiMaxTreeDepth || self.isHidden || self.alpha < 0.01) return;
     const kido_ui_cg_vtable_t *cg = kui_cg();
     if (cg->ctxSaveGState) cg->ctxSaveGState(ctx);
     CGRect b = self.bounds;
-    if (_backgroundColor && cg->ctxSetRGBFill && cg->ctxFillRect) {
-        CGFloat r = 0, g = 0, bl = 0, a = 1;
-        [_backgroundColor getRed:&r green:&g blue:&bl alpha:&a];
-        if (a > 0.001) {
-            cg->ctxSetRGBFill(ctx, r, g, bl, a * self.alpha);
-            cg->ctxFillRect(ctx, b);
+
+    CGFloat rad = _layer ? _layer.cornerRadius : 0.0;
+    if (!isfinite((double)rad) || rad < 0.0) rad = 0.0;
+    CGFloat maxRad = fmin(b.size.width, b.size.height) * 0.5;
+    if (rad > maxRad) rad = maxRad;
+    BOOL clipBounds = self.clipsToBounds || (_layer && _layer.masksToBounds);
+
+    CGRect cutout = KUI_RECT_ZERO;
+    if (kui_view_active_iosurface_cutout(self, &cutout)) {
+        /* Punch transparent alpha cutout so zero-copy child subsurface shines through cleanly. */
+        if (cg->ctxClearRect && cutout.size.width > 0.0 && cutout.size.height > 0.0)
+            cg->ctxClearRect(ctx, cutout);
+    } else {
+        CGFloat br = 0, bg = 0, bb = 0, ba = 0;
+        BOOL hasFill = NO;
+        if (_backgroundColor) {
+            [_backgroundColor getRed:&br green:&bg blue:&bb alpha:&ba];
+            hasFill = (ba > 0.001);
+        } else if (_layer && _layer.backgroundColor) {
+            hasFill = kui_layer_rgba(cg, _layer.backgroundColor, &br, &bg, &bb, &ba) && (ba > 0.001);
+        }
+        if (hasFill && cg->ctxSetRGBFill) {
+            cg->ctxSetRGBFill(ctx, br, bg, bb, ba * self.alpha);
+            if (rad > 0.25 && cg->pathCreateMutable && cg->pathRelease && cg->ctxAddPath && cg->ctxFillPath) {
+                CGMutablePathRef fp = cg->pathCreateMutable();
+                kui_view_add_rrect(cg, fp, b, rad);
+                if (cg->ctxBeginPath) cg->ctxBeginPath(ctx);
+                cg->ctxAddPath(ctx, fp);
+                cg->ctxFillPath(ctx);
+                cg->pathRelease(fp);
+            } else if (cg->ctxFillRect) {
+                cg->ctxFillRect(ctx, b);
+            }
         }
     }
+
+    if (clipBounds && b.size.width > 0.0 && b.size.height > 0.0) {
+        if (rad > 0.25 && cg->pathCreateMutable && cg->pathRelease && cg->ctxAddPath && cg->ctxClip) {
+            CGMutablePathRef cp = cg->pathCreateMutable();
+            kui_view_add_rrect(cg, cp, b, rad);
+            if (cg->ctxBeginPath) cg->ctxBeginPath(ctx);
+            cg->ctxAddPath(ctx, cp);
+            cg->ctxClip(ctx);
+            cg->pathRelease(cp);
+        } else if (cg->ctxClipToRect) {
+            cg->ctxClipToRect(ctx, b);
+        }
+    }
+
     UIGraphicsPushContext(ctx);
     @try {
         [self drawRect:b];
     } @finally {
         UIGraphicsPopContext();
     }
+
     NSArray *subSnap = KUI_COPY(_subviews);
     for (UIView *sv in subSnap) {
         if (cg->ctxSaveGState) cg->ctxSaveGState(ctx);
@@ -2505,6 +2617,29 @@ static CAIOSurfaceLayer *kui_find_standalone_iosurface_in_layer(CALayer *layer, 
         if (cg->ctxRestoreGState) cg->ctxRestoreGState(ctx);
     }
     KUI_RELEASE(subSnap);
+
+    /* Crisp layer border stroke (used by Liquid Glass capsules, stroked shapes, pills). */
+    if (_layer && _layer.borderWidth > 0.05 && _layer.borderColor &&
+        cg->ctxSetRGBStroke && cg->ctxSetLineWidth && cg->ctxStrokePath &&
+        cg->pathCreateMutable && cg->pathRelease && cg->ctxAddPath) {
+        CGFloat sr = 1.0, sg = 1.0, sb = 1.0, sa = 0.0;
+        if (kui_layer_rgba(cg, _layer.borderColor, &sr, &sg, &sb, &sa) && sa > 0.001) {
+            CGFloat bw = _layer.borderWidth;
+            CGRect inset = CGRectMake(b.origin.x + bw * 0.5, b.origin.y + bw * 0.5,
+                                      b.size.width - bw, b.size.height - bw);
+            if (inset.size.width > 0.0 && inset.size.height > 0.0) {
+                cg->ctxSetRGBStroke(ctx, sr, sg, sb, sa * self.alpha);
+                cg->ctxSetLineWidth(ctx, bw);
+                CGMutablePathRef sp = cg->pathCreateMutable();
+                kui_view_add_rrect(cg, sp, inset, fmax(0.0, rad - bw * 0.5));
+                if (cg->ctxBeginPath) cg->ctxBeginPath(ctx);
+                cg->ctxAddPath(ctx, sp);
+                cg->ctxStrokePath(ctx);
+                cg->pathRelease(sp);
+            }
+        }
+    }
+
     if (cg->ctxRestoreGState) cg->ctxRestoreGState(ctx);
 }
 
@@ -2553,6 +2688,148 @@ static CAIOSurfaceLayer *kui_find_standalone_iosurface_in_layer(CALayer *layer, 
     KUI_SUPER_DEALLOC();
 }
 
+- (void)setText:(NSString *)text
+{
+    if (_text == text || [_text isEqualToString:text]) return;
+    NSString *cp = KUI_COPY(text);
+    KUI_RELEASE(_text);
+    _text = cp;
+    [self kidoMarkWindowDirty];
+}
+
+- (void)setTextColor:(UIColor *)textColor
+{
+    if (_textColor == textColor) return;
+    UIColor *r = KUI_RETAIN(textColor);
+    KUI_RELEASE(_textColor);
+    _textColor = r;
+    [self kidoMarkWindowDirty];
+}
+
+- (void)setFont:(id)font
+{
+    if (_font == font) return;
+    id r = KUI_RETAIN(font);
+    KUI_RELEASE(_font);
+    _font = r;
+    [self kidoMarkWindowDirty];
+}
+
+- (void)setAttributedText:(NSAttributedString *)attributedText
+{
+    if (_attributedText == attributedText) return;
+    NSAttributedString *cp = KUI_COPY(attributedText);
+    KUI_RELEASE(_attributedText);
+    _attributedText = cp;
+    [self kidoMarkWindowDirty];
+}
+
+- (void)drawRect:(CGRect)rect
+{
+    NSString *txt = _attributedText.length > 0u ? _attributedText.string : _text;
+    if (txt.length == 0u || rect.size.width <= 0.5 || rect.size.height <= 0.5)
+        return;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    const kido_ui_cg_vtable_t *cg = kui_cg();
+    const kido_ui_ct_vtable_t *ct = kui_ct();
+    if (!ctx || !ct->lineCreateWithAttrStr || !ct->lineDraw || !ct->fontCreateWithName)
+        return;
+
+    CFTypeRef ctFont = NULL;
+    BOOL releaseFont = NO;
+    if (_font && [_font respondsToSelector:@selector(kidoCTFontRef)]) {
+        ctFont = ((CFTypeRef (*)(id, SEL))objc_msgSend)(_font, @selector(kidoCTFontRef));
+    }
+    if (!ctFont) {
+        CGFloat pt = 13.0;
+        if (_font && [_font respondsToSelector:@selector(pointSize)]) {
+            CGFloat fp = ((CGFloat (*)(id, SEL))objc_msgSend)(_font, @selector(pointSize));
+            if (isfinite((double)fp) && fp > 1.0) pt = fp;
+        }
+        ctFont = ct->fontCreateWithName(CFSTR("Inter"), pt, NULL);
+        releaseFont = (ctFont != NULL);
+    }
+    if (!ctFont) return;
+
+    CGFloat r = 0.95, g = 0.96, b = 0.98, a = 1.0;
+    UIColor *tc = _textColor ?: [UIColor labelColor];
+    [tc getRed:&r green:&g blue:&b alpha:&a];
+    a *= self.alpha;
+
+    NSMutableDictionary *attrs = [NSMutableDictionary dictionaryWithCapacity:2];
+    if (ct->fontAttrName)
+        attrs[KUI_BRIDGE_CAST(NSString *, ct->fontAttrName)] = KUI_BRIDGE_CAST(id, ctFont);
+    CGColorRef fgCG = NULL;
+    if (cg->createDeviceRGB && cg->createColor && cg->releaseColorSpace) {
+        CGColorSpaceRef cs = cg->createDeviceRGB();
+        if (cs) {
+            CGFloat comps[4] = { r, g, b, a };
+            fgCG = cg->createColor(cs, comps);
+            cg->releaseColorSpace(cs);
+        }
+    }
+    if (fgCG && ct->fgColorAttrName)
+        attrs[KUI_BRIDGE_CAST(NSString *, ct->fgColorAttrName)] = KUI_BRIDGE_CAST(id, fgCG);
+
+    NSArray *lines = (_numberOfLines == 1)
+        ? @[ [txt stringByReplacingOccurrencesOfString:@"\n" withString:@" "] ]
+        : [txt componentsSeparatedByString:@"\n"];
+    NSUInteger maxLines = (_numberOfLines > 0) ? (NSUInteger)_numberOfLines : lines.count;
+    if (maxLines > lines.count) maxLines = lines.count;
+
+    CGFloat lineStep = 16.0;
+    CGFloat firstAsc = 11.0;
+    CGFloat firstDesc = 3.0;
+    NSMutableArray *ctLines = [NSMutableArray arrayWithCapacity:maxLines];
+    for (NSUInteger i = 0; i < maxLines; i++) {
+        NSString *seg = lines[i];
+        NSAttributedString *as = KUI_AUTORELEASE([[NSAttributedString alloc] initWithString:seg attributes:attrs]);
+        CFTypeRef line = ct->lineCreateWithAttrStr(KUI_BRIDGE_CAST(CFAttributedStringRef, as));
+        if (line) {
+            CGFloat asc = 0, desc = 0, lead = 0;
+            if (ct->lineGetTypographicBounds)
+                ct->lineGetTypographicBounds(line, &asc, &desc, &lead);
+            if (i == 0u && asc > 0.5) {
+                firstAsc = asc;
+                firstDesc = desc;
+                lineStep = fmax(asc + desc + lead, 1.0);
+            }
+            [ctLines addObject:KUI_BRIDGE_CAST(id, line)];
+            CFRelease(line);
+        }
+    }
+
+    CGFloat totalH = lineStep * (CGFloat)ctLines.count;
+    CGFloat startY = rect.origin.y + fmax(0.0, (rect.size.height - totalH) * 0.5);
+
+    if (cg->ctxSaveGState) cg->ctxSaveGState(ctx);
+    if (cg->ctxClipToRect) cg->ctxClipToRect(ctx, rect);
+    if (cg->ctxSetRGBFill) cg->ctxSetRGBFill(ctx, r, g, b, a);
+
+    for (NSUInteger i = 0; i < ctLines.count; i++) {
+        CFTypeRef line = KUI_BRIDGE_CAST(CFTypeRef, ctLines[i]);
+        CGFloat asc = firstAsc, desc = firstDesc, lead = 0.0;
+        double lw = ct->lineGetTypographicBounds ? ct->lineGetTypographicBounds(line, &asc, &desc, &lead) : 0.0;
+        CGFloat drawX = rect.origin.x;
+        if (_textAlignment == 1 /* Center */)
+            drawX = rect.origin.x + (rect.size.width - (CGFloat)lw) * 0.5;
+        else if (_textAlignment == 2 /* Right */)
+            drawX = rect.origin.x + rect.size.width - (CGFloat)lw;
+        CGFloat baselineY = startY + (CGFloat)i * lineStep + asc;
+        if (cg->ctxSaveGState) cg->ctxSaveGState(ctx);
+        if (cg->ctxTranslateCTM) cg->ctxTranslateCTM(ctx, drawX, baselineY);
+        if (cg->ctxScaleCTM) cg->ctxScaleCTM(ctx, 1.0, -1.0);
+        if (cg->ctxSetTextMatrix) cg->ctxSetTextMatrix(ctx, KUI_XFORM_IDENT);
+        if (cg->ctxSetTextPosition) cg->ctxSetTextPosition(ctx, 0.0, 0.0);
+        ct->lineDraw(line, ctx);
+        if (cg->ctxRestoreGState) cg->ctxRestoreGState(ctx);
+    }
+
+    if (cg->ctxRestoreGState) cg->ctxRestoreGState(ctx);
+    if (fgCG && cg->releaseColor) cg->releaseColor(fgCG);
+    if (releaseFont) CFRelease(ctFont);
+}
+
 @end
 
 @implementation UIImageView {
@@ -2562,6 +2839,15 @@ static CAIOSurfaceLayer *kui_find_standalone_iosurface_in_layer(CALayer *layer, 
 
 @synthesize image = _image;
 @synthesize highlighted = _highlighted;
+
+- (instancetype)initWithFrame:(CGRect)frame
+{
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.userInteractionEnabled = NO;
+    }
+    return self;
+}
 
 - (instancetype)initWithImage:(UIImage *)image
 {
@@ -2578,6 +2864,25 @@ static CAIOSurfaceLayer *kui_find_standalone_iosurface_in_layer(CALayer *layer, 
 {
     KUI_RELEASE(_image);
     KUI_SUPER_DEALLOC();
+}
+
+- (void)setImage:(UIImage *)image
+{
+    if (_image == image) return;
+    UIImage *r = KUI_RETAIN(image);
+    KUI_RELEASE(_image);
+    _image = r;
+    [self kidoMarkWindowDirty];
+}
+
+- (void)drawRect:(CGRect)rect
+{
+    if (!_image || rect.size.width <= 0.5 || rect.size.height <= 0.5)
+        return;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    UIColor *tint = self.tintColor ?: [UIColor labelColor];
+    [_image kidoDrawInRect:rect withTintColor:tint inContext:ctx];
 }
 
 @end
@@ -2648,13 +2953,45 @@ static CAIOSurfaceLayer *kui_find_standalone_iosurface_in_layer(CALayer *layer, 
     KUI_SUPER_DEALLOC();
 }
 
+- (void)setFrame:(CGRect)frame
+{
+    [super setFrame:frame];
+    _titleLabel.frame = self.bounds;
+}
+
+- (void)layoutSubviews
+{
+    [super layoutSubviews];
+    _titleLabel.frame = self.bounds;
+}
+
+- (void)drawRect:(CGRect)rect
+{
+    UIImage *img = _images[@(UIControlStateNormal)];
+    if (!img || rect.size.width <= 0.5 || rect.size.height <= 0.5)
+        return;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGFloat side = fmin(fmin(rect.size.width, rect.size.height) * 0.65, 20.0);
+    if (side < 10.0) side = fmin(rect.size.width, rect.size.height);
+    CGRect ir = CGRectMake(rect.origin.x + (rect.size.width - side) * 0.5,
+                           rect.origin.y + (rect.size.height - side) * 0.5,
+                           side, side);
+    UIColor *tint = _titleColors[@(UIControlStateNormal)] ?: self.tintColor ?: [UIColor labelColor];
+    [img kidoDrawInRect:ir withTintColor:tint inContext:ctx];
+}
+
 - (void)setTitle:(NSString *)title forState:(UIControlState)state
 {
     NSNumber *k = @(state);
     if (title) _titles[k] = KUI_AUTORELEASE(KUI_COPY(title));
     else [_titles removeObjectForKey:k];
-    if (state == UIControlStateNormal)
+    if (state == UIControlStateNormal) {
         _titleLabel.text = title;
+        _titleLabel.textAlignment = 1; /* Center button title */
+        _titleLabel.frame = self.bounds;
+    }
+    [self kidoMarkWindowDirty];
 }
 
 - (NSString *)titleForState:(UIControlState)state

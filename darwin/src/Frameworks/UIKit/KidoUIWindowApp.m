@@ -62,68 +62,202 @@ static void kui_on_signal(int sig)
     gUiSigStop = 1;
 }
 
-/* US QWERTY macOS virtual keycode -> ASCII mapping for UIKey / UITextInput. */
-static NSString *kui_chars_for_keycode(uint16_t kc, BOOL shift)
+/* Complete Apple Carbon kVK_* -> USB HID Usage Page 0x07 (UIKeyboardHIDUsage) table. */
+NSInteger kui_hid_usage_for_vk(uint16_t vk)
 {
+    switch (vk) {
+    /* Letters A-Z (0x04..0x1D) */
+    case 0:   return 0x04; /* kVK_ANSI_A */
+    case 11:  return 0x05; /* kVK_ANSI_B */
+    case 8:   return 0x06; /* kVK_ANSI_C */
+    case 2:   return 0x07; /* kVK_ANSI_D */
+    case 14:  return 0x08; /* kVK_ANSI_E */
+    case 3:   return 0x09; /* kVK_ANSI_F */
+    case 5:   return 0x0A; /* kVK_ANSI_G */
+    case 4:   return 0x0B; /* kVK_ANSI_H */
+    case 34:  return 0x0C; /* kVK_ANSI_I */
+    case 38:  return 0x0D; /* kVK_ANSI_J */
+    case 40:  return 0x0E; /* kVK_ANSI_K */
+    case 37:  return 0x0F; /* kVK_ANSI_L */
+    case 46:  return 0x10; /* kVK_ANSI_M */
+    case 45:  return 0x11; /* kVK_ANSI_N */
+    case 31:  return 0x12; /* kVK_ANSI_O */
+    case 35:  return 0x13; /* kVK_ANSI_P */
+    case 12:  return 0x14; /* kVK_ANSI_Q */
+    case 15:  return 0x15; /* kVK_ANSI_R */
+    case 1:   return 0x16; /* kVK_ANSI_S */
+    case 17:  return 0x17; /* kVK_ANSI_T */
+    case 32:  return 0x18; /* kVK_ANSI_U */
+    case 9:   return 0x19; /* kVK_ANSI_V */
+    case 13:  return 0x1A; /* kVK_ANSI_W */
+    case 7:   return 0x1B; /* kVK_ANSI_X */
+    case 16:  return 0x1C; /* kVK_ANSI_Y */
+    case 6:   return 0x1D; /* kVK_ANSI_Z */
+    /* Digits 1-9, 0 (0x1E..0x27) */
+    case 18:  return 0x1E; /* 1 */
+    case 19:  return 0x1F; /* 2 */
+    case 20:  return 0x20; /* 3 */
+    case 21:  return 0x21; /* 4 */
+    case 23:  return 0x22; /* 5 */
+    case 22:  return 0x23; /* 6 */
+    case 26:  return 0x24; /* 7 */
+    case 28:  return 0x25; /* 8 */
+    case 25:  return 0x26; /* 9 */
+    case 29:  return 0x27; /* 0 */
+    /* Core editing & control (0x28..0x39) */
+    case 36:  return 0x28; /* Return */
+    case 53:  return 0x29; /* Escape */
+    case 51:  return 0x2A; /* Delete (Backspace) */
+    case 48:  return 0x2B; /* Tab */
+    case 49:  return 0x2C; /* Space */
+    case 27:  return 0x2D; /* - */
+    case 24:  return 0x2E; /* = */
+    case 33:  return 0x2F; /* [ */
+    case 30:  return 0x30; /* ] */
+    case 42:  return 0x31; /* \ */
+    case 41:  return 0x33; /* ; */
+    case 39:  return 0x34; /* ' */
+    case 50:  return 0x35; /* ` */
+    case 43:  return 0x36; /* , */
+    case 47:  return 0x37; /* . */
+    case 44:  return 0x38; /* / */
+    case 57:  return 0x39; /* CapsLock */
+    /* Function keys F1-F12 (0x3A..0x45) */
+    case 122: return 0x3A; /* F1 */
+    case 120: return 0x3B; /* F2 */
+    case 99:  return 0x3C; /* F3 */
+    case 118: return 0x3D; /* F4 */
+    case 96:  return 0x3E; /* F5 */
+    case 97:  return 0x3F; /* F6 */
+    case 98:  return 0x40; /* F7 */
+    case 100: return 0x41; /* F8 */
+    case 101: return 0x42; /* F9 */
+    case 109: return 0x43; /* F10 */
+    case 103: return 0x44; /* F11 */
+    case 111: return 0x45; /* F12 */
+    /* Navigation & arrows (0x49..0x52) */
+    case 114: return 0x49; /* Insert / Help */
+    case 115: return 0x4A; /* Home */
+    case 116: return 0x4B; /* PageUp */
+    case 117: return 0x4C; /* Forward Delete */
+    case 119: return 0x4D; /* End */
+    case 121: return 0x4E; /* PageDown */
+    case 124: return 0x4F; /* RightArrow */
+    case 123: return 0x50; /* LeftArrow */
+    case 125: return 0x51; /* DownArrow */
+    case 126: return 0x52; /* UpArrow */
+    /* Keypad (0x53..0x67) */
+    case 71:  return 0x53; /* Keypad Clear */
+    case 75:  return 0x54; /* Keypad / */
+    case 67:  return 0x55; /* Keypad * */
+    case 78:  return 0x56; /* Keypad - */
+    case 69:  return 0x57; /* Keypad + */
+    case 76:  return 0x58; /* Keypad Enter */
+    case 83:  return 0x59; /* Keypad 1 */
+    case 84:  return 0x5A; /* Keypad 2 */
+    case 85:  return 0x5B; /* Keypad 3 */
+    case 86:  return 0x5C; /* Keypad 4 */
+    case 87:  return 0x5D; /* Keypad 5 */
+    case 88:  return 0x5E; /* Keypad 6 */
+    case 89:  return 0x5F; /* Keypad 7 */
+    case 91:  return 0x60; /* Keypad 8 */
+    case 92:  return 0x61; /* Keypad 9 */
+    case 82:  return 0x62; /* Keypad 0 */
+    case 65:  return 0x63; /* Keypad . */
+    case 81:  return 0x67; /* Keypad = */
+    /* Modifiers (0xE0..0xE7) */
+    case 59:  return 0xE0; /* Left Control */
+    case 56:  return 0xE1; /* Left Shift */
+    case 58:  return 0xE2; /* Left Option */
+    case 55:  return 0xE3; /* Left Command */
+    case 62:  return 0xE4; /* Right Control */
+    case 60:  return 0xE5; /* Right Shift */
+    case 61:  return 0xE6; /* Right Option */
+    case 54:  return 0xE7; /* Right Command */
+    default:  return 0;
+    }
+}
+
+/* US QWERTY macOS virtual keycode -> Mac Catalyst UIKey character mapping. */
+static NSString *kui_chars_for_keycode(uint16_t kc, BOOL shift, BOOL ctrl)
+{
+    NSString *base = @"";
     switch (kc) {
-    case 0:  return shift ? @"A" : @"a";
-    case 1:  return shift ? @"S" : @"s";
-    case 2:  return shift ? @"D" : @"d";
-    case 3:  return shift ? @"F" : @"f";
-    case 4:  return shift ? @"H" : @"h";
-    case 5:  return shift ? @"G" : @"g";
-    case 6:  return shift ? @"Z" : @"z";
-    case 7:  return shift ? @"X" : @"x";
-    case 8:  return shift ? @"C" : @"c";
-    case 9:  return shift ? @"V" : @"v";
-    case 11: return shift ? @"B" : @"b";
-    case 12: return shift ? @"Q" : @"q";
-    case 13: return shift ? @"W" : @"w";
-    case 14: return shift ? @"E" : @"e";
-    case 15: return shift ? @"R" : @"r";
-    case 16: return shift ? @"Y" : @"y";
-    case 17: return shift ? @"T" : @"t";
-    case 18: return shift ? @"!" : @"1";
-    case 19: return shift ? @"@" : @"2";
-    case 20: return shift ? @"#" : @"3";
-    case 21: return shift ? @"$" : @"4";
-    case 22: return shift ? @"^" : @"6";
-    case 23: return shift ? @"%" : @"5";
-    case 24: return shift ? @"+" : @"=";
-    case 25: return shift ? @"(" : @"9";
-    case 26: return shift ? @"&" : @"7";
-    case 27: return shift ? @"_" : @"-";
-    case 28: return shift ? @"*" : @"8";
-    case 29: return shift ? @")" : @"0";
-    case 30: return shift ? @"}" : @"]";
-    case 31: return shift ? @"O" : @"o";
-    case 32: return shift ? @"U" : @"u";
-    case 33: return shift ? @"{" : @"[";
-    case 34: return shift ? @"I" : @"i";
-    case 35: return shift ? @"P" : @"p";
+    case 0:  base = shift ? @"A" : @"a"; break;
+    case 1:  base = shift ? @"S" : @"s"; break;
+    case 2:  base = shift ? @"D" : @"d"; break;
+    case 3:  base = shift ? @"F" : @"f"; break;
+    case 4:  base = shift ? @"H" : @"h"; break;
+    case 5:  base = shift ? @"G" : @"g"; break;
+    case 6:  base = shift ? @"Z" : @"z"; break;
+    case 7:  base = shift ? @"X" : @"x"; break;
+    case 8:  base = shift ? @"C" : @"c"; break;
+    case 9:  base = shift ? @"V" : @"v"; break;
+    case 11: base = shift ? @"B" : @"b"; break;
+    case 12: base = shift ? @"Q" : @"q"; break;
+    case 13: base = shift ? @"W" : @"w"; break;
+    case 14: base = shift ? @"E" : @"e"; break;
+    case 15: base = shift ? @"R" : @"r"; break;
+    case 16: base = shift ? @"Y" : @"y"; break;
+    case 17: base = shift ? @"T" : @"t"; break;
+    case 18: base = shift ? @"!" : @"1"; break;
+    case 19: base = shift ? @"@" : @"2"; break;
+    case 20: base = shift ? @"#" : @"3"; break;
+    case 21: base = shift ? @"$" : @"4"; break;
+    case 22: base = shift ? @"^" : @"6"; break;
+    case 23: base = shift ? @"%" : @"5"; break;
+    case 24: base = shift ? @"+" : @"="; break;
+    case 25: base = shift ? @"(" : @"9"; break;
+    case 26: base = shift ? @"&" : @"7"; break;
+    case 27: base = shift ? @"_" : @"-"; break;
+    case 28: base = shift ? @"*" : @"8"; break;
+    case 29: base = shift ? @")" : @"0"; break;
+    case 30: base = shift ? @"}" : @"]"; break;
+    case 31: base = shift ? @"O" : @"o"; break;
+    case 32: base = shift ? @"U" : @"u"; break;
+    case 33: base = shift ? @"{" : @"["; break;
+    case 34: base = shift ? @"I" : @"i"; break;
+    case 35: base = shift ? @"P" : @"p"; break;
     case 36: return @"\r";
-    case 37: return shift ? @"L" : @"l";
-    case 38: return shift ? @"J" : @"j";
-    case 39: return shift ? @"\"" : @"'";
-    case 40: return shift ? @"K" : @"k";
-    case 41: return shift ? @":" : @";";
-    case 42: return shift ? @"|" : @"\\";
-    case 43: return shift ? @"<" : @",";
-    case 44: return shift ? @"?" : @"/";
-    case 45: return shift ? @"N" : @"n";
-    case 46: return shift ? @"M" : @"m";
-    case 47: return shift ? @">" : @".";
+    case 37: base = shift ? @"L" : @"l"; break;
+    case 38: base = shift ? @"J" : @"j"; break;
+    case 39: base = shift ? @"\"" : @"'"; break;
+    case 40: base = shift ? @"K" : @"k"; break;
+    case 41: base = shift ? @":" : @";"; break;
+    case 42: base = shift ? @"|" : @"\\"; break;
+    case 43: base = shift ? @"<" : @","; break;
+    case 44: base = shift ? @"?" : @"/"; break;
+    case 45: base = shift ? @"N" : @"n"; break;
+    case 46: base = shift ? @"M" : @"m"; break;
+    case 47: base = shift ? @">" : @"."; break;
     case 48: return @"\t";
     case 49: return @" ";
-    case 50: return shift ? @"~" : @"`";
+    case 50: base = shift ? @"~" : @"`"; break;
     case 51: return UIKeyInputDelete;
     case 53: return UIKeyInputEscape;
+    case 76: return @"\r";
+    case 117: return @""; /* Forward Delete handled via HID keyCode 0x4C */
     case 123: return UIKeyInputLeftArrow;
     case 124: return UIKeyInputRightArrow;
     case 125: return UIKeyInputDownArrow;
     case 126: return UIKeyInputUpArrow;
     default: return @"";
     }
+    if (ctrl && base.length == 1u) {
+        unichar ch = [base characterAtIndex:0u];
+        if (ch >= 'a' && ch <= 'z') {
+            unichar cc = (unichar)(ch - 'a' + 1);
+            return [NSString stringWithCharacters:&cc length:1u];
+        }
+        if (ch >= 'A' && ch <= 'Z') {
+            unichar cc = (unichar)(ch - 'A' + 1);
+            return [NSString stringWithCharacters:&cc length:1u];
+        }
+        if (ch == '[') return @"\x1b";
+        if (ch == '\\') return @"\x1c";
+        if (ch == ']') return @"\x1d";
+    }
+    return base;
 }
 
 void kui_yozora_offer_clipboard(NSString *uti, NSData *payload)
@@ -426,6 +560,7 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     id _toolbar;
     NSInteger _toolbarStyle;
     NSInteger _separatorStyle;
+    __unsafe_unretained UIWindowScene *_windowScene;
 }
 @synthesize titleVisibility = _titleVisibility;
 @synthesize toolbar = _toolbar;
@@ -434,9 +569,47 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
 
 - (void)dealloc
 {
+    _windowScene = nil;
     KUI_RELEASE(_toolbar);
     KUI_SUPER_DEALLOC();
 }
+
+- (void)kidoSetWindowScene:(UIWindowScene *)scene
+{
+    _windowScene = scene;
+}
+
+- (void)kuiNotifyWindows
+{
+    if (!_windowScene) return;
+    NSArray *wins = [_windowScene windows];
+    for (UIWindow *w in wins)
+        [w kidoTitlebarDidChange];
+}
+
+- (void)setTitleVisibility:(NSInteger)titleVisibility
+{
+    _titleVisibility = titleVisibility;
+    [self kuiNotifyWindows];
+}
+
+- (void)setToolbar:(id)toolbar
+{
+    if (_toolbar == toolbar) return;
+    id r = KUI_RETAIN(toolbar);
+    KUI_RELEASE(_toolbar);
+    _toolbar = r;
+    if (_toolbar && [_toolbar respondsToSelector:@selector(kidoPopulateFromDelegateIfNeeded)])
+        ((void (*)(id, SEL))objc_msgSend)(_toolbar, @selector(kidoPopulateFromDelegateIfNeeded));
+    [self kuiNotifyWindows];
+}
+
+- (void)setToolbarStyle:(NSInteger)toolbarStyle
+{
+    _toolbarStyle = toolbarStyle;
+    [self kuiNotifyWindows];
+}
+
 @end
 
 @implementation UIWindowScene {
@@ -466,6 +639,7 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
         _windowRefs = [[NSMutableArray alloc] init];
         _traitCollection = KUI_COPY([UITraitCollection currentTraitCollection]);
         _titlebar = [[UITitlebar alloc] init];
+        [_titlebar kidoSetWindowScene:self];
         _sizeRestrictions = [[UISceneSizeRestrictions alloc] init];
     }
     return self;
@@ -473,6 +647,7 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
 
 - (void)dealloc
 {
+    [_titlebar kidoSetWindowScene:nil];
     NSArray *refs = KUI_COPY(_windowRefs);
     for (NSValue *v in refs) {
         UIWindow *w = KUI_BRIDGE_CAST(UIWindow *, [v pointerValue]);
@@ -537,9 +712,15 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     BOOL _pointerDown;
     CGPoint _lastPointerLoc;
 
-    /* Live Yozora + SHM + Suisei Compositor Integration */
+    /* Live Yozora + Subsurface + SHM + Suisei Compositor Integration */
     uint32_t _yzWinID;
     uint32_t _yzSurfID;
+    uint32_t _yzSubWinID;
+    uint32_t _yzSubSurfID;
+    yz_rect_t _lastSubRect;
+    BOOL _hasActiveSub;
+    uint32_t _yzStyleMask;
+    uint32_t _yzWinFlags;
     uint32_t _physW;
     uint32_t _physH;
     uint32_t _scale120;
@@ -553,6 +734,9 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     yz_shm_surf_writer_t _shmWriter[kUiBackBufCount];
     uint32_t _shmFmt[kUiBackBufCount];
     uint32_t _shmSlot;
+    yz_shm_surf_writer_t _subShmWriter[kUiBackBufCount];
+    uint32_t _subShmFmt[kUiBackBufCount];
+    uint32_t _subShmSlot;
     id _suiseiDoc;
     uint64_t _lastPushedRev;
     NSMutableDictionary *_semToView;
@@ -593,7 +777,9 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     CGRect sb = scr ? scr.bounds : CGRectMake(0.0, 0.0, 1280.0, 720.0);
     CGFloat ww = (CGFloat)kui_clamp_d((double)sb.size.width - 80.0, 480.0, 1120.0, 960.0);
     CGFloat wh = (CGFloat)kui_clamp_d((double)sb.size.height - 96.0, 320.0, 620.0, 580.0);
-    CGRect bounds = CGRectMake(40.0, 36.0, ww, wh);
+    CGFloat wx = fmax(24.0, floor((sb.size.width - ww) * 0.5));
+    CGFloat wy = fmax(34.0, floor(28.0 + (sb.size.height - 28.0 - wh) * 0.5));
+    CGRect bounds = CGRectMake(wx, wy, ww, wh);
     self = [super initWithFrame:bounds];
     if (self) {
         [self kuiCommonWindowInitWithScreen:scr];
@@ -610,8 +796,10 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     _touchTarget = nil;
     _firstResponder = nil;
     [self kuiTeardownYozoraSurface];
-    for (uint32_t i = 0u; i < kUiBackBufCount; i++)
+    for (uint32_t i = 0u; i < kUiBackBufCount; i++) {
         yz_shm_writer_destroy(&_shmWriter[i]);
+        yz_shm_writer_destroy(&_subShmWriter[i]);
+    }
     if (_rootViewController && _rootViewController.isViewLoaded && _rootViewController.view.superview == self)
         [_rootViewController.view removeFromSuperview];
     UIViewController *oldRoot = _rootViewController;
@@ -638,6 +826,7 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     [_windowScene kidoUnregisterWindow:self];
     _windowScene = windowScene;
     [_windowScene kidoRegisterWindow:self];
+    [self kidoTitlebarDidChange];
 }
 
 - (UIViewController *)rootViewController { return _rootViewController; }
@@ -714,6 +903,87 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
 - (NSUInteger)kidoSoftwareRenderCount { return _swRenderCount; }
 
 - (uint32_t)kidoYozoraWindowID { return _yzWinID; }
+- (uint32_t)kidoSubsurfaceWindowID { return _yzSubWinID; }
+
+- (BOOL)kuiWantsFullContentStyle
+{
+    UITitlebar *tb = _windowScene ? (UITitlebar *)_windowScene.titlebar : nil;
+    if (!tb) return NO;
+    return (tb.titleVisibility == 1 || tb.toolbar != nil || tb.toolbarStyle != 0);
+}
+
+- (CGFloat)kuiDesiredSafeAreaTop
+{
+    UITitlebar *tb = _windowScene ? (UITitlebar *)_windowScene.titlebar : nil;
+    if (!tb) return 0.0;
+    if (tb.toolbar != nil)
+        return 52.0;
+    if (tb.titleVisibility == 1 || tb.toolbarStyle != 0)
+        return 28.0;
+    return 0.0;
+}
+
+- (yz_win_config_t)kuiBuildWindowConfig
+{
+    CGRect f = self.frame;
+    double rw = kui_clamp_d((double)f.size.width, 64.0, (double)YZ_SHM_MAX_DIM, 960.0);
+    double rh = kui_clamp_d((double)f.size.height, 64.0, (double)YZ_SHM_MAX_DIM, 640.0);
+    BOOL fullContent = [self kuiWantsFullContentStyle];
+
+    yz_win_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.role = YZ_WIN_NORMAL;
+    cfg.style_mask = YZ_STYLE_TITLED | YZ_STYLE_CLOSABLE | YZ_STYLE_MINIATURIZE | YZ_STYLE_RESIZABLE;
+    if (fullContent)
+        cfg.style_mask |= YZ_STYLE_FULL_CONTENT;
+    cfg.flags = _hasActiveSub ? YZ_WIN_FLAG_TRANSPARENT : 0u;
+    cfg.surface_id = _yzSurfID;
+    CGRect sb = [UIScreen mainScreen].bounds;
+    int32_t wx = kui_clamp_i32((double)f.origin.x, 40.0);
+    int32_t wy = kui_clamp_i32((double)f.origin.y, 36.0);
+    if (f.origin.x <= 1.0 && f.origin.y <= 1.0 && sb.size.width > rw + 32.0 && sb.size.height > rh + 48.0) {
+        wx = (int32_t)llround((sb.size.width - rw) * 0.5);
+        wy = (int32_t)llround(28.0 + (sb.size.height - 28.0 - rh) * 0.5);
+    }
+    if (wy < 28) wy = 32;
+    cfg.logical_bounds.x = wx;
+    cfg.logical_bounds.y = wy;
+    cfg.logical_bounds.w = (int32_t)rw;
+    cfg.logical_bounds.h = fullContent ? (int32_t)rh : ((int32_t)rh + 28);
+    cfg.safe_insets.top = (int32_t)llround([self kuiDesiredSafeAreaTop]);
+    cfg.scale_120 = _scale120;
+    cfg.phys_w = yz_scale_phys((uint32_t)rw, _scale120);
+    cfg.phys_h = yz_scale_phys((uint32_t)rh, _scale120);
+    return cfg;
+}
+
+- (void)kuiSyncMainWindowConfigWithClient:(id)cli
+{
+    if (!cli || _yzWinID == 0u) return;
+    yz_win_config_t cfg = [self kuiBuildWindowConfig];
+    if (cfg.style_mask == _yzStyleMask && cfg.flags == _yzWinFlags)
+        return;
+    SEL updSel = @selector(updateWindowConfig:forWindow:);
+    if ([cli respondsToSelector:updSel]) {
+        ((BOOL (*)(id, SEL, yz_win_config_t, uint32_t))objc_msgSend)(cli, updSel, cfg, _yzWinID);
+        _yzStyleMask = cfg.style_mask;
+        _yzWinFlags = cfg.flags;
+    }
+}
+
+- (void)kidoTitlebarDidChange
+{
+    CGFloat topSa = [self kuiDesiredSafeAreaTop];
+    UIEdgeInsets curSa = self.safeAreaInsets;
+    if (curSa.top < topSa) {
+        curSa.top = topSa;
+        [self kidoSetSafeAreaInsets:curSa];
+    }
+    if (_yzWinID == 0u) return;
+    id cli = [[UIApplication sharedApplication] kidoYozoraClient];
+    [self kuiSyncMainWindowConfigWithClient:cli];
+    _needsComposite = YES;
+}
 
 - (void)kuiEnsureYozoraWindow
 {
@@ -731,31 +1001,23 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     _yzSurfID = ((uint32_t (*)(id, SEL))objc_msgSend)(cli, createSurfSel);
     if (_yzSurfID == 0u) return;
 
-    CGRect f = self.frame;
-    double rw = kui_clamp_d((double)f.size.width, 64.0, (double)YZ_SHM_MAX_DIM, 960.0);
-    double rh = kui_clamp_d((double)f.size.height, 64.0, (double)YZ_SHM_MAX_DIM, 640.0);
     double sc = kui_clamp_d((double)self.contentScaleFactor, 0.25, 8.0, 2.0);
     _scale120 = (uint32_t)llround(sc * (double)YZ_SCALE_BASE);
     if (_scale120 == 0u) _scale120 = YZ_SCALE_2X;
 
-    yz_win_config_t cfg;
-    memset(&cfg, 0, sizeof(cfg));
-    cfg.role = YZ_WIN_NORMAL;
-    cfg.style_mask = YZ_STYLE_TITLED | YZ_STYLE_CLOSABLE | YZ_STYLE_MINIATURIZE | YZ_STYLE_RESIZABLE;
-    cfg.surface_id = _yzSurfID;
-    int32_t wx = kui_clamp_i32((double)f.origin.x, 40.0);
-    int32_t wy = kui_clamp_i32((double)f.origin.y, 36.0);
-    if (wy < 28) wy = 32;
-    cfg.logical_bounds.x = wx;
-    cfg.logical_bounds.y = wy;
-    cfg.logical_bounds.w = (int32_t)rw;
-    cfg.logical_bounds.h = (int32_t)rh + 28;
-    cfg.scale_120 = _scale120;
-    cfg.phys_w = yz_scale_phys((uint32_t)rw, _scale120);
-    cfg.phys_h = yz_scale_phys((uint32_t)rh, _scale120);
-
+    yz_win_config_t cfg = [self kuiBuildWindowConfig];
     _yzWinID = ((uint32_t (*)(id, SEL, yz_win_config_t))objc_msgSend)(cli, createWinSel, cfg);
     if (_yzWinID != 0u) {
+        _yzStyleMask = cfg.style_mask;
+        _yzWinFlags = cfg.flags;
+        CGFloat topSa = [self kuiDesiredSafeAreaTop];
+        if (topSa > 0.0) {
+            UIEdgeInsets curSa = self.safeAreaInsets;
+            if (curSa.top < topSa) {
+                curSa.top = topSa;
+                [self kidoSetSafeAreaInsets:curSa];
+            }
+        }
         NSString *title = _windowScene.title ?: _rootViewController.title ?: [[NSProcessInfo processInfo] processName] ?: @"Window";
         SEL titleSel = @selector(setWindowTitle:forWindow:);
         if ([cli respondsToSelector:titleSel])
@@ -769,10 +1031,32 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     }
 }
 
+- (void)kuiTeardownSubsurfaceWithClient:(id)cli
+{
+    if (_yzSubWinID == 0u && _yzSubSurfID == 0u && !_hasActiveSub)
+        return;
+    if (cli) {
+        SEL destroyWin = @selector(destroyWindow:);
+        SEL destroySurf = @selector(destroySurface:);
+        if (_yzSubWinID != 0u && [cli respondsToSelector:destroyWin])
+            ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, destroyWin, _yzSubWinID);
+        if (_yzSubSurfID != 0u && [cli respondsToSelector:destroySurf])
+            ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, destroySurf, _yzSubSurfID);
+    }
+    _yzSubWinID = 0u;
+    _yzSubSurfID = 0u;
+    _hasActiveSub = NO;
+    _lastPresentedIOSurfGen = 0ULL;
+    _lastPresentedWasToken = NO;
+    memset(_lastPresentedToken, 0, sizeof(_lastPresentedToken));
+    memset(&_lastSubRect, 0, sizeof(_lastSubRect));
+}
+
 - (void)kuiTeardownYozoraSurface
 {
-    if (_yzWinID == 0u && _yzSurfID == 0u) return;
+    if (_yzWinID == 0u && _yzSurfID == 0u && _yzSubWinID == 0u && _yzSubSurfID == 0u) return;
     id cli = [[UIApplication sharedApplication] kidoYozoraClient];
+    [self kuiTeardownSubsurfaceWithClient:cli];
     if (cli) {
         SEL destroyWin = @selector(destroyWindow:);
         SEL destroySurf = @selector(destroySurface:);
@@ -783,6 +1067,8 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     }
     _yzWinID = 0u;
     _yzSurfID = 0u;
+    _yzStyleMask = 0u;
+    _yzWinFlags = 0u;
 }
 
 - (void)makeKeyWindow
@@ -827,6 +1113,7 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     }
     if (!_suiseiDoc) return;
 
+    NSSet *prevSemIDs = [NSSet setWithArray:[_semToView allKeys]];
     [_semToView removeAllObjects];
     CGRect wb = self.bounds;
     suisei_rect_t wr = { 0, 0, kui_clamp_i32((double)wb.size.width, 0.0), kui_clamp_i32((double)wb.size.height, 0.0) };
@@ -841,6 +1128,13 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
                                                                   actions:SUISEI_ACT_FOCUS
                                                                    bounds:wr];
     [self kuiExportView:self parentSem:rootSem depth:0u];
+    for (NSNumber *oldKey in prevSemIDs) {
+        if (!_semToView[oldKey]) {
+            uint64_t deadID = [oldKey unsignedLongLongValue];
+            if (deadID != rootSem)
+                [(SuiseiDocument *)_suiseiDoc removeNode:deadID];
+        }
+    }
     SuiseiDiff *diff = [(SuiseiDocument *)_suiseiDoc commitRevision];
     if (diff && diff.ops.count > 0u) {
         SuiseiDiff *sendDiff = [(SuiseiDocument *)_suiseiDoc diffSinceRev:_lastPushedRev];
@@ -911,8 +1205,18 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     SEL commitSel = @selector(commitSurface:);
     if (![cli respondsToSelector:attachSel] || ![cli respondsToSelector:commitSel]) return;
 
-    /* Fast Path 1: Zero-copy 128-bit VirtioMetal IOSurface token directly from CAIOSurfaceLayer! */
+    BOOL canSubsurface = (_yzWinID != 0u &&
+                          [cli respondsToSelector:@selector(createSurface)] &&
+                          [cli respondsToSelector:@selector(createWindowWithConfig:)] &&
+                          [cli respondsToSelector:@selector(updateWindowConfig:forWindow:)]);
+
+    /* Pass 1 (GPU subsurface): Zero-copy 128-bit VirtioMetal IOSurface from embedded CAIOSurfaceLayer.
+     * In multi-layer subsurface mode (live Yozora/Minato), bind the GPU IOSurface to a
+     * hit-transparent child subsurface at the layer's exact window-space frame AND continue
+     * to Pass 2 so the full UIView/SwiftUI UI chrome (sidebar, glass toolbar, overlays)
+     * renders cleanly at 2.0x Retina with a transparent alpha cutout over the subsurface. */
     CAIOSurfaceLayer *surfLayer = [self kidoFindIOSurfaceLayer];
+    BOOL subActiveThisPass = NO;
     if (surfLayer) {
         KUI_HOLD_LOCAL(holdLayer, surfLayer);
         BOOL didDisplay = [surfLayer needsDisplay];
@@ -926,6 +1230,58 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
             uint64_t minBpr = (uint64_t)st.width * 4ULL;
             uint32_t bpr = st.bytesPerRow ? st.bytesPerRow
                                           : (minBpr <= (uint64_t)UINT32_MAX ? (uint32_t)minBpr : 0u);
+            uint32_t targetSurfID = surfID;
+
+            if (canSubsurface) {
+                CGRect wb = self.bounds;
+                CGRect sr = [surfLayer convertRect:surfLayer.bounds toLayer:self.layer];
+                double sx = kui_clamp_d((double)sr.origin.x, 0.0, (double)wb.size.width, 0.0);
+                double sy = kui_clamp_d((double)sr.origin.y, 0.0, (double)wb.size.height, 0.0);
+                double sw = kui_clamp_d((double)sr.size.width, 1.0, (double)wb.size.width - sx, 1.0);
+                double sh = kui_clamp_d((double)sr.size.height, 1.0, (double)wb.size.height - sy, 1.0);
+                yz_rect_t subRect = { (int32_t)llround(sx), (int32_t)llround(sy),
+                                      (int32_t)llround(sw), (int32_t)llround(sh) };
+                if (subRect.w < 1) subRect.w = 1;
+                if (subRect.h < 1) subRect.h = 1;
+
+                yz_win_config_t scfg;
+                memset(&scfg, 0, sizeof(scfg));
+                scfg.role = YZ_WIN_NORMAL;
+                scfg.style_mask = YZ_STYLE_BORDERLESS;
+                scfg.flags = YZ_WIN_FLAG_NO_SHADOW | YZ_WIN_FLAG_SUBSURFACE;
+                scfg.parent_win_id = _yzWinID;
+                scfg.logical_bounds = subRect;
+                scfg.scale_120 = _scale120;
+                scfg.phys_w = st.width;
+                scfg.phys_h = st.height;
+
+                if (_yzSubSurfID == 0u)
+                    _yzSubSurfID = ((uint32_t (*)(id, SEL))objc_msgSend)(cli, @selector(createSurface));
+                scfg.surface_id = _yzSubSurfID;
+                if (_yzSubSurfID != 0u && _yzSubWinID == 0u) {
+                    _yzSubWinID = ((uint32_t (*)(id, SEL, yz_win_config_t))objc_msgSend)(
+                        cli, @selector(createWindowWithConfig:), scfg);
+                    _lastSubRect = subRect;
+                    _needsComposite = YES;
+                } else if (_yzSubWinID != 0u &&
+                           (subRect.x != _lastSubRect.x || subRect.y != _lastSubRect.y ||
+                            subRect.w != _lastSubRect.w || subRect.h != _lastSubRect.h)) {
+                    ((BOOL (*)(id, SEL, yz_win_config_t, uint32_t))objc_msgSend)(
+                        cli, @selector(updateWindowConfig:forWindow:), scfg, _yzSubWinID);
+                    _lastSubRect = subRect;
+                    _needsComposite = YES;
+                }
+                if (_yzSubWinID != 0u && _yzSubSurfID != 0u) {
+                    targetSurfID = _yzSubSurfID;
+                    subActiveThisPass = YES;
+                    if (!_hasActiveSub) {
+                        _hasActiveSub = YES;
+                        _needsComposite = YES;
+                        [self kuiSyncMainWindowConfigWithClient:cli];
+                    }
+                }
+            }
+
             if (st.hasToken) {
                 BOOL tokenChanged = (!_lastPresentedWasToken ||
                                      st.surfaceGen != _lastPresentedIOSurfGen ||
@@ -935,70 +1291,86 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
                     _lastPresentedWasToken = YES;
                     memcpy(_lastPresentedToken, st.token, 16u);
                     ((BOOL (*)(id, SEL, uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(
-                        cli, attachSel, surfID, st.token, st.width, st.height, fmt, bpr,
+                        cli, attachSel, targetSurfID, st.token, st.width, st.height, fmt, bpr,
                         _scale120, 0ULL, 0ULL, 0ULL, 0ULL);
-                    ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, surfID);
-                    [self kuiSyncSuiseiTreeToClient:cli];
-                } else if (_lastPresentedWasToken && (_needsComposite || didDisplay || [surfLayer needsDisplay])) {
-                    ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, surfID);
+                    ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, targetSurfID);
+                    if (!subActiveThisPass)
+                        [self kuiSyncSuiseiTreeToClient:cli];
+                } else if (_lastPresentedWasToken && (didDisplay || [surfLayer needsDisplay] || (!subActiveThisPass && _needsComposite))) {
+                    ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, targetSurfID);
                 }
-                _needsComposite = NO;
                 KidoCAIOSurfaceStateRelease(&st);
                 KUI_DROP_LOCAL(holdLayer);
-                return;
-            }
-            /* Hardened SHM fallback when KMTL_FEAT_IOSURFACE == 0: lock, publish, unlock. */
-            const kui_iosurf_vtable_t *ios = kui_iosurf();
-            if (ios->getBaseFn && st.surfaceGen != _lastPresentedIOSurfGen &&
-                st.width <= YZ_SHM_MAX_DIM && st.height <= YZ_SHM_MAX_DIM &&
-                (uint64_t)bpr >= minBpr) {
-                int32_t lockRc = ios->lockFn ? ios->lockFn(st.surface, kUiIoSurfLockRO, NULL) : 0;
-                if (lockRc == 0) {
-                    void *base = ios->getBaseFn(st.surface);
-                    uint32_t slot = _shmSlot % kUiBackBufCount;
-                    BOOL published = NO;
-                    if (base) {
-                        _shmSlot++;
-                        if (!_shmWriter[slot].active ||
-                            _shmWriter[slot].width != st.width ||
-                            _shmWriter[slot].height != st.height ||
-                            _shmWriter[slot].bytes_per_row != bpr ||
-                            _shmFmt[slot] != fmt) {
-                            yz_shm_writer_destroy(&_shmWriter[slot]);
-                            _shmFmt[slot] = 0u;
-                            if (yz_shm_writer_create(&_shmWriter[slot], st.width, st.height, bpr, fmt))
-                                _shmFmt[slot] = fmt;
+                if (!subActiveThisPass) {
+                    _needsComposite = NO;
+                    return;
+                }
+            } else {
+                /* Hardened SHM fallback when KMTL_FEAT_IOSURFACE == 0: lock, publish, unlock. */
+                const kui_iosurf_vtable_t *ios = kui_iosurf();
+                if (ios->getBaseFn && st.surfaceGen != _lastPresentedIOSurfGen &&
+                    st.width <= YZ_SHM_MAX_DIM && st.height <= YZ_SHM_MAX_DIM &&
+                    (uint64_t)bpr >= minBpr) {
+                    int32_t lockRc = ios->lockFn ? ios->lockFn(st.surface, kUiIoSurfLockRO, NULL) : 0;
+                    if (lockRc == 0) {
+                        void *base = ios->getBaseFn(st.surface);
+                        yz_shm_surf_writer_t *writers = subActiveThisPass ? _subShmWriter : _shmWriter;
+                        uint32_t *fmts = subActiveThisPass ? _subShmFmt : _shmFmt;
+                        uint32_t *slotPtr = subActiveThisPass ? &_subShmSlot : &_shmSlot;
+                        uint32_t slot = (*slotPtr) % kUiBackBufCount;
+                        BOOL published = NO;
+                        if (base) {
+                            (*slotPtr)++;
+                            if (!writers[slot].active ||
+                                writers[slot].width != st.width ||
+                                writers[slot].height != st.height ||
+                                writers[slot].bytes_per_row != bpr ||
+                                fmts[slot] != fmt) {
+                                yz_shm_writer_destroy(&writers[slot]);
+                                fmts[slot] = 0u;
+                                if (yz_shm_writer_create(&writers[slot], st.width, st.height, bpr, fmt))
+                                    fmts[slot] = fmt;
+                            }
+                            if (writers[slot].active) {
+                                yz_shm_writer_publish(&writers[slot], base, bpr);
+                                published = YES;
+                            }
                         }
-                        if (_shmWriter[slot].active) {
-                            yz_shm_writer_publish(&_shmWriter[slot], base, bpr);
-                            published = YES;
+                        if (ios->unlockFn)
+                            ios->unlockFn(st.surface, kUiIoSurfLockRO, NULL);
+                        if (published) {
+                            _lastPresentedIOSurfGen = st.surfaceGen;
+                            _lastPresentedWasToken = NO;
+                            memset(_lastPresentedToken, 0, sizeof(_lastPresentedToken));
+                            ((BOOL (*)(id, SEL, uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(
+                                cli, attachSel, targetSurfID, writers[slot].token, st.width, st.height,
+                                fmt, writers[slot].bytes_per_row, _scale120, 0ULL, 0ULL, 0ULL, 0ULL);
+                            ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, targetSurfID);
+                            if (!subActiveThisPass)
+                                [self kuiSyncSuiseiTreeToClient:cli];
                         }
-                    }
-                    if (ios->unlockFn)
-                        ios->unlockFn(st.surface, kUiIoSurfLockRO, NULL);
-                    if (published) {
-                        _lastPresentedIOSurfGen = st.surfaceGen;
-                        _lastPresentedWasToken = NO;
-                        memset(_lastPresentedToken, 0, sizeof(_lastPresentedToken));
-                        ((BOOL (*)(id, SEL, uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(
-                            cli, attachSel, surfID, _shmWriter[slot].token, st.width, st.height,
-                            fmt, _shmWriter[slot].bytes_per_row, _scale120, 0ULL, 0ULL, 0ULL, 0ULL);
-                        ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, surfID);
-                        [self kuiSyncSuiseiTreeToClient:cli];
                     }
                 }
+                KidoCAIOSurfaceStateRelease(&st);
+                KUI_DROP_LOCAL(holdLayer);
+                if (!subActiveThisPass) {
+                    _needsComposite = NO;
+                    return;
+                }
             }
-            /* Never fall through to Path 2 software rendering while a valid GPU IOSurface is active. */
-            _needsComposite = NO;
+        } else {
             KidoCAIOSurfaceStateRelease(&st);
             KUI_DROP_LOCAL(holdLayer);
-            return;
         }
-        KidoCAIOSurfaceStateRelease(&st);
-        KUI_DROP_LOCAL(holdLayer);
     }
 
-    /* Path 2: Software/CoreGraphics UIView hierarchy composited into hardened SHM writer (dirty-tracked). */
+    if (!subActiveThisPass && (_hasActiveSub || _yzSubWinID != 0u || _yzSubSurfID != 0u)) {
+        [self kuiTeardownSubsurfaceWithClient:cli];
+        [self kuiSyncMainWindowConfigWithClient:cli];
+        _needsComposite = YES;
+    }
+
+    /* Pass 2 (software chrome): CoreGraphics UIView hierarchy composited into hardened SHM writer (dirty-tracked). */
     const kido_ui_cg_vtable_t *cg = kui_cg();
     if (cg->createDeviceRGB && cg->createBitmapCtx && cg->bitmapGetData && cg->releaseContext && cg->releaseColorSpace) {
         CGRect b = self.bounds;
@@ -1044,8 +1416,10 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
                     void *px = cg->bitmapGetData(ctx);
                     if (px) {
                         yz_shm_writer_publish(&_shmWriter[slot], px, bpr);
-                        _lastPresentedWasToken = NO;
-                        memset(_lastPresentedToken, 0, sizeof(_lastPresentedToken));
+                        if (!subActiveThisPass) {
+                            _lastPresentedWasToken = NO;
+                            memset(_lastPresentedToken, 0, sizeof(_lastPresentedToken));
+                        }
                         _swRenderCount++;
                         ((BOOL (*)(id, SEL, uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(
                             cli, attachSel, surfID, _shmWriter[slot].token, pw, ph,
@@ -1120,6 +1494,15 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
         depth++;
     }
     return NO;
+}
+
+- (void)pressesBegan:(NSSet *)presses withEvent:(UIEvent *)event
+{
+    for (UIPress *p in presses) {
+        if ([p isKindOfClass:[UIPress class]])
+            p.kidoReachedWindow = YES;
+    }
+    [super pressesBegan:presses withEvent:event];
 }
 
 - (void)kidoHandleYozoraInputEvent:(yz_input_ev_t)ev
@@ -1202,13 +1585,15 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     }
     case KMTL_IN_EV_KEY_DOWN: {
         BOOL shift = (mods & UIKeyModifierShift) != 0;
-        NSString *chars = kui_chars_for_keycode(ev.code, shift);
-        NSString *ign = kui_chars_for_keycode(ev.code, NO);
+        BOOL ctrl = (mods & UIKeyModifierControl) != 0;
+        NSString *chars = kui_chars_for_keycode(ev.code, shift, ctrl);
+        NSString *ign = kui_chars_for_keycode(ev.code, NO, NO);
+        NSInteger hidCode = kui_hid_usage_for_vk(ev.code);
         UIResponder *resp = _firstResponder ?: self;
         UIKey *key = KUI_AUTORELEASE([[UIKey alloc] initWithKidoCharacters:chars
                                                           ignoringModChars:ign
                                                              modifierFlags:mods
-                                                                   keyCode:(NSInteger)ev.code]);
+                                                                   keyCode:hidCode]);
         UIPress *press = KUI_AUTORELEASE([[UIPress alloc] initWithKidoWindow:self
                                                                    responder:resp
                                                                          key:key
@@ -1221,7 +1606,10 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
                                                                 touches:nil]);
         if (![self kuiDispatchKeyCommandInput:ign mods:mods]) {
             [resp pressesBegan:[NSSet setWithObject:press] withEvent:ue];
-            if ([resp conformsToProtocol:@protocol(UITextInput)] &&
+            /* Only deliver UITextInput fallback if pressesBegan: bubbled unhandled to UIWindow,
+             * preventing double-firing when a custom responder handles pressesBegan: directly. */
+            if (press.kidoReachedWindow &&
+                [resp conformsToProtocol:@protocol(UITextInput)] &&
                 (mods & (UIKeyModifierCommand | UIKeyModifierControl)) == 0) {
                 id<UITextInput> ti = (id<UITextInput>)resp;
                 if ([chars isEqualToString:UIKeyInputDelete]) {
@@ -1237,13 +1625,15 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     }
     case KMTL_IN_EV_KEY_UP: {
         BOOL shift = (mods & UIKeyModifierShift) != 0;
-        NSString *chars = kui_chars_for_keycode(ev.code, shift);
-        NSString *ign = kui_chars_for_keycode(ev.code, NO);
+        BOOL ctrl = (mods & UIKeyModifierControl) != 0;
+        NSString *chars = kui_chars_for_keycode(ev.code, shift, ctrl);
+        NSString *ign = kui_chars_for_keycode(ev.code, NO, NO);
+        NSInteger hidCode = kui_hid_usage_for_vk(ev.code);
         UIResponder *resp = _firstResponder ?: self;
         UIKey *key = KUI_AUTORELEASE([[UIKey alloc] initWithKidoCharacters:chars
                                                           ignoringModChars:ign
                                                              modifierFlags:mods
-                                                                   keyCode:(NSInteger)ev.code]);
+                                                                   keyCode:hidCode]);
         UIPress *press = KUI_AUTORELEASE([[UIPress alloc] initWithKidoWindow:self
                                                                    responder:resp
                                                                          key:key
@@ -1270,12 +1660,16 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     }
     if (cfg.logical_bounds.w > 0 && cfg.logical_bounds.h > 0) {
         int32_t contentH = cfg.logical_bounds.h;
-        if ((cfg.style_mask & YZ_STYLE_TITLED) != 0u && contentH > 48)
+        if ((cfg.style_mask & YZ_STYLE_TITLED) != 0u &&
+            (cfg.style_mask & YZ_STYLE_FULL_CONTENT) == 0u &&
+            contentH > 48)
             contentH -= 28;
         self.frame = CGRectMake((CGFloat)cfg.logical_bounds.x, (CGFloat)cfg.logical_bounds.y,
                                 (CGFloat)cfg.logical_bounds.w, (CGFloat)contentH);
     }
-    UIEdgeInsets insets = UIEdgeInsetsMake((CGFloat)cfg.safe_insets.top,
+    CGFloat desiredTop = [self kuiDesiredSafeAreaTop];
+    CGFloat cfgTop = (CGFloat)cfg.safe_insets.top;
+    UIEdgeInsets insets = UIEdgeInsetsMake(fmax(cfgTop, desiredTop),
                                            (CGFloat)cfg.safe_insets.left,
                                            (CGFloat)cfg.safe_insets.bottom,
                                            (CGFloat)cfg.safe_insets.right);

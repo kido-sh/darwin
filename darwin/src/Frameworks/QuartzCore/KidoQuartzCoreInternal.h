@@ -379,6 +379,10 @@ KCA_EXPORT
 - (void)removeAllAnimations;
 - (CAAnimation *)animationForKey:(NSString *)key;
 - (NSArray *)animationKeys;
+- (CGPoint)convertPoint:(CGPoint)p fromLayer:(CALayer *)l;
+- (CGPoint)convertPoint:(CGPoint)p toLayer:(CALayer *)l;
+- (CGRect)convertRect:(CGRect)r fromLayer:(CALayer *)l;
+- (CGRect)convertRect:(CGRect)r toLayer:(CALayer *)l;
 - (BOOL)kidoCopyContentsIOSurfaceState:(KidoCAIOSurfaceState *)outState;
 @end
 

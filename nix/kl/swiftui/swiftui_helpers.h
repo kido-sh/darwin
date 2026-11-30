@@ -43,6 +43,8 @@ bool kido_sui_is_main_thread(void);
 /* Color conversions (bridged dynamically to NSColor and UIColor) */
 kido_sui_rgba_t kido_sui_rgba_from_nscolor(id _Nullable color);
 kido_sui_rgba_t kido_sui_rgba_from_uicolor(id _Nullable color);
+kido_sui_rgba_t kido_sui_rgba_from_named_color(const char * _Nonnull name, id _Nullable bundle, bool * _Nullable outFound);
+bool kido_sui_ui_is_dark_mode(void);
 NSObject * _Nullable kido_sui_nscolor_from_rgba(double r, double g, double b, double a)
     __attribute__((ns_returns_retained));
 NSObject * _Nullable kido_sui_uicolor_from_rgba(double r, double g, double b, double a)
@@ -91,9 +93,15 @@ void kido_sui_ak_run_app(id _Nonnull rootView, const char * _Nonnull title, doub
 /* Native UIKit view factory & updater */
 NSObject * _Nullable kido_sui_ui_make_box(CGRect frame, kido_sui_rgba_t bg, double radius, double alpha, bool hidden)
     __attribute__((ns_returns_retained));
+NSObject * _Nullable kido_sui_ui_make_styled_box(CGRect frame, kido_sui_rgba_t bg, kido_sui_rgba_t border, double borderW, double radius, double alpha, bool hidden, bool hitTest)
+    __attribute__((ns_returns_retained));
 NSObject * _Nullable kido_sui_ui_make_label(CGRect frame, const char * _Nonnull text, double fontSize, int32_t weightIdx, kido_sui_rgba_t fg, int32_t lineLimit)
     __attribute__((ns_returns_retained));
+NSObject * _Nullable kido_sui_ui_make_label_ex(CGRect frame, const char * _Nonnull text, double fontSize, int32_t weightIdx, int32_t designIdx, kido_sui_rgba_t fg, int32_t lineLimit, int32_t alignment)
+    __attribute__((ns_returns_retained));
 NSObject * _Nullable kido_sui_ui_make_button(CGRect frame, const char * _Nonnull title, kido_sui_rgba_t fg, void (^ _Nonnull action)(void))
+    __attribute__((ns_returns_retained));
+NSObject * _Nullable kido_sui_ui_make_button_ex(CGRect frame, const char * _Nonnull title, kido_sui_rgba_t fg, bool hasChild, void (^ _Nonnull action)(void))
     __attribute__((ns_returns_retained));
 NSObject * _Nullable kido_sui_ui_make_textfield(CGRect frame, const char * _Nonnull text, const char * _Nonnull placeholder, void (^ _Nonnull onChange)(const char * _Nonnull))
     __attribute__((ns_returns_retained));
@@ -101,11 +109,14 @@ NSObject * _Nullable kido_sui_ui_make_scrollview(CGRect frame, CGSize contentSiz
     __attribute__((ns_returns_retained));
 NSObject * _Nullable kido_sui_ui_make_image(CGRect frame, id _Nullable uiImage, const char * _Nullable sysName)
     __attribute__((ns_returns_retained));
+NSObject * _Nullable kido_sui_ui_make_image_tinted(CGRect frame, id _Nullable uiImage, const char * _Nullable sysName, kido_sui_rgba_t tint)
+    __attribute__((ns_returns_retained));
 void kido_sui_ui_apply_style(id _Nonnull view, CGRect frame, bool hasBg, kido_sui_rgba_t bg, double radius, double alpha, bool hidden, bool clip, bool hitTest);
 void kido_sui_ui_remove_subview(id _Nonnull view);
 void kido_sui_ui_add_subview(id _Nonnull parent, id _Nonnull child);
 void kido_sui_ui_bring_to_front(id _Nonnull parent, id _Nonnull child);
 void kido_sui_ui_set_frame(id _Nonnull view, CGRect frame);
+void kido_sui_ui_get_safe_area_insets(id _Nonnull view, double * _Nonnull top, double * _Nonnull left, double * _Nonnull bottom, double * _Nonnull right);
 void kido_sui_ui_trigger_button(id _Nonnull button);
 void kido_sui_ak_trigger_button(id _Nonnull button);
 void kido_sui_ui_trigger_textfield(id _Nonnull field, const char * _Nonnull newText);

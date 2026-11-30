@@ -36,8 +36,8 @@
 
 enum {
     kMnrMaxInBatch       = 64u,
-    kMnrShadowPadPx      = 24,
-    kMnrCornerRadPx      = 11,
+    kMnrShadowPadPx      = 56,
+    kMnrCornerRadPx      = 20,
     kMnrMaxDimPx         = 16384u,
     kMnrShmMaxEntries    = 64u,
     kMnrShmMaxPerPeer    = 16u,
@@ -58,7 +58,7 @@ typedef struct {
     float shadowPad;
     float cornerRadius;
     float winRect[4];    /* x, y, w, h in logical pixels */
-    float params[4];     /* titleH, focused, closable, timeSec */
+    float params[4];     /* titleH, focused, closable, drawTrafficOverlay */
     float accent[4];     /* r, g, b, a */
 } MinatoChromeUniforms;
 
@@ -67,6 +67,8 @@ typedef struct {
     float cornerRadius;
     float hasTexture;
     float contentRect[4]; /* x, y, w, h in logical pixels */
+    float clipRect[4];    /* parent window clip rect x, y, w, h */
+    float clipFlags[4];   /* clipTop, isPremul, pad, pad */
 } MinatoQuadUniforms;
 
 typedef struct {
@@ -117,36 +119,23 @@ static NSString *const kMinatoShadersMSL =
      "}\n"
      "fragment float4 bg_fs(BgOut in [[stage_in]], constant BgU &u [[buffer(0)]]) {\n"
      "  float2 uv = in.px / max(u.screenSize, float2(1.0));\n"
-     "  float3 topCol = float3(0.055, 0.078, 0.145);\n"
-     "  float3 midCol = float3(0.082, 0.112, 0.215);\n"
-     "  float3 botCol = float3(0.035, 0.048, 0.095);\n"
-     "  float3 col = mix(topCol, midCol, smoothstep(0.0, 0.55, uv.y));\n"
-     "  col = mix(col, botCol, smoothstep(0.55, 1.0, uv.y));\n"
-     "  float2 glowC = uv - float2(0.32 + 0.04 * sin(u.timeSec * 0.25), 0.36);\n"
-     "  float d1 = length(glowC * float2(1.3, 1.0));\n"
-     "  col += float3(0.08, 0.16, 0.32) * exp(-d1 * d1 * 5.2);\n"
-     "  float2 glowC2 = uv - float2(0.74, 0.62);\n"
-     "  float d2 = length(glowC2 * float2(1.4, 1.0));\n"
-     "  col += float3(0.14, 0.07, 0.22) * exp(-d2 * d2 * 6.0);\n"
-     "  float2 grid = fract(in.px / 32.0) - 0.5;\n"
-     "  float dotMask = smoothstep(0.075, 0.035, length(grid));\n"
-     "  col += float3(0.035, 0.055, 0.095) * dotMask;\n"
-     "  /* Top Minato translucent menubar strip. */\n"
+     "  /* Understated macOS 26 Tahoe dark studio backdrop (no dot-grid or neon orbs). */\n"
+     "  float3 topCol = float3(0.082, 0.088, 0.106);\n"
+     "  float3 midCol = float3(0.102, 0.110, 0.136);\n"
+     "  float3 botCol = float3(0.062, 0.066, 0.082);\n"
+     "  float3 col = mix(topCol, midCol, smoothstep(0.0, 0.50, uv.y));\n"
+     "  col = mix(col, botCol, smoothstep(0.50, 1.0, uv.y));\n"
+     "  float2 c1 = (uv - float2(0.30, 0.34)) * float2(1.25, 1.0);\n"
+     "  col += float3(0.022, 0.028, 0.044) * exp(-dot(c1, c1) * 4.5);\n"
+     "  float2 c2 = (uv - float2(0.75, 0.65)) * float2(1.30, 1.0);\n"
+     "  col += float3(0.024, 0.020, 0.036) * exp(-dot(c2, c2) * 5.0);\n"
+     "  /* Subtle translucent dark top menubar. */\n"
      "  if (in.px.y < u.menubarH) {\n"
-     "    float3 bar = float3(0.065, 0.082, 0.125);\n"
-     "    col = mix(col, bar, 0.86);\n"
-     "    if (in.px.y >= u.menubarH - 1.0) {\n"
-     "      col = float3(0.24, 0.32, 0.48);\n"
+     "    float3 bar = float3(0.095, 0.098, 0.110);\n"
+     "    col = mix(col, bar, 0.72);\n"
+     "    if (in.px.y >= u.menubarH - 0.75) {\n"
+     "      col = mix(col, float3(1.0, 1.0, 1.0), 0.08);\n"
      "    }\n"
-     "    /* Left harbor emblem pill */\n"
-     "    float dLogo = length(in.px - float2(18.0, u.menubarH * 0.5));\n"
-     "    col = mix(col, float3(0.32, 0.68, 0.98), smoothstep(6.2, 4.8, dLogo));\n"
-     "    float dCore = length(in.px - float2(18.0, u.menubarH * 0.5));\n"
-     "    col = mix(col, float3(0.92, 0.97, 1.0), smoothstep(2.8, 1.8, dCore));\n"
-     "    /* Right live heartbeat status dot */\n"
-     "    float pulse = 0.72 + 0.28 * sin(u.timeSec * 3.2);\n"
-     "    float dLive = length(in.px - float2(u.screenSize.x - 20.0, u.menubarH * 0.5));\n"
-     "    col = mix(col, float3(0.18, 0.88 * pulse, 0.54), smoothstep(4.6, 3.2, dLive));\n"
      "  }\n"
      "  return float4(col, 1.0);\n"
      "}\n"
@@ -191,48 +180,79 @@ static NSString *const kMinatoShadersMSL =
      "  float focused = u.params.y;\n"
      "  float titleH = u.params.x;\n"
      "  if (d > 0.0) {\n"
-     "    float2 sp = p - float2(0.0, focused > 0.5 ? 8.0 : 4.0);\n"
-     "    float sd = sdRoundedBox(sp, halfSz, u.cornerRadius);\n"
-     "    float blur = focused > 0.5 ? 16.0 : 10.0;\n"
-     "    float shAlpha = exp(-max(sd, 0.0) / blur) * (focused > 0.5 ? 0.55 : 0.34);\n"
-     "    float aura = (focused > 0.5) ? exp(-d * 0.45) * 0.22 : 0.0;\n"
-     "    float3 shCol = mix(float3(0.0, 0.0, 0.02), u.accent.rgb, clamp(aura * 2.5, 0.0, 1.0));\n"
-     "    return float4(shCol, clamp(shAlpha + aura, 0.0, 1.0));\n"
+     "    /* Deep realistic macOS 26 multi-layer ambient + contact window shadow. */\n"
+     "    float2 sp1 = p - float2(0.0, focused > 0.5 ? 16.0 : 9.0);\n"
+     "    float sd1 = sdRoundedBox(sp1, halfSz, u.cornerRadius);\n"
+     "    float shWide = exp(-max(sd1, 0.0) / (focused > 0.5 ? 24.0 : 14.0)) * (focused > 0.5 ? 0.48 : 0.24);\n"
+     "    float2 sp2 = p - float2(0.0, 3.0);\n"
+     "    float sd2 = sdRoundedBox(sp2, halfSz, u.cornerRadius);\n"
+     "    float shTight = exp(-max(sd2, 0.0) / 6.5) * (focused > 0.5 ? 0.30 : 0.16);\n"
+     "    float shAlpha = clamp(shWide + shTight, 0.0, 0.72);\n"
+     "    return float4(0.0, 0.0, 0.0, shAlpha);\n"
      "  }\n"
-     "  float3 bodyCol = float3(0.09, 0.11, 0.15);\n"
-     "  float3 barTop = focused > 0.5 ? float3(0.16, 0.20, 0.28) : float3(0.11, 0.13, 0.18);\n"
-     "  float3 barBot = focused > 0.5 ? float3(0.12, 0.15, 0.22) : float3(0.09, 0.11, 0.15);\n"
+     "  float3 bodyCol = float3(0.110, 0.110, 0.118);\n"
      "  float3 col = bodyCol;\n"
      "  if (titleH > 0.5 && in.localPx.y < titleH) {\n"
      "    float t = clamp(in.localPx.y / titleH, 0.0, 1.0);\n"
+     "    float3 barTop = focused > 0.5 ? float3(0.155, 0.155, 0.165) : float3(0.125, 0.125, 0.133);\n"
+     "    float3 barBot = focused > 0.5 ? float3(0.130, 0.130, 0.138) : float3(0.115, 0.115, 0.122);\n"
      "    col = mix(barTop, barBot, t);\n"
-     "    if (in.localPx.y >= titleH - 1.0) {\n"
-     "      col = focused > 0.5 ? float3(0.24, 0.32, 0.46) : float3(0.17, 0.20, 0.26);\n"
+     "    if (in.localPx.y >= titleH - 0.8) {\n"
+     "      col = mix(col, float3(1.0, 1.0, 1.0), 0.07);\n"
      "    }\n"
-     "    /* macOS-style traffic light dots (close / min / zoom). */\n"
      "    float cy = titleH * 0.5;\n"
-     "    float dRed = length(in.localPx - float2(18.0, cy));\n"
-     "    float dYel = length(in.localPx - float2(38.0, cy));\n"
-     "    float dGrn = length(in.localPx - float2(58.0, cy));\n"
-     "    float3 muted = float3(0.30, 0.33, 0.38);\n"
-     "    float3 cRed = focused > 0.5 ? float3(1.0, 0.37, 0.34) : muted;\n"
-     "    float3 cYel = focused > 0.5 ? float3(1.0, 0.74, 0.18) : muted;\n"
-     "    float3 cGrn = focused > 0.5 ? float3(0.15, 0.79, 0.25) : muted;\n"
-     "    col = mix(col, cRed, smoothstep(6.2, 5.1, dRed));\n"
-     "    col = mix(col, cYel, smoothstep(6.2, 5.1, dYel));\n"
-     "    col = mix(col, cGrn, smoothstep(6.2, 5.1, dGrn));\n"
-     "    /* Subtle centered title pill bar */\n"
-     "    float pillW = min(140.0, u.winRect.z * 0.28);\n"
-     "    float2 pp = in.localPx - float2(u.winRect.z * 0.5, cy);\n"
-     "    float dPill = sdRoundedBox(pp, float2(pillW * 0.5, 4.0), 4.0);\n"
-     "    float3 pillCol = focused > 0.5 ? float3(0.55, 0.65, 0.80) : float3(0.32, 0.36, 0.44);\n"
-     "    col = mix(col, pillCol, smoothstep(0.8, -0.5, dPill) * 0.55);\n"
+     "    float dRed = length(in.localPx - float2(20.0, cy));\n"
+     "    float dYel = length(in.localPx - float2(40.0, cy));\n"
+     "    float dGrn = length(in.localPx - float2(60.0, cy));\n"
+     "    float3 muted = float3(0.28, 0.28, 0.30);\n"
+     "    float3 cRed = focused > 0.5 ? float3(1.0, 0.373, 0.341) : muted;\n"
+     "    float3 cYel = focused > 0.5 ? float3(0.996, 0.737, 0.180) : muted;\n"
+     "    float3 cGrn = focused > 0.5 ? float3(0.157, 0.784, 0.251) : muted;\n"
+     "    col = mix(col, cRed, smoothstep(6.2, 5.4, dRed));\n"
+     "    col = mix(col, cYel, smoothstep(6.2, 5.4, dYel));\n"
+     "    col = mix(col, cGrn, smoothstep(6.2, 5.4, dGrn));\n"
      "  }\n"
-     "  float borderBand = smoothstep(-2.0, -0.4, d);\n"
-     "  float3 borderCol = focused > 0.5 ? u.accent.rgb : float3(0.24, 0.28, 0.36);\n"
-     "  col = mix(col, borderCol, borderBand * (focused > 0.5 ? 0.90 : 0.65));\n"
-     "  float edgeAlpha = smoothstep(0.5, -0.8, d);\n"
+     "  float edgeAlpha = smoothstep(0.5, -0.5, d);\n"
      "  return float4(col, edgeAlpha);\n"
+     "}\n"
+     "\n"
+     "/* Post-content macOS 26 Tahoe overlay: floating traffic lights + 1px glass inner rim. */\n"
+     "fragment float4 overlay_fs(ChromeOut in [[stage_in]], constant ChromeU &u [[buffer(0)]]) {\n"
+     "  float2 halfSz = u.winRect.zw * 0.5;\n"
+     "  float2 p = in.localPx - halfSz;\n"
+     "  float d = sdRoundedBox(p, halfSz, u.cornerRadius);\n"
+     "  if (d > 0.6) discard_fragment();\n"
+     "  float focused = u.params.y;\n"
+     "  float drawTraffic = u.params.w;\n"
+     "  float4 outCol = float4(0.0, 0.0, 0.0, 0.0);\n"
+     "  /* Subtle 1px translucent glass inner highlight rim (stronger on top curve). */\n"
+     "  float innerRim = smoothstep(-1.4, -0.55, d) * smoothstep(0.45, -0.25, d);\n"
+     "  if (innerRim > 0.001) {\n"
+     "    float topBoost = smoothstep(40.0, 0.0, in.localPx.y);\n"
+     "    float rimAlpha = innerRim * (focused > 0.5 ? (0.11 + 0.08 * topBoost) : 0.07);\n"
+     "    outCol = float4(1.0, 1.0, 1.0, rimAlpha);\n"
+     "  }\n"
+     "  /* Crisp macOS 26 traffic lights floating inside full-content top-left header. */\n"
+     "  if (drawTraffic > 0.5 && in.localPx.x < 92.0 && in.localPx.y < 54.0) {\n"
+     "    float cy = 28.0;\n"
+     "    float3 muted = float3(0.30, 0.30, 0.33);\n"
+     "    float3 cRed = focused > 0.5 ? float3(1.0, 0.373, 0.341) : muted;\n"
+     "    float3 cYel = focused > 0.5 ? float3(0.996, 0.737, 0.180) : muted;\n"
+     "    float3 cGrn = focused > 0.5 ? float3(0.157, 0.784, 0.251) : muted;\n"
+     "    float2 centers[3] = { float2(24.0, cy), float2(44.0, cy), float2(64.0, cy) };\n"
+     "    float3 cols[3] = { cRed, cYel, cGrn };\n"
+     "    for (int i = 0; i < 3; i++) {\n"
+     "      float dist = length(in.localPx - centers[i]);\n"
+     "      float m = smoothstep(6.3, 5.5, dist);\n"
+     "      if (m > 0.001) {\n"
+     "        float spec = smoothstep(5.8, 4.4, dist) * smoothstep(4.2, 5.5, dist) * 0.14;\n"
+     "        float3 dc = cols[i] + float3(spec);\n"
+     "        outCol = float4(mix(outCol.rgb, dc, m), max(outCol.a, m));\n"
+     "      }\n"
+     "    }\n"
+     "  }\n"
+     "  if (outCol.a <= 0.001) discard_fragment();\n"
+     "  return outCol;\n"
      "}\n"
      "\n"
      "struct QuadU {\n"
@@ -240,11 +260,13 @@ static NSString *const kMinatoShadersMSL =
      "  float cornerRadius;\n"
      "  float hasTexture;\n"
      "  float4 contentRect;\n"
+     "  float4 clipRect;\n"
+     "  float4 clipFlags;\n"
      "};\n"
      "struct QuadOut {\n"
      "  float4 pos [[position]];\n"
      "  float2 uv;\n"
-     "  float2 localPx;\n"
+     "  float2 screenPx;\n"
      "};\n"
      "vertex QuadOut quad_vs(uint vid [[vertex_id]], constant QuadU &u [[buffer(0)]]) {\n"
      "  float2 corners[6] = {\n"
@@ -258,7 +280,7 @@ static NSString *const kMinatoShadersMSL =
      "  QuadOut o;\n"
      "  o.pos = float4(ndc, 0.0, 1.0);\n"
      "  o.uv = uv;\n"
-     "  o.localPx = uv * u.contentRect.zw;\n"
+     "  o.screenPx = px;\n"
      "  return o;\n"
      "}\n"
      "fragment float4 quad_fs(QuadOut in [[stage_in]],\n"
@@ -267,21 +289,33 @@ static NSString *const kMinatoShadersMSL =
      "                        sampler samp [[sampler(0)]]) {\n"
      "  float4 sampleCol = (u.hasTexture > 0.5)\n"
      "      ? tex.sample(samp, in.uv)\n"
-     "      : float4(0.10 + 0.12 * in.uv.x, 0.13 + 0.12 * in.uv.y, 0.22, 1.0);\n"
-     "  /* Clip only bottom two corners softly so client content aligns with card border. */\n"
-     "  float r = max(u.cornerRadius - 1.0, 0.0);\n"
-     "  float2 sz = u.contentRect.zw;\n"
-     "  float alpha = sampleCol.a;\n"
-     "  if (in.localPx.y > sz.y - r) {\n"
-     "    float2 cL = float2(r, sz.y - r);\n"
-     "    float2 cR = float2(sz.x - r, sz.y - r);\n"
-     "    if (in.localPx.x < r) {\n"
-     "      alpha *= smoothstep(r + 0.6, r - 0.6, length(in.localPx - cL));\n"
-     "    } else if (in.localPx.x > sz.x - r) {\n"
-     "      alpha *= smoothstep(r + 0.6, r - 0.6, length(in.localPx - cR));\n"
+     "      : float4(0.11, 0.11, 0.12, 1.0);\n"
+     "  float clipMask = 1.0;\n"
+     "  float r = max(u.cornerRadius, 0.0);\n"
+     "  float2 csz = u.clipRect.zw;\n"
+     "  if (r > 0.5 && csz.x > 1.0 && csz.y > 1.0) {\n"
+     "    float2 lp = in.screenPx - u.clipRect.xy;\n"
+     "    if (u.clipFlags.x > 0.5) {\n"
+     "      /* Clip all 4 corners to parent Tahoe rounded window card. */\n"
+     "      float d = sdRoundedBox(lp - csz * 0.5, csz * 0.5, r);\n"
+     "      clipMask = smoothstep(0.5, -0.5, d);\n"
+     "    } else {\n"
+     "      /* Standard titled window: clip bottom two corners only. */\n"
+     "      if (lp.y > csz.y - r) {\n"
+     "        float2 cL = float2(r, csz.y - r);\n"
+     "        float2 cR = float2(csz.x - r, csz.y - r);\n"
+     "        if (lp.x < r) {\n"
+     "          clipMask = smoothstep(r + 0.5, r - 0.5, length(lp - cL));\n"
+     "        } else if (lp.x > csz.x - r) {\n"
+     "          clipMask = smoothstep(r + 0.5, r - 0.5, length(lp - cR));\n"
+     "        }\n"
+     "      }\n"
      "    }\n"
      "  }\n"
-     "  return float4(sampleCol.rgb, alpha);\n"
+     "  if (u.clipFlags.y > 0.5) {\n"
+     "    return sampleCol * clipMask;\n"
+     "  }\n"
+     "  return float4(sampleCol.rgb, sampleCol.a * clipMask);\n"
      "}\n"
      "\n"
      "struct CursorU {\n"
@@ -559,6 +593,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
     id<MTLTexture> _headlessTex;
     id<MTLRenderPipelineState> _bgPSO;
     id<MTLRenderPipelineState> _chromePSO;
+    id<MTLRenderPipelineState> _overlayPSO;
     id<MTLRenderPipelineState> _quadPSO;
     id<MTLRenderPipelineState> _premulQuadPSO;
     id<MTLRenderPipelineState> _boxPSO;
@@ -677,12 +712,13 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
         }
         _bgPSO = [self buildPSOFromLib:lib vs:@"bg_vs" fs:@"bg_fs" blend:NO premul:NO error:&err];
         _chromePSO = [self buildPSOFromLib:lib vs:@"chrome_vs" fs:@"chrome_fs" blend:YES premul:NO error:&err];
+        _overlayPSO = [self buildPSOFromLib:lib vs:@"chrome_vs" fs:@"overlay_fs" blend:YES premul:NO error:&err];
         _quadPSO = [self buildPSOFromLib:lib vs:@"quad_vs" fs:@"quad_fs" blend:YES premul:NO error:&err];
         _premulQuadPSO = [self buildPSOFromLib:lib vs:@"quad_vs" fs:@"quad_fs" blend:YES premul:YES error:&err];
         _boxPSO = [self buildPSOFromLib:lib vs:@"box_vs" fs:@"box_fs" blend:YES premul:NO error:&err];
         _cursorPSO = [self buildPSOFromLib:lib vs:@"cursor_vs" fs:@"cursor_fs" blend:YES premul:NO error:&err];
         MNR_RELEASE(lib);
-        if (!_bgPSO || !_chromePSO || !_quadPSO || !_premulQuadPSO || !_boxPSO || !_cursorPSO) {
+        if (!_bgPSO || !_chromePSO || !_overlayPSO || !_quadPSO || !_premulQuadPSO || !_boxPSO || !_cursorPSO) {
             if (errorOut) *errorOut = err;
             MNR_RELEASE(self);
             return nil;
@@ -724,6 +760,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
     MNR_RELEASE(_boxPSO);
     MNR_RELEASE(_premulQuadPSO);
     MNR_RELEASE(_quadPSO);
+    MNR_RELEASE(_overlayPSO);
     MNR_RELEASE(_chromePSO);
     MNR_RELEASE(_bgPSO);
     MNR_RELEASE(_headlessTex);
@@ -789,12 +826,18 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
         [_importCache removeObjectForKey:tokKey];
 }
 
-- (void)sweepStaleSurfaceCachesForWindows:(NSArray *)windows statusItems:(NSArray *)statusItems
+- (void)sweepStaleSurfaceCachesForWindows:(NSArray *)windows
+                              subsurfaces:(NSArray *)subsurfaces
+                              statusItems:(NSArray *)statusItems
 {
-    NSMutableSet *liveTokens = [NSMutableSet setWithCapacity:windows.count + statusItems.count];
+    NSMutableSet *liveTokens = [NSMutableSet setWithCapacity:windows.count + subsurfaces.count + statusItems.count];
     for (MinatoWindow *w in windows) {
         if (w.hasSurface)
             [liveTokens addObject:[NSData dataWithBytes:[w surfaceTokenBytes] length:YZ_TOKEN_LEN]];
+    }
+    for (MinatoWindow *sub in subsurfaces) {
+        if (sub.hasSurface)
+            [liveTokens addObject:[NSData dataWithBytes:[sub surfaceTokenBytes] length:YZ_TOKEN_LEN]];
     }
     for (MinatoWindow *si in statusItems) {
         if (si.hasSurface)
@@ -927,8 +970,10 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
         NSUInteger tw = targetTex.width;
         NSUInteger th = targetTex.height;
         NSArray *windows = [compositor windowsOrdered];
+        NSArray *subsurfaces = [compositor subsurfacesOrdered];
         NSArray *statusItems = [compositor statusItemsOrdered];
         [self syncImportedTexturesForWindows:windows];
+        [self syncImportedTexturesForWindows:subsurfaces];
         [self syncImportedTexturesForWindows:statusItems];
 
         MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
@@ -967,7 +1012,9 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
                 continue;
             yz_rect_t wb = w.logicalBounds;
             int32_t titleH = [w titlebarHeight];
+            BOOL isFullContent = [w isFullContent];
             BOOL borderlessAlpha = [w isBorderless] && ([w isTransparent] || ![w hasShadow]);
+            float cornerRad = [w isBorderless] ? 0.0f : (float)kMnrCornerRadPx;
 
             if (!borderlessAlpha) {
                 MinatoChromeUniforms chU;
@@ -975,7 +1022,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
                 chU.screenSize[0] = logW;
                 chU.screenSize[1] = logH;
                 chU.shadowPad = [w hasShadow] ? (float)kMnrShadowPadPx : 0.0f;
-                chU.cornerRadius = [w isBorderless] ? 0.0f : (float)kMnrCornerRadPx;
+                chU.cornerRadius = cornerRad;
                 chU.winRect[0] = (float)wb.x;
                 chU.winRect[1] = (float)wb.y;
                 chU.winRect[2] = (float)wb.w;
@@ -983,7 +1030,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
                 chU.params[0] = (float)titleH;
                 chU.params[1] = w.focused ? 1.0f : 0.0f;
                 chU.params[2] = (w.styleMask & YZ_STYLE_CLOSABLE) ? 1.0f : 0.0f;
-                chU.params[3] = nowSec;
+                chU.params[3] = 0.0f;
                 chU.accent[0] = 0.23f;
                 chU.accent[1] = 0.56f;
                 chU.accent[2] = 0.98f;
@@ -996,14 +1043,50 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
             }
 
             yz_rect_t cbRect = [w contentBounds];
-            if (cbRect.w > 0 && cbRect.h > 0) {
+            NSArray *subs = [compositor subsurfacesForParent:w];
+
+            /* 2a. Composite attached zero-copy child subsurfaces behind parent UI surface. */
+            for (MinatoWindow *sub in subs) {
+                if (!sub.importedTexture)
+                    continue;
+                yz_rect_t sb = sub.logicalBounds;
+                if (sb.w <= 0 || sb.h <= 0)
+                    continue;
+                MinatoQuadUniforms sU;
+                memset(&sU, 0, sizeof(sU));
+                sU.screenSize[0] = logW;
+                sU.screenSize[1] = logH;
+                sU.cornerRadius = borderlessAlpha ? 0.0f : cornerRad;
+                sU.hasTexture = 1.0f;
+                sU.contentRect[0] = (float)(cbRect.x + sb.x);
+                sU.contentRect[1] = (float)(cbRect.y + sb.y);
+                sU.contentRect[2] = (float)sb.w;
+                sU.contentRect[3] = (float)sb.h;
+                sU.clipRect[0] = (float)wb.x;
+                sU.clipRect[1] = (float)wb.y;
+                sU.clipRect[2] = (float)wb.w;
+                sU.clipRect[3] = (float)wb.h;
+                sU.clipFlags[0] = isFullContent ? 1.0f : 0.0f;
+                sU.clipFlags[1] = [sub isTransparent] ? 1.0f : 0.0f;
+
+                [enc setRenderPipelineState:([sub isTransparent] ? _premulQuadPSO : _quadPSO)];
+                [enc setVertexBytes:&sU length:sizeof(sU) atIndex:0];
+                [enc setFragmentBytes:&sU length:sizeof(sU) atIndex:0];
+                [enc setFragmentTexture:sub.importedTexture atIndex:0];
+                [enc setFragmentSamplerState:_sampler atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
+
+            /* 2b. Composite parent window UI surface on top (premul alpha reveals subsurfaces). */
+            if (cbRect.w > 0 && cbRect.h > 0 && (w.importedTexture || subs.count == 0u)) {
+                BOOL usePremul = [w isTransparent] || (subs.count > 0u);
                 MinatoQuadUniforms qU;
                 memset(&qU, 0, sizeof(qU));
                 qU.screenSize[0] = logW;
                 qU.screenSize[1] = logH;
-                qU.cornerRadius = borderlessAlpha ? 0.0f : (float)kMnrCornerRadPx;
+                qU.cornerRadius = borderlessAlpha ? 0.0f : cornerRad;
                 qU.hasTexture = w.importedTexture ? 1.0f : 0.0f;
-                if (borderlessAlpha) {
+                if (borderlessAlpha || isFullContent) {
                     qU.contentRect[0] = (float)cbRect.x;
                     qU.contentRect[1] = (float)cbRect.y;
                     qU.contentRect[2] = (float)cbRect.w;
@@ -1014,12 +1097,40 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
                     qU.contentRect[2] = (float)(cbRect.w > 2 * kMnBorderPx ? cbRect.w - 2 * kMnBorderPx : cbRect.w);
                     qU.contentRect[3] = (float)(cbRect.h > kMnBorderPx ? cbRect.h - kMnBorderPx : cbRect.h);
                 }
+                qU.clipRect[0] = (float)wb.x;
+                qU.clipRect[1] = (float)wb.y;
+                qU.clipRect[2] = (float)wb.w;
+                qU.clipRect[3] = (float)wb.h;
+                qU.clipFlags[0] = isFullContent ? 1.0f : 0.0f;
+                qU.clipFlags[1] = usePremul ? 1.0f : 0.0f;
 
-                [enc setRenderPipelineState:([w isTransparent] ? _premulQuadPSO : _quadPSO)];
+                [enc setRenderPipelineState:(usePremul ? _premulQuadPSO : _quadPSO)];
                 [enc setVertexBytes:&qU length:sizeof(qU) atIndex:0];
                 [enc setFragmentBytes:&qU length:sizeof(qU) atIndex:0];
                 [enc setFragmentTexture:(w.importedTexture ?: _fallbackTex) atIndex:0];
                 [enc setFragmentSamplerState:_sampler atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+            }
+
+            /* 2c. Post-content Tahoe glass rim + floating traffic lights for full-content windows. */
+            if (!borderlessAlpha && ![w isBorderless]) {
+                MinatoChromeUniforms ovU;
+                memset(&ovU, 0, sizeof(ovU));
+                ovU.screenSize[0] = logW;
+                ovU.screenSize[1] = logH;
+                ovU.shadowPad = 1.0f;
+                ovU.cornerRadius = cornerRad;
+                ovU.winRect[0] = (float)wb.x;
+                ovU.winRect[1] = (float)wb.y;
+                ovU.winRect[2] = (float)wb.w;
+                ovU.winRect[3] = (float)wb.h;
+                ovU.params[0] = (float)titleH;
+                ovU.params[1] = w.focused ? 1.0f : 0.0f;
+                ovU.params[2] = (w.styleMask & YZ_STYLE_CLOSABLE) ? 1.0f : 0.0f;
+                ovU.params[3] = (isFullContent && (w.styleMask & YZ_STYLE_TITLED)) ? 1.0f : 0.0f;
+                [enc setRenderPipelineState:_overlayPSO];
+                [enc setVertexBytes:&ovU length:sizeof(ovU) atIndex:0];
+                [enc setFragmentBytes:&ovU length:sizeof(ovU) atIndex:0];
                 [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
             }
         }
@@ -1169,7 +1280,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
 
         MNR_RELEASE(_lastCB);
         _lastCB = MNR_RETAIN(cb);
-        [self sweepStaleSurfaceCachesForWindows:windows statusItems:statusItems];
+        [self sweepStaleSurfaceCachesForWindows:windows subsurfaces:subsurfaces statusItems:statusItems];
 
         if (outPresentNs)
             *outPresentNs = mnr_uptime_ns();

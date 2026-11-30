@@ -149,6 +149,8 @@ static uint32_t mn_parse_suisei_action(NSString *name)
 
 - (int32_t)titlebarHeight
 {
+    if ([self isSubsurface] || [self isFullContent])
+        return 0;
     if ((_styleMask & YZ_STYLE_BORDERLESS) != 0)
         return 0;
     if ((_styleMask & YZ_STYLE_TITLED) == 0)
@@ -164,11 +166,13 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     return r;
 }
 
-- (BOOL)isBorderless { return (_styleMask & YZ_STYLE_BORDERLESS) != 0u || _role == YZ_WIN_STATUS_ITEM; }
+- (BOOL)isBorderless { return (_styleMask & YZ_STYLE_BORDERLESS) != 0u || _role == YZ_WIN_STATUS_ITEM || [self isSubsurface]; }
 - (BOOL)isTransparent { return (_winFlags & YZ_WIN_FLAG_TRANSPARENT) != 0u || _role == YZ_WIN_STATUS_ITEM; }
-- (BOOL)hasShadow { return (_winFlags & YZ_WIN_FLAG_NO_SHADOW) == 0u && _role != YZ_WIN_STATUS_ITEM; }
-- (BOOL)isMovableByBackground { return (_winFlags & YZ_WIN_FLAG_MOVABLE_BG) != 0u && _role != YZ_WIN_STATUS_ITEM; }
+- (BOOL)hasShadow { return (_winFlags & YZ_WIN_FLAG_NO_SHADOW) == 0u && _role != YZ_WIN_STATUS_ITEM && ![self isSubsurface]; }
+- (BOOL)isMovableByBackground { return (_winFlags & YZ_WIN_FLAG_MOVABLE_BG) != 0u && _role != YZ_WIN_STATUS_ITEM && ![self isSubsurface]; }
 - (BOOL)isStatusItem { return _role == YZ_WIN_STATUS_ITEM; }
+- (BOOL)isSubsurface { return (_winFlags & YZ_WIN_FLAG_SUBSURFACE) != 0u; }
+- (BOOL)isFullContent { return (_styleMask & YZ_STYLE_FULL_CONTENT) != 0u; }
 
 @end
 
@@ -332,7 +336,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
 {
     NSMutableArray *out = [NSMutableArray arrayWithCapacity:_windows.count];
     for (MinatoWindow *w in _windows) {
-        if (![w isStatusItem])
+        if (![w isStatusItem] && ![w isSubsurface])
             [out addObject:w];
     }
     return out;
@@ -344,6 +348,31 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     for (MinatoWindow *w in _windows) {
         if ([w isStatusItem] && w.visible)
             [out addObject:w];
+    }
+    return out;
+}
+
+- (NSArray *)subsurfacesOrdered
+{
+    NSMutableArray *out = [NSMutableArray array];
+    for (MinatoWindow *w in _windows) {
+        if ([w isSubsurface] && w.visible)
+            [out addObject:w];
+    }
+    return out;
+}
+
+- (NSArray *)subsurfacesForParent:(MinatoWindow *)parent
+{
+    if (!parent || [parent isSubsurface] || [parent isStatusItem])
+        return [NSArray array];
+    NSMutableArray *out = [NSMutableArray array];
+    for (MinatoWindow *w in _windows) {
+        if ([w isSubsurface] && w.visible &&
+            w.clientID == parent.clientID &&
+            w.parentClientWinID == parent.clientWinID) {
+            [out addObject:w];
+        }
     }
     return out;
 }
@@ -436,7 +465,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     for (uint32_t i = 0; i < (uint32_t)_windows.count; i++) {
         MinatoWindow *w = _windows[i];
         w.zOrder = i;
-        w.focused = (![w isStatusItem] && w.globalID == _focusedWindowID);
+        w.focused = (![w isStatusItem] && ![w isSubsurface] && w.globalID == _focusedWindowID);
     }
     [self layoutStatusItems];
 }
@@ -461,6 +490,17 @@ static uint32_t mn_parse_suisei_action(NSString *name)
 
 - (void)clampBounds:(yz_rect_t *)b forWindow:(MinatoWindow *)w
 {
+    if (w && [w isSubsurface]) {
+        if (b->w < 1) b->w = 1;
+        if (b->h < 1) b->h = 1;
+        if (b->w > 16384) b->w = 16384;
+        if (b->h > 16384) b->h = 16384;
+        if (b->x < -16384) b->x = -16384;
+        if (b->y < -16384) b->y = -16384;
+        if (b->x > 16384) b->x = 16384;
+        if (b->y > 16384) b->y = 16384;
+        return;
+    }
     BOOL freeSz = w && ([w isBorderless] || [w isStatusItem]);
     int32_t minW = freeSz ? kMnMinFreeWinDim : kMnMinWinW;
     int32_t minH = freeSz ? kMnMinFreeWinDim : kMnMinWinH;
@@ -548,20 +588,23 @@ static uint32_t mn_parse_suisei_action(NSString *name)
             [_windows addObject:w];
             created = YES;
         } else if (op == YZ_OP_WIN_CONFIG) {
-            /* Disallow status-item role transitions on existing windows. */
+            /* Disallow status-item or subsurface role transitions on existing windows. */
             if ([w isStatusItem] != (ws.config.role == YZ_WIN_STATUS_ITEM))
+                return;
+            if ([w isSubsurface] != ((ws.config.flags & YZ_WIN_FLAG_SUBSURFACE) != 0u))
                 return;
         }
         w.surfaceID = ws.config.surface_id;
+        w.parentClientWinID = ws.config.parent_win_id;
         w.role = ws.config.role;
         w.styleMask = ws.config.style_mask ? ws.config.style_mask : (YZ_STYLE_TITLED | YZ_STYLE_CLOSABLE);
         w.winFlags = ws.config.flags;
         w.windowLevel = mn_level_from_flags(w.role, w.winFlags);
         w.scale120 = ws.config.scale_120 ? ws.config.scale_120 : _scale120;
         yz_rect_t b = ws.config.logical_bounds;
-        if (b.w <= 0) b.w = [w isStatusItem] ? kMnMenubarH : 480;
-        if (b.h <= 0) b.h = [w isStatusItem] ? kMnMenubarH : 320;
-        if (created && ![w isStatusItem] && b.x == 0 && b.y == 0) {
+        if (b.w <= 0) b.w = [w isStatusItem] ? kMnMenubarH : ([w isSubsurface] ? 1 : 480);
+        if (b.h <= 0) b.h = [w isStatusItem] ? kMnMenubarH : ([w isSubsurface] ? 1 : 320);
+        if (created && ![w isStatusItem] && ![w isSubsurface] && b.x == 0 && b.y == 0) {
             int32_t cascade = (int32_t)((w.globalID - 1u) % 6u) * 36;
             b.x = 64 + cascade;
             b.y = kMnMenubarH + 36 + cascade;
@@ -578,11 +621,12 @@ static uint32_t mn_parse_suisei_action(NSString *name)
                 [self applySurfaceState:st toWindow:w];
         }
 
-        if (created && ![w isStatusItem])
+        if (created && ![w isStatusItem] && ![w isSubsurface])
             _focusedWindowID = w.globalID;
         [self syncZOrderAndFocus];
         _needsComposite = YES;
-        [self rebuildUnifiedSemanticTree];
+        if (![w isSubsurface])
+            [self rebuildUnifiedSemanticTree];
     } else if (op == YZ_OP_WIN_TITLE) {
         MinatoWindow *w = [self windowForClientID:peer.clientID clientWinID:ws.windowID];
         if (w) {
@@ -611,11 +655,27 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     if (_activePopupWindowID == retained.globalID)
         [self dismissActivePopup];
     [_windows removeObject:retained];
+    if (![retained isSubsurface]) {
+        NSMutableArray *childSubs = [NSMutableArray array];
+        for (MinatoWindow *cand in _windows) {
+            if ([cand isSubsurface] &&
+                cand.clientID == retained.clientID &&
+                cand.parentClientWinID == retained.clientWinID) {
+                [childSubs addObject:cand];
+            }
+        }
+        for (MinatoWindow *sub in childSubs) {
+            [_windows removeObject:sub];
+            if (_onWindowDestroyed)
+                _onWindowDestroyed(sub);
+            sub.importedTexture = nil;
+        }
+    }
     if (_focusedWindowID == retained.globalID) {
         MinatoWindow *top = nil;
         for (NSInteger i = (NSInteger)_windows.count - 1; i >= 0; i--) {
             MinatoWindow *cand = _windows[(NSUInteger)i];
-            if (![cand isStatusItem]) {
+            if (![cand isStatusItem] && ![cand isSubsurface]) {
                 top = cand;
                 break;
             }
@@ -685,7 +745,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
 - (BOOL)focusWindowID:(uint32_t)globalID
 {
     MinatoWindow *w = [self windowForGlobalID:globalID];
-    if (!w || [w isStatusItem])
+    if (!w || [w isStatusItem] || [w isSubsurface])
         return NO;
     MinatoWindow *retained = MN_RETAIN(w);
     [_windows removeObject:retained];
@@ -753,7 +813,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
         *outTitlebar = NO;
     for (NSInteger i = (NSInteger)_windows.count - 1; i >= 0; i--) {
         MinatoWindow *w = _windows[(NSUInteger)i];
-        if (!w.visible || [w isStatusItem])
+        if (!w.visible || [w isStatusItem] || [w isSubsurface])
             continue;
         if (mn_rect_contains(w.logicalBounds, x, y)) {
             int32_t th = [w titlebarHeight];
@@ -896,6 +956,16 @@ static uint32_t mn_parse_suisei_action(NSString *name)
         if (!hit)
             break;
         [self focusWindowID:hit.globalID];
+        if (!inTitle && ev.code == 0u && [hit isFullContent] && (hit.styleMask & YZ_STYLE_CLOSABLE)) {
+            int32_t closeCx = hit.logicalBounds.x + 24;
+            int32_t closeCy = hit.logicalBounds.y + 28;
+            int32_t dx = _pointerX - closeCx;
+            int32_t dy = _pointerY - closeCy;
+            if (dx * dx + dy * dy <= kMnCloseBtnR * kMnCloseBtnR) {
+                [self closeWindowID:hit.globalID];
+                break;
+            }
+        }
         if (inTitle && ev.code == 0u) {
             int32_t closeCx = hit.logicalBounds.x + kMnCloseBtnX;
             int32_t closeCy = hit.logicalBounds.y + kMnCloseBtnY;
@@ -1056,10 +1126,15 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     NSMutableSet *nextIDs = [NSMutableSet set];
     [_semRoutes removeAllObjects];
 
+    NSUInteger topLevelCount = 0u;
+    for (MinatoWindow *w in _windows) {
+        if (![w isSubsurface])
+            topLevelCount++;
+    }
     NSString *deskVal = [NSString stringWithFormat:@"%ux%u@%.2fx wins=%lu",
                          _logicalWidth, _logicalHeight,
                          (double)_scale120 / (double)YZ_SCALE_BASE,
-                         (unsigned long)_windows.count];
+                         (unsigned long)topLevelCount];
     uint64_t deskID = [_unifiedDoc upsertNodeWithParent:0ULL
                                                    role:SUISEI_ROLE_GROUP
                                              identifier:@"desktop"
@@ -1144,7 +1219,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     }
 
     for (MinatoWindow *w in _windows) {
-        if ([w isStatusItem])
+        if ([w isStatusItem] || [w isSubsurface])
             continue;
         NSString *wKey = [NSString stringWithFormat:@"win_%u", w.globalID];
         NSString *wVal = [NSString stringWithFormat:@"z=%u pid=%d app=%@",
@@ -1294,6 +1369,9 @@ static uint32_t mn_parse_suisei_action(NSString *name)
             @"tag": tag ?: @"",
             @"client_id": @(w.clientID),
             @"client_window_id": @(w.clientWinID),
+            @"parent_window_id": @(w.parentClientWinID),
+            @"is_subsurface": @([w isSubsurface]),
+            @"is_full_content": @([w isFullContent]),
             @"surface_id": @(w.surfaceID),
             @"pid": @(w.peerPID),
             @"app_id": w.appID ?: @"",
@@ -1362,6 +1440,25 @@ static uint32_t mn_parse_suisei_action(NSString *name)
         .y_q16 = y << 16,
     };
     [self processInputEvent:mv];
+    [self processInputEvent:dn];
+    [self processInputEvent:up];
+}
+
+- (void)synthesizeKeyCode:(uint16_t)code flags:(uint32_t)flags
+{
+    uint64_t t = mn_now_ns();
+    kmtl_input_event_t dn = {
+        .timestamp_ns = t,
+        .type = KMTL_IN_EV_KEY_DOWN,
+        .code = code,
+        .flags = flags | KMTL_INPUT_FLAG_SYNTHETIC,
+    };
+    kmtl_input_event_t up = {
+        .timestamp_ns = t + 1000ULL,
+        .type = KMTL_IN_EV_KEY_UP,
+        .code = code,
+        .flags = flags | KMTL_INPUT_FLAG_SYNTHETIC,
+    };
     [self processInputEvent:dn];
     [self processInputEvent:up];
 }
@@ -1465,6 +1562,13 @@ static uint32_t mn_parse_suisei_action(NSString *name)
                              ? [req[@"y"] intValue]
                              : (route.screenBounds.y + route.screenBounds.h / 2);
             [self synthesizeClickAtX:cx y:cy];
+        } else if ([action isEqualToString:@"key"]) {
+            [self focusWindowID:win.globalID];
+            uint16_t kc = [req[@"code"] isKindOfClass:[NSNumber class]]
+                              ? (uint16_t)[req[@"code"] unsignedIntValue] : 0u;
+            uint32_t fl = [req[@"flags"] isKindOfClass:[NSNumber class]]
+                              ? (uint32_t)[req[@"flags"] unsignedIntValue] : 0u;
+            [self synthesizeKeyCode:kc flags:fl];
         } else if ([action isEqualToString:@"close"]) {
             [self closeWindowID:win.globalID];
             return @{@"ok": @YES, @"status": @(SUISEI_OK), @"rev": @(_unifiedDoc.rev), @"closed": @(route.windowGlobalID)};

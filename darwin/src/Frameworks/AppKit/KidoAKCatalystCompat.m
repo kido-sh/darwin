@@ -398,8 +398,32 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
     KAK_SUPER_DEALLOC();
 }
 
+- (void)setDelegate:(id<NSToolbarDelegate>)delegate
+{
+    _delegate = delegate;
+    if (_delegate && _items.count == 0u)
+        [self kidoPopulateFromDelegateIfNeeded];
+}
+
+- (void)kidoPopulateFromDelegateIfNeeded
+{
+    if (!_delegate || _items.count > 0u)
+        return;
+    if ([_delegate respondsToSelector:@selector(toolbarDefaultItemIdentifiers:)]) {
+        NSArray *ids = [_delegate toolbarDefaultItemIdentifiers:self];
+        if ([ids isKindOfClass:[NSArray class]]) {
+            for (id rawID in ids) {
+                if ([rawID isKindOfClass:[NSString class]])
+                    [self insertItemWithItemIdentifier:(NSToolbarItemIdentifier)rawID atIndex:(NSInteger)_items.count];
+            }
+        }
+    }
+}
+
 - (NSArray *)items
 {
+    if (_items.count == 0u && _delegate)
+        [self kidoPopulateFromDelegateIfNeeded];
     return KAK_AUTORELEASE([_items copy]);
 }
 

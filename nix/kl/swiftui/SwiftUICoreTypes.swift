@@ -12,6 +12,9 @@ import Foundation
 import ObjectiveC
 import UniformTypeIdentifiers
 import os
+#if !KIDO_SWIFTUI_HOST_TEST
+import Symbols
+#endif
 @_exported import KidoSwiftUIShim
 @_implementationOnly import KidoSwiftUIHelpers
 
@@ -74,6 +77,7 @@ internal final class _SuiEvalContext {
   internal var nextChildIdx: [Int] = [0]
   internal var propCounters: [Int] = [0]
   internal var seenStableTags: [[String: Int]] = [[:]]
+  internal var preferences: [ObjectIdentifier: Any] = [:]
 
   internal init(host: (any _SuiInvalidationHost)?, env: EnvironmentValues) {
     self.host = host
@@ -1161,6 +1165,18 @@ public struct ContentTransition: Equatable, Sendable {
     return ContentTransition(countsDown ? 4 : 3)
   }
 }
+
+#if !KIDO_SWIFTUI_HOST_TEST
+extension ContentTransition {
+  public static func symbolEffect<T: ContentTransitionSymbolEffect & SymbolEffect>(
+    _ effect: T,
+    options: SymbolEffectOptions = .default
+  ) -> ContentTransition {
+    _ = (effect, options)
+    return ContentTransition(5)
+  }
+}
+#endif
 
 public struct Glass: Equatable, Sendable {
   internal var _kind: UInt8

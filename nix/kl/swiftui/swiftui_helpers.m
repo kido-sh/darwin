@@ -276,6 +276,49 @@ kido_sui_rgba_t kido_sui_rgba_from_uicolor(id color) {
 }
 
 KSUI_HIDDEN
+kido_sui_rgba_t kido_sui_rgba_from_named_color(const char *name, id bundle, bool *outFound) {
+    kido_sui_rgba_t out = { 0.5, 0.5, 0.55, 1.0 };
+    if (outFound) *outFound = false;
+    if (!name || !name[0]) return out;
+    @autoreleasepool {
+        Class cls = objc_getClass("UIColor");
+        if (cls) {
+            NSString *nsName = [NSString stringWithUTF8String:name];
+            SEL selNamed = sel_registerName("colorNamed:inBundle:compatibleWithTraitCollection:");
+            id c = nil;
+            if (nsName && [cls respondsToSelector:selNamed]) {
+                c = ((id (*)(id, SEL, id, id, id))objc_msgSend)((id)cls, selNamed, nsName, bundle, nil);
+            }
+            if (c) {
+                out = kido_sui_rgba_from_uicolor(c);
+                if (outFound) *outFound = true;
+            }
+        }
+    }
+    return out;
+}
+
+KSUI_HIDDEN
+bool kido_sui_ui_is_dark_mode(void) {
+    @autoreleasepool {
+        Class tcCls = objc_getClass("UITraitCollection");
+        if (tcCls) {
+            SEL selCur = sel_registerName("currentTraitCollection");
+            if ([tcCls respondsToSelector:selCur]) {
+                id tc = ((id (*)(id, SEL))objc_msgSend)((id)tcCls, selCur);
+                SEL selStyle = sel_registerName("userInterfaceStyle");
+                if (tc && [tc respondsToSelector:selStyle]) {
+                    NSInteger st = ((NSInteger (*)(id, SEL))objc_msgSend)(tc, selStyle);
+                    if (st == 1) return false; /* UIUserInterfaceStyleLight */
+                    if (st == 2) return true;  /* UIUserInterfaceStyleDark */
+                }
+            }
+        }
+    }
+    return true;
+}
+
+KSUI_HIDDEN
 NSObject *kido_sui_nscolor_from_rgba(double r, double g, double b, double a) {
     NSObject *ret = nil;
     @autoreleasepool {
@@ -1105,7 +1148,8 @@ void kido_sui_ui_apply_style(id view, CGRect frame, bool hasBg, kido_sui_rgba_t 
 }
 
 KSUI_HIDDEN
-NSObject *kido_sui_ui_make_box(CGRect frame, kido_sui_rgba_t bg, double radius, double alpha, bool hidden) {
+NSObject *kido_sui_ui_make_styled_box(CGRect frame, kido_sui_rgba_t bg, kido_sui_rgba_t border,
+                                      double borderW, double radius, double alpha, bool hidden, bool hitTest) {
     Class cls = objc_getClass("UIView");
     if (!cls) {
         return nil;
@@ -1114,14 +1158,59 @@ NSObject *kido_sui_ui_make_box(CGRect frame, kido_sui_rgba_t bg, double radius, 
         ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc")),
         sel_registerName("initWithFrame:"), frame);
     if (view) {
-        kido_sui_ui_apply_style(view, frame, bg.a > 0.0, bg, radius, alpha, hidden, radius > 0.0, true);
+        kido_sui_ui_apply_style(view, frame, bg.a > 0.0, bg, radius, alpha, hidden, radius > 0.0, hitTest);
+        if (isfinite(borderW) && borderW > 0.05 && border.a > 0.001) {
+            @autoreleasepool {
+                if ([view respondsToSelector:sel_registerName("layer")]) {
+                    id layer = ((id (*)(id, SEL))objc_msgSend)(view, sel_registerName("layer"));
+                    if (layer) {
+                        SEL selBW = sel_registerName("setBorderWidth:");
+                        if ([layer respondsToSelector:selBW]) {
+                            ((void (*)(id, SEL, CGFloat))objc_msgSend)(layer, selBW, (CGFloat)borderW);
+                        }
+                        SEL selBC = sel_registerName("setBorderColor:");
+                        if ([layer respondsToSelector:selBC]) {
+                            id uiCol = kido_sui_uicolor_from_rgba(border.r, border.g, border.b, border.a);
+                            if (uiCol && [uiCol respondsToSelector:sel_registerName("CGColor")]) {
+                                void *cg = ((void *(*)(id, SEL))objc_msgSend)(uiCol, sel_registerName("CGColor"));
+                                ((void (*)(id, SEL, void *))objc_msgSend)(layer, selBC, cg);
+                            }
+                            [uiCol release];
+                        }
+                    }
+                }
+            }
+        }
     }
     return (NSObject *)view;
 }
 
 KSUI_HIDDEN
-NSObject *kido_sui_ui_make_label(CGRect frame, const char *text, double fontSize,
-                                 int32_t weightIdx, kido_sui_rgba_t fg, int32_t lineLimit) {
+NSObject *kido_sui_ui_make_box(CGRect frame, kido_sui_rgba_t bg, double radius, double alpha, bool hidden) {
+    kido_sui_rgba_t zero = { 0.0, 0.0, 0.0, 0.0 };
+    return kido_sui_ui_make_styled_box(frame, bg, zero, 0.0, radius, alpha, hidden, false);
+}
+
+#if !defined(KIDO_SWIFTUI_HOST_TEST)
+static CGFloat ksui_uifont_weight_for_idx(int32_t idx) {
+    switch (idx) {
+    case 0: return -0.80; /* ultraLight */
+    case 1: return -0.60; /* thin */
+    case 2: return -0.40; /* light */
+    case 3: return  0.00; /* regular */
+    case 4: return  0.23; /* medium */
+    case 5: return  0.30; /* semibold */
+    case 6: return  0.40; /* bold */
+    case 7: return  0.56; /* heavy */
+    default: return 0.62; /* black */
+    }
+}
+#endif
+
+KSUI_HIDDEN
+NSObject *kido_sui_ui_make_label_ex(CGRect frame, const char *text, double fontSize,
+                                    int32_t weightIdx, int32_t designIdx, kido_sui_rgba_t fg,
+                                    int32_t lineLimit, int32_t alignment) {
     NSObject *ret = nil;
     @autoreleasepool {
         Class cls = objc_getClass("UILabel");
@@ -1143,13 +1232,23 @@ NSObject *kido_sui_ui_make_label(CGRect frame, const char *text, double fontSize
             if ([lbl respondsToSelector:sel_registerName("setNumberOfLines:")]) {
                 ((void (*)(id, SEL, NSInteger))objc_msgSend)(lbl, sel_registerName("setNumberOfLines:"), (NSInteger)(lineLimit >= 0 ? lineLimit : 0));
             }
+            if ([lbl respondsToSelector:sel_registerName("setTextAlignment:")]) {
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(lbl, sel_registerName("setTextAlignment:"), (NSInteger)alignment);
+            }
 #if !defined(KIDO_SWIFTUI_HOST_TEST)
             Class fontCls = objc_getClass("UIFont");
             if (fontCls && isfinite(fontSize) && fontSize > 0.0) {
                 id font = nil;
+                CGFloat w = ksui_uifont_weight_for_idx(weightIdx);
+                SEL selMono = sel_registerName("monospacedSystemFontOfSize:weight:");
+                SEL selSysW = sel_registerName("systemFontOfSize:weight:");
                 SEL selBold = sel_registerName("boldSystemFontOfSize:");
                 SEL selSys = sel_registerName("systemFontOfSize:");
-                if (weightIdx >= 6 && [fontCls respondsToSelector:selBold]) {
+                if (designIdx == 3 && [fontCls respondsToSelector:selMono]) {
+                    font = ((id (*)(id, SEL, CGFloat, CGFloat))objc_msgSend)((id)fontCls, selMono, (CGFloat)fontSize, w);
+                } else if ([fontCls respondsToSelector:selSysW]) {
+                    font = ((id (*)(id, SEL, CGFloat, CGFloat))objc_msgSend)((id)fontCls, selSysW, (CGFloat)fontSize, w);
+                } else if (weightIdx >= 6 && [fontCls respondsToSelector:selBold]) {
                     font = ((id (*)(id, SEL, CGFloat))objc_msgSend)((id)fontCls, selBold, (CGFloat)fontSize);
                 } else if ([fontCls respondsToSelector:selSys]) {
                     font = ((id (*)(id, SEL, CGFloat))objc_msgSend)((id)fontCls, selSys, (CGFloat)fontSize);
@@ -1161,6 +1260,7 @@ NSObject *kido_sui_ui_make_label(CGRect frame, const char *text, double fontSize
 #else
             (void)fontSize;
             (void)weightIdx;
+            (void)designIdx;
 #endif
             ret = (NSObject *)lbl;
         }
@@ -1169,7 +1269,14 @@ NSObject *kido_sui_ui_make_label(CGRect frame, const char *text, double fontSize
 }
 
 KSUI_HIDDEN
-NSObject *kido_sui_ui_make_button(CGRect frame, const char *title, kido_sui_rgba_t fg, void (^action)(void)) {
+NSObject *kido_sui_ui_make_label(CGRect frame, const char *text, double fontSize,
+                                 int32_t weightIdx, kido_sui_rgba_t fg, int32_t lineLimit) {
+    return kido_sui_ui_make_label_ex(frame, text, fontSize, weightIdx, 0, fg, lineLimit, 0);
+}
+
+KSUI_HIDDEN
+NSObject *kido_sui_ui_make_button_ex(CGRect frame, const char *title, kido_sui_rgba_t fg,
+                                     bool hasChild, void (^action)(void)) {
     NSObject *ret = nil;
     @autoreleasepool {
         Class cls = objc_getClass("UIButton");
@@ -1189,9 +1296,13 @@ NSObject *kido_sui_ui_make_button(CGRect frame, const char *title, kido_sui_rgba
             if ([btn respondsToSelector:sel_registerName("setFrame:")]) {
                 ((void (*)(id, SEL, CGRect))objc_msgSend)(btn, sel_registerName("setFrame:"), frame);
             }
-            if ([btn respondsToSelector:sel_registerName("setTitle:forState:")]) {
+            NSString *nsTitle = ksui_nsstring(title);
+            if ([btn respondsToSelector:sel_registerName("setAccessibilityLabel:")] && nsTitle.length > 0) {
+                ((void (*)(id, SEL, id))objc_msgSend)(btn, sel_registerName("setAccessibilityLabel:"), nsTitle);
+            }
+            if (!hasChild && [btn respondsToSelector:sel_registerName("setTitle:forState:")]) {
                 ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(
-                    btn, sel_registerName("setTitle:forState:"), ksui_nsstring(title), 0UL);
+                    btn, sel_registerName("setTitle:forState:"), nsTitle, 0UL);
             }
             id color = kido_sui_uicolor_from_rgba(fg.r, fg.g, fg.b, fg.a);
             if (color && [btn respondsToSelector:sel_registerName("setTitleColor:forState:")]) {
@@ -1211,6 +1322,11 @@ NSObject *kido_sui_ui_make_button(CGRect frame, const char *title, kido_sui_rgba
         }
     }
     return ret;
+}
+
+KSUI_HIDDEN
+NSObject *kido_sui_ui_make_button(CGRect frame, const char *title, kido_sui_rgba_t fg, void (^action)(void)) {
+    return kido_sui_ui_make_button_ex(frame, title, fg, false, action);
 }
 
 KSUI_HIDDEN
@@ -1263,26 +1379,43 @@ NSObject *kido_sui_ui_make_scrollview(CGRect frame, CGSize contentSize) {
 }
 
 KSUI_HIDDEN
-NSObject *kido_sui_ui_make_image(CGRect frame, id uiImage, const char *sysName) {
-    Class ivCls = objc_getClass("UIImageView");
-    if (!ivCls) {
-        return nil;
-    }
-    id img = uiImage;
-    if (!img && sysName) {
-        Class imgCls = objc_getClass("UIImage");
-        if (imgCls && [imgCls respondsToSelector:sel_registerName("systemImageNamed:")]) {
-            img = ((id (*)(id, SEL, id))objc_msgSend)(
-                (id)imgCls, sel_registerName("systemImageNamed:"), ksui_nsstring(sysName));
+NSObject *kido_sui_ui_make_image_tinted(CGRect frame, id uiImage, const char *sysName, kido_sui_rgba_t tint) {
+    NSObject *ret = nil;
+    @autoreleasepool {
+        Class ivCls = objc_getClass("UIImageView");
+        if (!ivCls) {
+            return nil;
+        }
+        id img = uiImage;
+        if (!img && sysName) {
+            Class imgCls = objc_getClass("UIImage");
+            if (imgCls && [imgCls respondsToSelector:sel_registerName("systemImageNamed:")]) {
+                img = ((id (*)(id, SEL, id))objc_msgSend)(
+                    (id)imgCls, sel_registerName("systemImageNamed:"), ksui_nsstring(sysName));
+            }
+        }
+        id iv = ((id (*)(id, SEL, CGRect))objc_msgSend)(
+            ((id (*)(id, SEL))objc_msgSend)((id)ivCls, sel_registerName("alloc")),
+            sel_registerName("initWithFrame:"), frame);
+        if (iv) {
+            if (img && [iv respondsToSelector:sel_registerName("setImage:")]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(iv, sel_registerName("setImage:"), img);
+            }
+            id color = kido_sui_uicolor_from_rgba(tint.r, tint.g, tint.b, tint.a);
+            if (color && [iv respondsToSelector:sel_registerName("setTintColor:")]) {
+                ((void (*)(id, SEL, id))objc_msgSend)(iv, sel_registerName("setTintColor:"), color);
+            }
+            [color release];
+            ret = (NSObject *)iv;
         }
     }
-    id iv = ((id (*)(id, SEL, CGRect))objc_msgSend)(
-        ((id (*)(id, SEL))objc_msgSend)((id)ivCls, sel_registerName("alloc")),
-        sel_registerName("initWithFrame:"), frame);
-    if (iv && img && [iv respondsToSelector:sel_registerName("setImage:")]) {
-        ((void (*)(id, SEL, id))objc_msgSend)(iv, sel_registerName("setImage:"), img);
-    }
-    return (NSObject *)iv;
+    return ret;
+}
+
+KSUI_HIDDEN
+NSObject *kido_sui_ui_make_image(CGRect frame, id uiImage, const char *sysName) {
+    kido_sui_rgba_t defTint = { 0.92, 0.93, 0.96, 1.0 };
+    return kido_sui_ui_make_image_tinted(frame, uiImage, sysName, defTint);
 }
 
 KSUI_HIDDEN
@@ -1310,6 +1443,25 @@ KSUI_HIDDEN
 void kido_sui_ui_set_frame(id view, CGRect frame) {
     if (view && [view respondsToSelector:sel_registerName("setFrame:")]) {
         ((void (*)(id, SEL, CGRect))objc_msgSend)(view, sel_registerName("setFrame:"), frame);
+    }
+}
+
+typedef struct { CGFloat top, left, bottom, right; } ksui_edge_insets_t;
+
+KSUI_HIDDEN
+void kido_sui_ui_get_safe_area_insets(id view, double *top, double *left, double *bottom, double *right) {
+    if (top) *top = 0.0;
+    if (left) *left = 0.0;
+    if (bottom) *bottom = 0.0;
+    if (right) *right = 0.0;
+    if (!view) return;
+    SEL sel = sel_registerName("safeAreaInsets");
+    if ([view respondsToSelector:sel]) {
+        ksui_edge_insets_t ins = ((ksui_edge_insets_t (*)(id, SEL))objc_msgSend)(view, sel);
+        if (top && isfinite((double)ins.top)) *top = (double)ins.top;
+        if (left && isfinite((double)ins.left)) *left = (double)ins.left;
+        if (bottom && isfinite((double)ins.bottom)) *bottom = (double)ins.bottom;
+        if (right && isfinite((double)ins.right)) *right = (double)ins.right;
     }
 }
 

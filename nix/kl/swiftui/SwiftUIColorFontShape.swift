@@ -102,8 +102,13 @@ public struct Color: Hashable, CustomStringConvertible, Sendable {
   }
 
   public init(_ name: String, bundle: _SuiBundle? = nil) {
-    _ = (name, bundle)
-    self.provider = AnyColorBox(r: 0.2, g: 0.55, b: 0.98, a: 1.0)
+    var found = false
+    let rgba = kido_sui_rgba_from_named_color(name, bundle, &found)
+    if found {
+      self.provider = AnyColorBox(r: rgba.r, g: rgba.g, b: rgba.b, a: rgba.a)
+    } else {
+      self.provider = AnyColorBox(r: 0.2, g: 0.55, b: 0.98, a: 1.0)
+    }
   }
 
   internal func _resolvedRGBA(in scheme: ColorScheme = .light) -> kido_sui_rgba_t {
@@ -307,17 +312,26 @@ public struct Material: ShapeStyle, Sendable {
   public static let bar = Material(5)
 
   internal func _fallbackColor(in scheme: ColorScheme) -> Color {
+    if scheme == .dark {
+      let alpha: Double
+      switch _level {
+      case 0: alpha = 0.085
+      case 1: alpha = 0.115
+      case 2: alpha = 0.145
+      case 3: alpha = 0.185
+      default: alpha = 0.22
+      }
+      return Color(red: 1.0, green: 1.0, blue: 1.0, opacity: alpha)
+    }
     let alpha: Double
     switch _level {
-    case 0: alpha = 0.55
-    case 1: alpha = 0.68
-    case 2: alpha = 0.80
+    case 0: alpha = 0.62
+    case 1: alpha = 0.72
+    case 2: alpha = 0.82
     case 3: alpha = 0.88
     default: alpha = 0.94
     }
-    return scheme == .dark
-      ? Color(red: 0.14, green: 0.15, blue: 0.18, opacity: alpha)
-      : Color(red: 0.95, green: 0.96, blue: 0.98, opacity: alpha)
+    return Color(red: 0.96, green: 0.97, blue: 0.99, opacity: alpha)
   }
 }
 
@@ -1183,4 +1197,71 @@ public struct RoundedRectangle: Shape, InsettableShape {
 
 extension Color: View {
   public typealias Body = Never
+}
+
+internal struct _SuiShapeDescriptor {
+  internal var cornerRadius: CGFloat
+  internal var isCircle: Bool
+  internal var strokeWidth: CGFloat
+}
+
+internal protocol _SuiShapeInfo {
+  var _suiShapeDescriptor: _SuiShapeDescriptor { get }
+}
+
+extension Rectangle: _SuiShapeInfo {
+  internal var _suiShapeDescriptor: _SuiShapeDescriptor {
+    return _SuiShapeDescriptor(cornerRadius: 0, isCircle: false, strokeWidth: 0)
+  }
+}
+
+extension Rectangle._Inset: _SuiShapeInfo {
+  internal var _suiShapeDescriptor: _SuiShapeDescriptor {
+    return _SuiShapeDescriptor(cornerRadius: 0, isCircle: false, strokeWidth: 0)
+  }
+}
+
+extension Circle: _SuiShapeInfo {
+  internal var _suiShapeDescriptor: _SuiShapeDescriptor {
+    return _SuiShapeDescriptor(cornerRadius: 0, isCircle: true, strokeWidth: 0)
+  }
+}
+
+extension Circle._Inset: _SuiShapeInfo {
+  internal var _suiShapeDescriptor: _SuiShapeDescriptor {
+    return _SuiShapeDescriptor(cornerRadius: 0, isCircle: true, strokeWidth: 0)
+  }
+}
+
+extension Capsule: _SuiShapeInfo {
+  internal var _suiShapeDescriptor: _SuiShapeDescriptor {
+    return _SuiShapeDescriptor(cornerRadius: 9999, isCircle: false, strokeWidth: 0)
+  }
+}
+
+extension Capsule._Inset: _SuiShapeInfo {
+  internal var _suiShapeDescriptor: _SuiShapeDescriptor {
+    return _SuiShapeDescriptor(cornerRadius: 9999, isCircle: false, strokeWidth: 0)
+  }
+}
+
+extension RoundedRectangle: _SuiShapeInfo {
+  internal var _suiShapeDescriptor: _SuiShapeDescriptor {
+    return _SuiShapeDescriptor(cornerRadius: cornerSize.width, isCircle: false, strokeWidth: 0)
+  }
+}
+
+extension RoundedRectangle._Inset: _SuiShapeInfo {
+  internal var _suiShapeDescriptor: _SuiShapeDescriptor {
+    return _SuiShapeDescriptor(cornerRadius: max(0, base.cornerSize.width - amount), isCircle: false, strokeWidth: 0)
+  }
+}
+
+extension _StrokedShape: _SuiShapeInfo {
+  internal var _suiShapeDescriptor: _SuiShapeDescriptor {
+    var d = (shape as? any _SuiShapeInfo)?._suiShapeDescriptor
+      ?? _SuiShapeDescriptor(cornerRadius: 0, isCircle: false, strokeWidth: 0)
+    d.strokeWidth = style.lineWidth
+    return d
+  }
 }

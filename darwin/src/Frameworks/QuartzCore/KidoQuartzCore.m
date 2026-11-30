@@ -1347,6 +1347,58 @@ kcaTxCurrentFrame(BOOL createIfMissing)
 - (id)delegate { return _delegate; }
 - (void)setDelegate:(id)delegate { _delegate = delegate; }
 
+static CGPoint kca_origin_in_root(CALayer *layer)
+{
+    CGPoint origin = { 0.0, 0.0 };
+    CALayer *cur = layer;
+    for (int depth = 0; cur && depth < 128; depth++) {
+        CALayer *sup = cur->_superlayer;
+        if (!sup)
+            break;
+        origin.x += cur->_frame.origin.x - sup->_bounds.origin.x;
+        origin.y += cur->_frame.origin.y - sup->_bounds.origin.y;
+        cur = sup;
+    }
+    return origin;
+}
+
+- (CGPoint)convertPoint:(CGPoint)p toLayer:(CALayer *)l
+{
+    if (l == self)
+        return p;
+    CGPoint selfRoot = kca_origin_in_root(self);
+    CGPoint rootPt = { selfRoot.x + p.x - _bounds.origin.x, selfRoot.y + p.y - _bounds.origin.y };
+    if (!l)
+        return rootPt;
+    CGPoint dstRoot = kca_origin_in_root(l);
+    return (CGPoint){ rootPt.x - dstRoot.x + l->_bounds.origin.x,
+                      rootPt.y - dstRoot.y + l->_bounds.origin.y };
+}
+
+- (CGPoint)convertPoint:(CGPoint)p fromLayer:(CALayer *)l
+{
+    if (l == self)
+        return p;
+    if (!l) {
+        CGPoint selfRoot = kca_origin_in_root(self);
+        return (CGPoint){ p.x - selfRoot.x + _bounds.origin.x,
+                          p.y - selfRoot.y + _bounds.origin.y };
+    }
+    return [l convertPoint:p toLayer:self];
+}
+
+- (CGRect)convertRect:(CGRect)r toLayer:(CALayer *)l
+{
+    CGPoint o = [self convertPoint:r.origin toLayer:l];
+    return (CGRect){ o, r.size };
+}
+
+- (CGRect)convertRect:(CGRect)r fromLayer:(CALayer *)l
+{
+    CGPoint o = [self convertPoint:r.origin fromLayer:l];
+    return (CGRect){ o, r.size };
+}
+
 - (void)addSublayer:(CALayer *)layer
 {
     if (!layer || layer == self)

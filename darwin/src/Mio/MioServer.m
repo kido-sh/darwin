@@ -186,12 +186,14 @@ static uint64_t mio_now_ns(void)
                     @"tag": @{@"type": @"string", @"description": @"Semantic #xxxx or #identifier tag"},
                     @"action": @{
                         @"type": @"string",
-                        @"enum": @[@"focus", @"move", @"drag", @"click", @"press", @"invoke", @"set_value", @"close"]
+                        @"enum": @[@"focus", @"move", @"drag", @"click", @"press", @"invoke", @"set_value", @"key", @"close"]
                     },
                     @"x": @{@"type": @"integer"},
                     @"y": @{@"type": @"integer"},
                     @"dx": @{@"type": @"integer"},
                     @"dy": @{@"type": @"integer"},
+                    @"code": @{@"type": @"integer"},
+                    @"flags": @{@"type": @"integer"},
                     @"value": @{@"type": @"string"},
                     @"expected_rev": @{@"type": @"integer"}
                 }

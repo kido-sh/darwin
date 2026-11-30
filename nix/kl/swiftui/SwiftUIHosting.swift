@@ -249,17 +249,20 @@ internal struct _SuiStyleProps {
   internal var hidden: Bool = false
   internal var clip: Bool = false
   internal var cornerRadius: CGFloat = 0.0
+  internal var isCircle: Bool = false
   internal var allowsHitTesting: Bool = true
   internal var backgroundColor: Color? = nil
+  internal var borderColor: Color? = nil
+  internal var borderWidth: CGFloat = 0.0
 }
 
 internal indirect enum _SuiNode {
   case empty
   case group([_SuiNode])
-  case text(String, Font, Color, Int?)
+  case text(String, Font, Color, Int?, TextAlignment)
   case color(Color)
-  case shape(color: Color, cornerRadius: CGFloat, isCircle: Bool)
-  case image(Image)
+  case shape(color: Color, cornerRadius: CGFloat, isCircle: Bool, strokeWidth: CGFloat)
+  case image(Image, Color, CGFloat)
   case spacer(CGFloat?)
   case divider
   case button(title: String, fg: Color, action: () -> Void, child: _SuiNode?)
@@ -287,7 +290,9 @@ internal indirect enum _SuiNode {
   case padding(EdgeInsets, _SuiNode)
   case styled(_SuiStyleProps, _SuiNode)
   case overlay(base: _SuiNode, overlay: _SuiNode, alignment: Alignment, isBackground: Bool)
+  case safeAreaInset(edge: Edge, spacing: CGFloat, inset: _SuiNode, base: _SuiNode)
   case representable(_SuiRepOps)
+  case anchorCapture(onRect: (CGRect) -> Void, child: _SuiNode)
   case lifecycle(key: String, onAppear: (() -> Void)?, onDisappear: (() -> Void)?, child: _SuiNode)
   case task(key: String, priority: TaskPriority, action: @Sendable () async -> Void, child: _SuiNode)
 }
@@ -398,7 +403,7 @@ extension Text: _SuiViewEvaluator {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
     let font = _resolvedFont ?? ctx.env.font ?? .body
     let color = _resolvedColor ?? ctx.env.foregroundColor ?? .primary
-    return .text(_plainString, font, color, ctx.env.lineLimit)
+    return .text(_plainString, font, color, ctx.env.lineLimit, ctx.env.multilineTextAlignment)
   }
 }
 
@@ -410,7 +415,16 @@ extension Color: _SuiViewEvaluator {
 
 extension Image: _SuiViewEvaluator {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
-    return .image(self)
+    let tint = ctx.env.foregroundColor ?? .primary
+    let basePt = ctx.env.font?.provider.size ?? 15
+    let mul: CGFloat
+    switch ctx.env.imageScale {
+    case .small: mul = 0.85
+    case .large: mul = 1.25
+    default: mul = 1.0
+    }
+    let pt = max(10, min(48, _suiFinite(basePt * mul, fallback: 16)))
+    return .image(self, tint, pt)
   }
 }
 
@@ -429,22 +443,47 @@ extension Divider: _SuiViewEvaluator {
 extension _ShapeView: _SuiViewEvaluator {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
     let col = style._suiColor(in: ctx.env) ?? (ctx.env.foregroundColor ?? .primary)
-    if let rr = shape as? RoundedRectangle {
-      return .shape(color: col, cornerRadius: rr.cornerSize.width, isCircle: false)
+    if let info = shape as? any _SuiShapeInfo {
+      let d = info._suiShapeDescriptor
+      return .shape(color: col, cornerRadius: d.cornerRadius, isCircle: d.isCircle, strokeWidth: d.strokeWidth)
     }
-    if shape is Circle {
-      return .shape(color: col, cornerRadius: 0, isCircle: true)
-    }
-    if shape is Capsule {
-      return .shape(color: col, cornerRadius: 9999, isCircle: false)
-    }
-    return .shape(color: col, cornerRadius: 0, isCircle: false)
+    return .shape(color: col, cornerRadius: 0, isCircle: false, strokeWidth: 0)
+  }
+}
+
+extension ButtonStyleConfiguration.Label: _SuiViewEvaluator {
+  internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
+    return _suiEvaluateView(_content, in: ctx)
+  }
+}
+
+extension PrimitiveButtonStyleConfiguration.Label: _SuiViewEvaluator {
+  internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
+    return _suiEvaluateView(_content, in: ctx)
+  }
+}
+
+extension LabelStyleConfiguration.Title: _SuiViewEvaluator {
+  internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
+    return _suiEvaluateView(_view, in: ctx)
+  }
+}
+
+extension LabelStyleConfiguration.Icon: _SuiViewEvaluator {
+  internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
+    return _suiEvaluateView(_view, in: ctx)
   }
 }
 
 extension Button: _SuiViewEvaluator {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
-    let fg = ctx.env.tint?._color(in: ctx.env) ?? ctx.env.tintColor ?? ctx.env.foregroundColor ?? .accentColor
+    let fg = ctx.env.foregroundColor ?? ctx.env.tint?._color(in: ctx.env) ?? ctx.env.tintColor ?? .primary
+    if let styleFn = ctx.env._buttonStyleApply {
+      let styledView = styleFn(role, AnyView(label), false)
+      let childNode = _suiEvaluateView(styledView, in: ctx)
+      let title = _suiExtractText(from: childNode) ?? ""
+      return .button(title: title, fg: fg, action: action, child: childNode)
+    }
     if let t = label as? Text {
       return .button(title: t._plainString, fg: fg, action: action, child: nil)
     }
@@ -492,7 +531,7 @@ extension ProgressView: _SuiViewEvaluator {
 
 extension ColorPicker: _SuiViewEvaluator {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
-    return .hstack(.center, 8, [_suiEvaluateView(label, in: ctx), .shape(color: selection.wrappedValue, cornerRadius: 4, isCircle: false)])
+    return .hstack(.center, 8, [_suiEvaluateView(label, in: ctx), .shape(color: selection.wrappedValue, cornerRadius: 4, isCircle: false, strokeWidth: 0)])
   }
 }
 
@@ -636,6 +675,12 @@ extension GlassEffectContainer: _SuiViewEvaluator {
   }
 }
 
+extension ScrollViewReader: _SuiViewEvaluator {
+  internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
+    return _suiEvaluateView(content(ScrollViewProxy()), in: ctx)
+  }
+}
+
 extension _VariadicView.Tree: _SuiViewEvaluator where Root: _VariadicView_ViewRoot, Content: View {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
     let children = _suiFlatten(_suiEvaluateView(content, in: ctx))
@@ -707,8 +752,26 @@ extension ModifiedContent: _SuiViewEvaluator where Content: View, Modifier: View
       return evalMod._suiApply(to: { c in _suiEvaluateView(content, in: c) }, in: ctx)
     }
     if Modifier.Body.self != Never.self {
+      ctx.push("mod.\(String(describing: Modifier.self))")
+      defer { ctx.pop() }
+      var mutableMod = modifier
+      let mSize = MemoryLayout<Modifier>.size
+      if mSize > 0 {
+        withUnsafeMutableBytes(of: &mutableMod) { buf in
+          if let base = buf.baseAddress {
+            _suiInjectStructFields(
+              basePtr: base,
+              byteCount: buf.count,
+              value: modifier,
+              type: Modifier.self,
+              in: ctx,
+              depth: 0
+            )
+          }
+        }
+      }
       let baseNode = _suiEvaluateView(content, in: ctx)
-      return _suiEvaluateView(modifier.body(content: _ViewModifier_Content(baseNode)), in: ctx)
+      return _suiEvaluateView(mutableMod.body(content: _ViewModifier_Content(baseNode)), in: ctx)
     }
     return _suiEvaluateView(content, in: ctx)
   }
@@ -776,10 +839,10 @@ extension _AllowsHitTestingModifier: _SuiModifierEvaluator {
 extension _ClipEffect: _SuiModifierEvaluator {
   internal func _suiApply(to contentEval: (_SuiEvalContext) -> _SuiNode, in ctx: _SuiEvalContext) -> _SuiNode {
     var st = _SuiStyleProps(); st.clip = true
-    if let rr = shape as? RoundedRectangle {
-      st.cornerRadius = rr.cornerSize.width
-    } else if shape is Capsule || shape is Circle {
-      st.cornerRadius = 9999
+    if let info = shape as? any _SuiShapeInfo {
+      let d = info._suiShapeDescriptor
+      st.cornerRadius = d.cornerRadius
+      st.isCircle = d.isCircle
     }
     return .styled(st, contentEval(ctx))
   }
@@ -797,7 +860,18 @@ extension _BackgroundShapeModifier: _SuiModifierEvaluator {
   internal func _suiApply(to contentEval: (_SuiEvalContext) -> _SuiNode, in ctx: _SuiEvalContext) -> _SuiNode {
     var st = _SuiStyleProps()
     st.backgroundColor = style._suiColor(in: ctx.env)
-    if let rr = shape as? RoundedRectangle { st.cornerRadius = rr.cornerSize.width }
+    if style is Material {
+      let isDark = (ctx.env.colorScheme == .dark)
+      st.borderColor = isDark
+        ? Color(red: 1.0, green: 1.0, blue: 1.0, opacity: 0.15)
+        : Color(red: 0.0, green: 0.0, blue: 0.0, opacity: 0.09)
+      st.borderWidth = 1.0
+    }
+    if let info = shape as? any _SuiShapeInfo {
+      let d = info._suiShapeDescriptor
+      st.cornerRadius = d.cornerRadius
+      st.isCircle = d.isCircle
+    }
     return .styled(st, contentEval(ctx))
   }
 }
@@ -806,8 +880,71 @@ extension _InsettableBackgroundShapeModifier: _SuiModifierEvaluator {
   internal func _suiApply(to contentEval: (_SuiEvalContext) -> _SuiNode, in ctx: _SuiEvalContext) -> _SuiNode {
     var st = _SuiStyleProps()
     st.backgroundColor = style._suiColor(in: ctx.env)
-    if let rr = shape as? RoundedRectangle { st.cornerRadius = rr.cornerSize.width }
+    if style is Material {
+      let isDark = (ctx.env.colorScheme == .dark)
+      st.borderColor = isDark
+        ? Color(red: 1.0, green: 1.0, blue: 1.0, opacity: 0.15)
+        : Color(red: 0.0, green: 0.0, blue: 0.0, opacity: 0.09)
+      st.borderWidth = 1.0
+    }
+    if let info = shape as? any _SuiShapeInfo {
+      let d = info._suiShapeDescriptor
+      st.cornerRadius = d.cornerRadius
+      st.isCircle = d.isCircle
+    }
     return .styled(st, contentEval(ctx))
+  }
+}
+
+internal func _suiNodeIsEmpty(_ node: _SuiNode, depth: Int = 0) -> Bool {
+  guard depth < kSuiMaxDepth else { return true }
+  switch node {
+  case .empty:
+    return true
+  case .group(let children):
+    return children.allSatisfy { _suiNodeIsEmpty($0, depth: depth + 1) }
+  default:
+    return false
+  }
+}
+
+extension _InsetViewModifier: _SuiModifierEvaluator {
+  internal func _suiApply(to contentEval: (_SuiEvalContext) -> _SuiNode, in ctx: _SuiEvalContext) -> _SuiNode {
+    let base = contentEval(ctx)
+    let inset = _suiEvaluateView(content, in: ctx)
+    if _suiNodeIsEmpty(inset) {
+      return base
+    }
+    let sp = max(0, _suiFinite(properties.spacing ?? 0, fallback: 0))
+    return .safeAreaInset(edge: properties.edge, spacing: sp, inset: inset, base: base)
+  }
+}
+
+internal func _suiApplyAccessibilityLabel(_ label: String, to node: _SuiNode, depth: Int = 0) -> _SuiNode {
+  guard depth < 8 else { return node }
+  switch node {
+  case .button(let title, let fg, let action, let child):
+    return .button(title: title.isEmpty ? label : title, fg: fg, action: action, child: child)
+  case .styled(let st, let child):
+    return .styled(st, _suiApplyAccessibilityLabel(label, to: child, depth: depth + 1))
+  case .fixedFrame(let w, let h, let al, let child):
+    return .fixedFrame(width: w, height: h, alignment: al, child: _suiApplyAccessibilityLabel(label, to: child, depth: depth + 1))
+  case .flexFrame(let mnW, let idW, let mxW, let mnH, let idH, let mxH, let al, let child):
+    return .flexFrame(minW: mnW, idealW: idW, maxW: mxW, minH: mnH, idealH: idH, maxH: mxH, alignment: al, child: _suiApplyAccessibilityLabel(label, to: child, depth: depth + 1))
+  case .padding(let ins, let child):
+    return .padding(ins, _suiApplyAccessibilityLabel(label, to: child, depth: depth + 1))
+  default:
+    return node
+  }
+}
+
+extension AccessibilityAttachmentModifier: _SuiModifierEvaluator {
+  internal func _suiApply(to contentEval: (_SuiEvalContext) -> _SuiNode, in ctx: _SuiEvalContext) -> _SuiNode {
+    let child = contentEval(ctx)
+    if let lbl = label, !lbl.isEmpty {
+      return _suiApplyAccessibilityLabel(lbl, to: child)
+    }
+    return child
   }
 }
 
@@ -824,8 +961,9 @@ extension _ForegroundStyleModifier: _SuiModifierEvaluator {
 
 extension _BackgroundModifier: _SuiModifierEvaluator {
   internal func _suiApply(to contentEval: (_SuiEvalContext) -> _SuiNode, in ctx: _SuiEvalContext) -> _SuiNode {
-    let bg = _suiEvaluateView(background, in: ctx)
+    /* Evaluate base first so preference-reading backgrounds observe child preferences. */
     let base = contentEval(ctx)
+    let bg = _suiEvaluateView(background, in: ctx)
     return .overlay(base: base, overlay: bg, alignment: alignment, isBackground: true)
   }
 }
@@ -835,6 +973,45 @@ extension _OverlayModifier: _SuiModifierEvaluator {
     let base = contentEval(ctx)
     let ov = _suiEvaluateView(overlay, in: ctx)
     return .overlay(base: base, overlay: ov, alignment: alignment, isBackground: false)
+  }
+}
+
+extension _PreferenceWritingModifier: _SuiModifierEvaluator {
+  internal func _suiApply(to contentEval: (_SuiEvalContext) -> _SuiNode, in ctx: _SuiEvalContext) -> _SuiNode {
+    let child = contentEval(ctx)
+    let keyID = ObjectIdentifier(Key.self)
+    var cur = (ctx.preferences[keyID] as? Key.Value) ?? Key.defaultValue
+    Key.reduce(value: &cur, nextValue: { value })
+    ctx.preferences[keyID] = cur
+    return child
+  }
+}
+
+extension _AnchorWritingModifier: _SuiModifierEvaluator {
+  internal func _suiApply(to contentEval: (_SuiEvalContext) -> _SuiNode, in ctx: _SuiEvalContext) -> _SuiNode {
+    let child = contentEval(ctx)
+    let (liveAnchor, box) = anchor._makeLiveAnchor()
+    let produced = transform(liveAnchor)
+    let keyID = ObjectIdentifier(Key.self)
+    var cur = (ctx.preferences[keyID] as? Key.Value) ?? Key.defaultValue
+    Key.reduce(value: &cur, nextValue: { produced })
+    ctx.preferences[keyID] = cur
+    return .anchorCapture(onRect: { rect in box.rect = rect }, child: child)
+  }
+}
+
+extension _DelayedPreferenceView: _SuiViewEvaluator {
+  internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
+    let keyID = ObjectIdentifier(Key.self)
+    let val = (ctx.preferences[keyID] as? Key.Value) ?? Key.defaultValue
+    let pref = _PreferenceValue<Key>(val)
+    return _suiEvaluateView(transform(pref), in: ctx)
+  }
+}
+
+extension _PreferenceReadingView: _SuiViewEvaluator {
+  internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
+    return _suiEvaluateView(transform(value._value), in: ctx)
   }
 }
 
@@ -875,7 +1052,29 @@ extension _ValueActionModifier: _SuiModifierEvaluator {
 
 extension _SuiTagModifier: _SuiModifierEvaluator {
   internal func _suiApply(to contentEval: (_SuiEvalContext) -> _SuiNode, in ctx: _SuiEvalContext) -> _SuiNode {
+    if kind == 1 || kind == 2 {
+      let saved = ctx.env
+      ctx.env._buttonStyleApply = buttonStyleApply
+      defer { ctx.env = saved }
+      return contentEval(ctx)
+    }
     let child = contentEval(ctx)
+    if kind == 41 {
+      /* macOS 26 Tahoe Liquid Glass material capsule/pill/circle surface */
+      var st = _SuiStyleProps()
+      let isDark = (ctx.env.colorScheme == .dark)
+      st.backgroundColor = isDark
+        ? Color(red: 1.0, green: 1.0, blue: 1.0, opacity: 0.085)
+        : Color(red: 1.0, green: 1.0, blue: 1.0, opacity: 0.68)
+      st.borderColor = isDark
+        ? Color(red: 1.0, green: 1.0, blue: 1.0, opacity: 0.15)
+        : Color(red: 0.0, green: 0.0, blue: 0.0, opacity: 0.10)
+      st.borderWidth = 1.0
+      st.cornerRadius = glassCornerRadius ?? 16
+      st.isCircle = glassIsCircle
+      st.clip = true
+      return .styled(st, child)
+    }
     if let tap = onTap {
       return .button(title: _suiExtractText(from: child) ?? "", fg: ctx.env.foregroundColor ?? .primary, action: tap, child: child)
     }
@@ -1167,7 +1366,7 @@ internal func _suiFlatten(_ node: _SuiNode, depth: Int = 0) -> [_SuiNode] {
 internal func _suiExtractText(from node: _SuiNode, depth: Int = 0) -> String? {
   guard depth < kSuiMaxDepth else { return nil }
   switch node {
-  case .text(let s, _, _, _): return s
+  case .text(let s, _, _, _, _): return s
   case .group(let cs), .vstack(_, _, let cs), .hstack(_, _, let cs), .zstack(_, let cs):
     for c in cs {
       if let s = _suiExtractText(from: c, depth: depth + 1) { return s }
@@ -1175,8 +1374,13 @@ internal func _suiExtractText(from node: _SuiNode, depth: Int = 0) -> String? {
     return nil
   case .fixedFrame(_, _, _, let c), .flexFrame(_, _, _, _, _, _, _, let c),
        .padding(_, let c), .styled(_, let c), .lifecycle(_, _, _, let c),
-       .task(_, _, _, let c), .overlay(let c, _, _, _):
+       .task(_, _, _, let c), .anchorCapture(_, let c), .overlay(let c, _, _, _):
     return _suiExtractText(from: c, depth: depth + 1)
+  case .safeAreaInset(_, _, let inset, let base):
+    return _suiExtractText(from: base, depth: depth + 1) ?? _suiExtractText(from: inset, depth: depth + 1)
+  case .button(let title, _, _, let c):
+    if !title.isEmpty { return title }
+    return c.flatMap { _suiExtractText(from: $0, depth: depth + 1) }
   default:
     return nil
   }
@@ -1194,15 +1398,27 @@ internal func _suiIsFlexibleH(_ node: _SuiNode, depth: Int = 0) -> Bool {
   switch node {
   case .spacer, .color, .shape, .geometry, .scroll, .representable:
     return true
+  case .image(let img, _, _):
+    return img.provider.resizable
   case .fixedFrame(let w, _, _, let c):
     return w == nil ? _suiIsFlexibleH(c, depth: depth + 1) : false
   case .flexFrame(_, _, let maxW, _, _, _, _, let c):
     if let mw = maxW { return mw == .infinity }
     return _suiIsFlexibleH(c, depth: depth + 1)
   case .styled(_, let c), .lifecycle(_, _, _, let c), .task(_, _, _, let c),
-       .padding(_, let c), .overlay(let c, _, _, _):
+       .anchorCapture(_, let c), .padding(_, let c), .overlay(let c, _, _, _):
     return _suiIsFlexibleH(c, depth: depth + 1)
-  case .zstack(_, let ch), .hstack(_, _, let ch), .vstack(_, _, let ch), .group(let ch):
+  case .safeAreaInset(_, _, let inset, let base):
+    return _suiIsFlexibleH(base, depth: depth + 1) || _suiIsFlexibleH(inset, depth: depth + 1)
+  case .button(_, _, _, let c):
+    return c.map { _suiIsFlexibleH($0, depth: depth + 1) } ?? false
+  case .vstack(_, _, let ch):
+    /* Spacers inside a VStack expand vertically, never horizontally. */
+    return ch.contains { child in
+      if case .spacer = child { return false }
+      return _suiIsFlexibleH(child, depth: depth + 1)
+    }
+  case .zstack(_, let ch), .hstack(_, _, let ch), .group(let ch):
     return ch.contains { _suiIsFlexibleH($0, depth: depth + 1) }
   default:
     return false
@@ -1214,15 +1430,27 @@ internal func _suiIsFlexibleV(_ node: _SuiNode, depth: Int = 0) -> Bool {
   switch node {
   case .spacer, .color, .shape, .geometry, .scroll, .representable:
     return true
+  case .image(let img, _, _):
+    return img.provider.resizable
   case .fixedFrame(_, let h, _, let c):
     return h == nil ? _suiIsFlexibleV(c, depth: depth + 1) : false
   case .flexFrame(_, _, _, _, _, let maxH, _, let c):
     if let mh = maxH { return mh == .infinity }
     return _suiIsFlexibleV(c, depth: depth + 1)
   case .styled(_, let c), .lifecycle(_, _, _, let c), .task(_, _, _, let c),
-       .padding(_, let c), .overlay(let c, _, _, _):
+       .anchorCapture(_, let c), .padding(_, let c), .overlay(let c, _, _, _):
     return _suiIsFlexibleV(c, depth: depth + 1)
-  case .zstack(_, let ch), .hstack(_, _, let ch), .vstack(_, _, let ch), .group(let ch):
+  case .safeAreaInset(_, _, let inset, let base):
+    return _suiIsFlexibleV(base, depth: depth + 1) || _suiIsFlexibleV(inset, depth: depth + 1)
+  case .button(_, _, _, let c):
+    return c.map { _suiIsFlexibleV($0, depth: depth + 1) } ?? false
+  case .hstack(_, _, let ch):
+    /* Spacers inside an HStack expand horizontally, never vertically. */
+    return ch.contains { child in
+      if case .spacer = child { return false }
+      return _suiIsFlexibleV(child, depth: depth + 1)
+    }
+  case .zstack(_, let ch), .vstack(_, _, let ch), .group(let ch):
     return ch.contains { _suiIsFlexibleV($0, depth: depth + 1) }
   default:
     return false
@@ -1269,7 +1497,7 @@ internal func _suiMeasure(
       h = max(h, s.height)
     }
     return _suiSafeSize(w, h)
-  case .text(let str, let font, _, _):
+  case .text(let str, let font, _, _, _):
     let pt = max(1, _suiFinite(font.provider.size, fallback: 14))
     let rawW = max(pt * 0.6, CGFloat(str.count) * pt * 0.58)
     let estW = min(propW, rawW)
@@ -1280,11 +1508,11 @@ internal func _suiMeasure(
     return _suiSafeSize(estW, estH)
   case .color, .shape:
     return _suiSafeSize(safeProp.width ?? 10, safeProp.height ?? 10)
-  case .image(let img):
+  case .image(let img, _, let pt):
     if img.provider.resizable {
-      return _suiSafeSize(safeProp.width ?? 24, safeProp.height ?? 24)
+      return _suiSafeSize(safeProp.width ?? pt, safeProp.height ?? pt)
     }
-    return CGSize(width: 20, height: 20)
+    return _suiSafeSize(pt, pt)
   case .spacer(let minLen):
     let m = max(0, _suiFinite(minLen ?? 8, fallback: 8))
     return CGSize(width: m, height: m)
@@ -1412,8 +1640,27 @@ internal func _suiMeasure(
     let subH = safeProp.height.map { max(0, $0 - t - b) }
     let cs = _suiMeasure(child, proposal: ProposedViewSize(width: subW, height: subH), mounted: mounted, depth: depth + 1)
     return _suiSafeSize(cs.width + l + r, cs.height + t + b)
-  case .styled(_, let child), .lifecycle(_, _, _, let child), .task(_, _, _, let child), .overlay(let child, _, _, _):
+  case .styled(_, let child), .lifecycle(_, _, _, let child), .task(_, _, _, let child),
+       .anchorCapture(_, let child), .overlay(let child, _, _, _):
     return _suiMeasure(child, proposal: safeProp, mounted: mounted, depth: depth + 1)
+  case .safeAreaInset(let edge, let sp, let inset, let base):
+    if edge == .top || edge == .bottom {
+      let insetSz = _suiMeasure(inset, proposal: ProposedViewSize(width: safeProp.width, height: nil), mounted: mounted, depth: depth + 1)
+      let consumed = insetSz.height > 0 ? insetSz.height + sp : 0
+      let remH = safeProp.height.map { max(0, $0 - consumed) }
+      let baseSz = _suiMeasure(base, proposal: ProposedViewSize(width: safeProp.width, height: remH), mounted: mounted, depth: depth + 1)
+      let totalH = baseSz.height + consumed
+      let outH = safeProp.height.map { min($0, totalH) } ?? totalH
+      return _suiSafeSize(max(insetSz.width, baseSz.width), outH)
+    } else {
+      let insetSz = _suiMeasure(inset, proposal: ProposedViewSize(width: nil, height: safeProp.height), mounted: mounted, depth: depth + 1)
+      let consumed = insetSz.width > 0 ? insetSz.width + sp : 0
+      let remW = safeProp.width.map { max(0, $0 - consumed) }
+      let baseSz = _suiMeasure(base, proposal: ProposedViewSize(width: remW, height: safeProp.height), mounted: mounted, depth: depth + 1)
+      let totalW = baseSz.width + consumed
+      let outW = safeProp.width.map { min($0, totalW) } ?? totalW
+      return _suiSafeSize(outW, max(insetSz.height, baseSz.height))
+    }
   case .representable(let ops):
     if let pair = mounted[ops.key], let sz = ops.sizeThatFits(safeProp, pair.0, pair.1) {
       return _suiSafeSize(sz.width, sz.height)
@@ -1459,6 +1706,7 @@ internal func _suiCollectFrames(
   in rawRect: CGRect,
   mounted: [String: (AnyObject, Any)],
   into out: inout [_SuiLaidOutItem],
+  safeAreaInsets: EdgeInsets = EdgeInsets(),
   depth: Int = 0
 ) {
   guard depth < kSuiMaxDepth else { return }
@@ -1468,7 +1716,7 @@ internal func _suiCollectFrames(
     return
   case .group(let children):
     for c in children {
-      _suiCollectFrames(c, in: rect, mounted: mounted, into: &out, depth: depth + 1)
+      _suiCollectFrames(c, in: rect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
     }
   case .vstack(let align, let rawSpacing, let children):
     guard !children.isEmpty else { return }
@@ -1497,7 +1745,7 @@ internal func _suiCollectFrames(
     for (idx, c) in children.enumerated() {
       let s = sizes[idx]
       let ox = rect.origin.x + _suiAlignOffsetX(align, containerW: rect.size.width, childW: s.width)
-      _suiCollectFrames(c, in: _suiSafeRect(ox, curY, s.width, s.height), mounted: mounted, into: &out, depth: depth + 1)
+      _suiCollectFrames(c, in: _suiSafeRect(ox, curY, s.width, s.height), mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
       curY += s.height + spacing
     }
   case .hstack(let align, let rawSpacing, let children):
@@ -1527,7 +1775,7 @@ internal func _suiCollectFrames(
     for (idx, c) in children.enumerated() {
       let s = sizes[idx]
       let oy = rect.origin.y + _suiAlignOffsetY(align, containerH: rect.size.height, childH: s.height)
-      _suiCollectFrames(c, in: _suiSafeRect(curX, oy, s.width, s.height), mounted: mounted, into: &out, depth: depth + 1)
+      _suiCollectFrames(c, in: _suiSafeRect(curX, oy, s.width, s.height), mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
       curX += s.width + spacing
     }
   case .zstack(let align, let children):
@@ -1535,7 +1783,7 @@ internal func _suiCollectFrames(
       let s = _suiMeasure(c, proposal: ProposedViewSize(rect.size), mounted: mounted, depth: depth + 1)
       let ox = rect.origin.x + _suiAlignOffsetX(align.horizontal, containerW: rect.size.width, childW: s.width)
       let oy = rect.origin.y + _suiAlignOffsetY(align.vertical, containerH: rect.size.height, childH: s.height)
-      _suiCollectFrames(c, in: _suiSafeRect(ox, oy, s.width, s.height), mounted: mounted, into: &out, depth: depth + 1)
+      _suiCollectFrames(c, in: _suiSafeRect(ox, oy, s.width, s.height), mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
     }
   case .vgrid(let cols, _, let rawSpacing, let children):
     let spacing = max(0, _suiFinite(rawSpacing, fallback: 8))
@@ -1557,17 +1805,17 @@ internal func _suiCollectFrames(
       for cIdx in 0..<rowSizes.count {
         let i = r * colCount + cIdx
         let cellRect = _suiSafeRect(rect.origin.x + CGFloat(cIdx) * (colW + spacing), curY, colW, rowH)
-        _suiCollectFrames(children[i], in: cellRect, mounted: mounted, into: &out, depth: depth + 1)
+        _suiCollectFrames(children[i], in: cellRect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
       }
       curY += rowH + spacing
     }
   case .scroll(_, let child):
     let cs = _suiMeasure(child, proposal: ProposedViewSize(width: rect.size.width, height: nil), mounted: mounted, depth: depth + 1)
     let childRect = _suiSafeRect(rect.origin.x, rect.origin.y, max(rect.size.width, cs.width), max(rect.size.height, cs.height))
-    _suiCollectFrames(child, in: childRect, mounted: mounted, into: &out, depth: depth + 1)
+    _suiCollectFrames(child, in: childRect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
   case .geometry(let makeNode):
-    let proxy = GeometryProxy(size: rect.size, globalOrigin: rect.origin)
-    _suiCollectFrames(makeNode(proxy), in: rect, mounted: mounted, into: &out, depth: depth + 1)
+    let proxy = GeometryProxy(size: rect.size, safeAreaInsets: safeAreaInsets, globalOrigin: rect.origin)
+    _suiCollectFrames(makeNode(proxy), in: rect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
   case .customLayout(_, let placeFn, let children):
     var placed: [(Int, CGRect)] = []
     let nextDepth = depth + 1
@@ -1584,14 +1832,14 @@ internal func _suiCollectFrames(
     })
     placeFn(rect, ProposedViewSize(rect.size), subviews)
     for (idx, r) in placed {
-      _suiCollectFrames(children[idx], in: r, mounted: mounted, into: &out, depth: nextDepth)
+      _suiCollectFrames(children[idx], in: r, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: nextDepth)
     }
   case .fixedFrame(let rawW, let rawH, let align, let child):
     let fw = rawW.map { max(0, _suiFinite($0, fallback: 0)) } ?? rect.size.width
     let fh = rawH.map { max(0, _suiFinite($0, fallback: 0)) } ?? rect.size.height
     let ox = rect.origin.x + _suiAlignOffsetX(align.horizontal, containerW: rect.size.width, childW: fw)
     let oy = rect.origin.y + _suiAlignOffsetY(align.vertical, containerH: rect.size.height, childH: fh)
-    _suiCollectFrames(child, in: _suiSafeRect(ox, oy, fw, fh), mounted: mounted, into: &out, depth: depth + 1)
+    _suiCollectFrames(child, in: _suiSafeRect(ox, oy, fw, fh), mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
   case .flexFrame(let minW, _, let maxW, let minH, _, let maxH, let align, let child):
     var fw = rect.size.width
     if let mw = maxW, mw.isFinite { fw = min(fw, max(0, mw)) }
@@ -1601,7 +1849,7 @@ internal func _suiCollectFrames(
     if let mn = minH, mn.isFinite { fh = max(fh, max(0, mn)) }
     let ox = rect.origin.x + _suiAlignOffsetX(align.horizontal, containerW: rect.size.width, childW: fw)
     let oy = rect.origin.y + _suiAlignOffsetY(align.vertical, containerH: rect.size.height, childH: fh)
-    _suiCollectFrames(child, in: _suiSafeRect(ox, oy, fw, fh), mounted: mounted, into: &out, depth: depth + 1)
+    _suiCollectFrames(child, in: _suiSafeRect(ox, oy, fw, fh), mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
   case .padding(let ins, let child):
     let t = _suiFinite(ins.top, fallback: 0)
     let l = _suiFinite(ins.leading, fallback: 0)
@@ -1613,29 +1861,79 @@ internal func _suiCollectFrames(
       max(0, rect.size.width - l - r),
       max(0, rect.size.height - t - b)
     )
-    _suiCollectFrames(child, in: inner, mounted: mounted, into: &out, depth: depth + 1)
+    _suiCollectFrames(child, in: inner, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
   case .styled(let st, let child):
-    if st.backgroundColor != nil || st.cornerRadius > 0 || st.hidden || st.opacity < 1.0 {
+    if st.backgroundColor != nil || st.borderWidth > 0 || st.cornerRadius > 0 || st.hidden || st.opacity < 1.0 {
       out.append(_SuiLaidOutItem(frame: rect, node: .styled(st, .empty)))
     }
     if !st.hidden {
-      _suiCollectFrames(child, in: rect, mounted: mounted, into: &out, depth: depth + 1)
+      _suiCollectFrames(child, in: rect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
     }
+  case .button(let title, let fg, let action, let child):
+    out.append(_SuiLaidOutItem(frame: rect, node: .button(title: title, fg: fg, action: action, child: child != nil ? .empty : nil)))
+    if let c = child {
+      _suiCollectFrames(c, in: rect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
+    }
+  case .anchorCapture(let onRect, let child):
+    onRect(rect)
+    _suiCollectFrames(child, in: rect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
   case .overlay(let base, let ov, let align, let isBackground):
-    let ovSize = _suiMeasure(ov, proposal: ProposedViewSize(rect.size), mounted: mounted, depth: depth + 1)
-    let ox = rect.origin.x + _suiAlignOffsetX(align.horizontal, containerW: rect.size.width, childW: ovSize.width)
-    let oy = rect.origin.y + _suiAlignOffsetY(align.vertical, containerH: rect.size.height, childH: ovSize.height)
-    let ovRect = _suiSafeRect(ox, oy, ovSize.width, ovSize.height)
     if isBackground {
-      _suiCollectFrames(ov, in: ovRect, mounted: mounted, into: &out, depth: depth + 1)
-      _suiCollectFrames(base, in: rect, mounted: mounted, into: &out, depth: depth + 1)
+      /* Collect base first into temporary buffer so anchorPreference boxes populate before background reads them. */
+      var baseOut: [_SuiLaidOutItem] = []
+      _suiCollectFrames(base, in: rect, mounted: mounted, into: &baseOut, safeAreaInsets: safeAreaInsets, depth: depth + 1)
+      let ovSize = _suiMeasure(ov, proposal: ProposedViewSize(rect.size), mounted: mounted, depth: depth + 1)
+      let ox = rect.origin.x + _suiAlignOffsetX(align.horizontal, containerW: rect.size.width, childW: ovSize.width)
+      let oy = rect.origin.y + _suiAlignOffsetY(align.vertical, containerH: rect.size.height, childH: ovSize.height)
+      let ovRect = _suiSafeRect(ox, oy, ovSize.width, ovSize.height)
+      _suiCollectFrames(ov, in: ovRect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
+      out.append(contentsOf: baseOut)
     } else {
-      _suiCollectFrames(base, in: rect, mounted: mounted, into: &out, depth: depth + 1)
-      _suiCollectFrames(ov, in: ovRect, mounted: mounted, into: &out, depth: depth + 1)
+      _suiCollectFrames(base, in: rect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
+      let ovSize = _suiMeasure(ov, proposal: ProposedViewSize(rect.size), mounted: mounted, depth: depth + 1)
+      let ox = rect.origin.x + _suiAlignOffsetX(align.horizontal, containerW: rect.size.width, childW: ovSize.width)
+      let oy = rect.origin.y + _suiAlignOffsetY(align.vertical, containerH: rect.size.height, childH: ovSize.height)
+      let ovRect = _suiSafeRect(ox, oy, ovSize.width, ovSize.height)
+      _suiCollectFrames(ov, in: ovRect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
+    }
+  case .safeAreaInset(let edge, let sp, let inset, let base):
+    switch edge {
+    case .top:
+      let insetSz = _suiMeasure(inset, proposal: ProposedViewSize(width: rect.size.width, height: nil), mounted: mounted, depth: depth + 1)
+      let insetH = min(rect.size.height, insetSz.height)
+      let consumed = insetH > 0 ? min(rect.size.height, insetH + sp) : 0
+      let baseRect = _suiSafeRect(rect.origin.x, rect.origin.y + consumed, rect.size.width, max(0, rect.size.height - consumed))
+      let insetRect = _suiSafeRect(rect.origin.x, rect.origin.y, rect.size.width, insetH)
+      _suiCollectFrames(base, in: baseRect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
+      _suiCollectFrames(inset, in: insetRect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
+    case .bottom:
+      let insetSz = _suiMeasure(inset, proposal: ProposedViewSize(width: rect.size.width, height: nil), mounted: mounted, depth: depth + 1)
+      let insetH = min(rect.size.height, insetSz.height)
+      let consumed = insetH > 0 ? min(rect.size.height, insetH + sp) : 0
+      let baseRect = _suiSafeRect(rect.origin.x, rect.origin.y, rect.size.width, max(0, rect.size.height - consumed))
+      let insetRect = _suiSafeRect(rect.origin.x, rect.origin.y + rect.size.height - insetH, rect.size.width, insetH)
+      _suiCollectFrames(base, in: baseRect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
+      _suiCollectFrames(inset, in: insetRect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
+    case .leading:
+      let insetSz = _suiMeasure(inset, proposal: ProposedViewSize(width: nil, height: rect.size.height), mounted: mounted, depth: depth + 1)
+      let insetW = min(rect.size.width, insetSz.width)
+      let consumed = insetW > 0 ? min(rect.size.width, insetW + sp) : 0
+      let baseRect = _suiSafeRect(rect.origin.x + consumed, rect.origin.y, max(0, rect.size.width - consumed), rect.size.height)
+      let insetRect = _suiSafeRect(rect.origin.x, rect.origin.y, insetW, rect.size.height)
+      _suiCollectFrames(base, in: baseRect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
+      _suiCollectFrames(inset, in: insetRect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
+    case .trailing:
+      let insetSz = _suiMeasure(inset, proposal: ProposedViewSize(width: nil, height: rect.size.height), mounted: mounted, depth: depth + 1)
+      let insetW = min(rect.size.width, insetSz.width)
+      let consumed = insetW > 0 ? min(rect.size.width, insetW + sp) : 0
+      let baseRect = _suiSafeRect(rect.origin.x, rect.origin.y, max(0, rect.size.width - consumed), rect.size.height)
+      let insetRect = _suiSafeRect(rect.origin.x + rect.size.width - insetW, rect.origin.y, insetW, rect.size.height)
+      _suiCollectFrames(base, in: baseRect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
+      _suiCollectFrames(inset, in: insetRect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
     }
   case .lifecycle(_, _, _, let child), .task(_, _, _, let child):
     out.append(_SuiLaidOutItem(frame: rect, node: node))
-    _suiCollectFrames(child, in: rect, mounted: mounted, into: &out, depth: depth + 1)
+    _suiCollectFrames(child, in: rect, mounted: mounted, into: &out, safeAreaInsets: safeAreaInsets, depth: depth + 1)
   default:
     out.append(_SuiLaidOutItem(frame: rect, node: node))
   }
@@ -1867,7 +2165,8 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
     bounds: CGRect,
     env: EnvironmentValues,
     containerView: AnyObject,
-    isUIKit: Bool
+    isUIKit: Bool,
+    safeAreaInsets: EdgeInsets = EdgeInsets()
   ) {
     let canEnter = _lock.withLock { () -> Bool in
       if _isRendering {
@@ -1889,7 +2188,8 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
         bounds: bounds,
         env: env,
         containerView: containerView,
-        isUIKit: isUIKit
+        isUIKit: isUIKit,
+        safeAreaInsets: safeAreaInsets
       )
       let shouldContinue: Bool = _lock.withLock {
         if _isDirty && pass < kSuiMaxRenderPasses {
@@ -1916,7 +2216,8 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
     bounds: CGRect,
     env: EnvironmentValues,
     containerView: AnyObject,
-    isUIKit: Bool
+    isUIKit: Bool,
+    safeAreaInsets: EdgeInsets = EdgeInsets()
   ) {
     _lastIsUIKit = isUIKit
     _lock.withLock {
@@ -1952,7 +2253,7 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
     }
 
     var items: [_SuiLaidOutItem] = []
-    _suiCollectFrames(tree, in: bounds, mounted: repSnapshots, into: &items)
+    _suiCollectFrames(tree, in: bounds, mounted: repSnapshots, into: &items, safeAreaInsets: safeAreaInsets)
     _lastLaidOut = items
     _renderCount &+= 1
 
@@ -2022,12 +2323,18 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
           racedTask?.cancel()
         }
 
-      case .text(let s, let font, let col, let lineLim):
+      case .text(let s, let font, let col, let lineLim, let align):
         let rgba = col._resolvedRGBA(in: env.colorScheme)
         let safeLimit = _suiClampInt32(max(0, lineLim ?? 0))
         let safePt = Double(max(1, _suiFinite(font.provider.size, fallback: 14)))
+        let alignIdx: Int32
+        switch align {
+        case .center: alignIdx = 1
+        case .trailing: alignIdx = 2
+        default: alignIdx = 0
+        }
         let v: AnyObject? = isUIKit
-          ? kido_sui_ui_make_label(item.frame, s, safePt, font.provider.weightIdx, rgba, safeLimit)
+          ? kido_sui_ui_make_label_ex(item.frame, s, safePt, font.provider.weightIdx, font.provider.designIdx, rgba, safeLimit, alignIdx)
           : kido_sui_ak_make_label(item.frame, s, safePt, font.provider.weightIdx, rgba)
         if let v = v {
           if isUIKit { kido_sui_ui_add_subview(containerView, v) }
@@ -2046,14 +2353,22 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
           _chromeSubviews.append(v)
         }
 
-      case .shape(let col, let rad, let isCircle):
+      case .shape(let col, let rad, let isCircle, let strokeW):
         let rgba = col._resolvedRGBA(in: env.colorScheme)
+        let clear = kido_sui_rgba_t(r: 0, g: 0, b: 0, a: 0)
         let halfMin = min(item.frame.size.width, item.frame.size.height) * 0.5
         let safeRad = max(0, _suiFinite(rad, fallback: 0))
         let effectiveRad = isCircle ? Double(halfMin) : Double(min(safeRad, halfMin))
-        let v: AnyObject? = isUIKit
-          ? kido_sui_ui_make_box(item.frame, rgba, effectiveRad, 1, false)
-          : kido_sui_ak_make_box(item.frame, rgba, effectiveRad, 1, false)
+        let v: AnyObject?
+        if isUIKit {
+          if strokeW > 0 {
+            v = kido_sui_ui_make_styled_box(item.frame, clear, rgba, Double(strokeW), effectiveRad, 1, false, false)
+          } else {
+            v = kido_sui_ui_make_styled_box(item.frame, rgba, clear, 0, effectiveRad, 1, false, false)
+          }
+        } else {
+          v = kido_sui_ak_make_box(item.frame, strokeW > 0 ? clear : rgba, effectiveRad, 1, false)
+        }
         if let v = v {
           if isUIKit { kido_sui_ui_add_subview(containerView, v) }
           else { kido_sui_ak_add_subview(containerView, v) }
@@ -2061,14 +2376,18 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
         }
 
       case .styled(let st, _):
-        if let bg = st.backgroundColor {
-          let rgba = bg._resolvedRGBA(in: env.colorScheme)
+        if st.backgroundColor != nil || st.borderWidth > 0 {
+          let clear = kido_sui_rgba_t(r: 0, g: 0, b: 0, a: 0)
+          let bgRgba = st.backgroundColor?._resolvedRGBA(in: env.colorScheme) ?? clear
+          let bdRgba = st.borderColor?._resolvedRGBA(in: env.colorScheme) ?? clear
           let halfMin = min(item.frame.size.width, item.frame.size.height) * 0.5
-          let rad = Double(min(max(0, _suiFinite(st.cornerRadius, fallback: 0)), halfMin))
+          let rad = st.isCircle
+            ? Double(halfMin)
+            : Double(min(max(0, _suiFinite(st.cornerRadius, fallback: 0)), halfMin))
           let op = max(0.0, min(1.0, _suiFiniteD(st.opacity, fallback: 1.0)))
           let v: AnyObject? = isUIKit
-            ? kido_sui_ui_make_box(item.frame, rgba, rad, op, st.hidden)
-            : kido_sui_ak_make_box(item.frame, rgba, rad, op, st.hidden)
+            ? kido_sui_ui_make_styled_box(item.frame, bgRgba, bdRgba, Double(st.borderWidth), rad, op, st.hidden, false)
+            : kido_sui_ak_make_box(item.frame, bgRgba, rad, op, st.hidden)
           if let v = v {
             if isUIKit { kido_sui_ui_add_subview(containerView, v) }
             else { kido_sui_ak_add_subview(containerView, v) }
@@ -2076,10 +2395,10 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
           }
         }
 
-      case .button(let title, let fg, let action, _):
+      case .button(let title, let fg, let action, let child):
         let rgba = fg._resolvedRGBA(in: env.colorScheme)
         let v: AnyObject? = isUIKit
-          ? kido_sui_ui_make_button(item.frame, title, rgba, action)
+          ? kido_sui_ui_make_button_ex(item.frame, title, rgba, child != nil, action)
           : kido_sui_ak_make_button(item.frame, title, action)
         if let v = v {
           if isUIKit { kido_sui_ui_add_subview(containerView, v) }
@@ -2120,9 +2439,20 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
           _chromeSubviews.append(v)
         }
 
-      case .image(let img):
+      case .image(let img, let tint, let pt):
         if isUIKit {
-          if let v = kido_sui_ui_make_image(item.frame, img.provider.nativeImage, img.provider.systemName) {
+          let rgba = tint._resolvedRGBA(in: env.colorScheme)
+          var drawFrame = item.frame
+          if !img.provider.resizable {
+            let side = max(8, min(pt, min(drawFrame.size.width, drawFrame.size.height)))
+            drawFrame = _suiSafeRect(
+              drawFrame.origin.x + (drawFrame.size.width - side) * 0.5,
+              drawFrame.origin.y + (drawFrame.size.height - side) * 0.5,
+              side,
+              side
+            )
+          }
+          if let v = kido_sui_ui_make_image_tinted(drawFrame, img.provider.nativeImage, img.provider.systemName, rgba) {
             kido_sui_ui_add_subview(containerView, v)
             _chromeSubviews.append(v)
           }
@@ -2374,15 +2704,30 @@ open class UIHostingController<Content: View>: UIViewController {
     _renderNow()
   }
 
+  @objc open func viewSafeAreaInsetsDidChange() {
+    _renderNow()
+  }
+
   open func sizeThatFits(in size: CGSize) -> CGSize {
     return _core._measure(rootView: rootView, in: size, env: _env)
   }
 
   internal func _renderNow() {
     guard self.isViewLoaded else { return }
+    _env.colorScheme = kido_sui_ui_is_dark_mode() ? .dark : .light
     let hostView = self.view
     let b = CGRect(origin: CGPoint(x: 0, y: 0), size: hostView.bounds.size)
-    _core._evaluateAndLayout(rootView: rootView, bounds: b, env: _env, containerView: hostView, isUIKit: true)
+    var saT: Double = 0, saL: Double = 0, saB: Double = 0, saR: Double = 0
+    kido_sui_ui_get_safe_area_insets(hostView, &saT, &saL, &saB, &saR)
+    let edgeSa = EdgeInsets(top: CGFloat(saT), leading: CGFloat(saL), bottom: CGFloat(saB), trailing: CGFloat(saR))
+    _core._evaluateAndLayout(
+      rootView: rootView,
+      bounds: b,
+      env: _env,
+      containerView: hostView,
+      isUIKit: true,
+      safeAreaInsets: edgeSa
+    )
     if _sizingOptions.contains(.preferredContentSize) {
       let sz = sizeThatFits(in: b.size)
       self.preferredContentSize = sz

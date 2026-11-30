@@ -71,11 +71,16 @@ typedef struct kido_ui_cg_vtable {
     size_t (*bitmapGetHeight)(CGContextRef);
     size_t (*bitmapGetBytesPerRow)(CGContextRef);
     void (*ctxFillRect)(CGContextRef, CGRect);
+    void (*ctxClearRect)(CGContextRef, CGRect);
     void (*ctxStrokeRect)(CGContextRef, CGRect);
     void (*ctxClipToRect)(CGContextRef, CGRect);
     void (*ctxSetRGBFill)(CGContextRef, CGFloat, CGFloat, CGFloat, CGFloat);
     void (*ctxSetRGBStroke)(CGContextRef, CGFloat, CGFloat, CGFloat, CGFloat);
     void (*ctxSetLineWidth)(CGContextRef, CGFloat);
+    void (*ctxSetLineCap)(CGContextRef, int32_t);
+    void (*ctxSetLineJoin)(CGContextRef, int32_t);
+    void (*ctxSetAlpha)(CGContextRef, CGFloat);
+    void (*ctxBeginPath)(CGContextRef);
     void (*ctxAddPath)(CGContextRef, CGPathRef);
     void (*ctxFillPath)(CGContextRef);
     void (*ctxEOFillPath)(CGContextRef);
@@ -87,6 +92,8 @@ typedef struct kido_ui_cg_vtable {
     void (*ctxRestoreGState)(CGContextRef);
     void (*ctxScaleCTM)(CGContextRef, CGFloat, CGFloat);
     void (*ctxTranslateCTM)(CGContextRef, CGFloat, CGFloat);
+    void (*ctxSetTextMatrix)(CGContextRef, CGAffineTransform);
+    void (*ctxSetTextPosition)(CGContextRef, CGFloat, CGFloat);
     CGMutablePathRef (*pathCreateMutable)(void);
     CGMutablePathRef (*pathCreateMutableCopy)(CGPathRef);
     void (*pathRelease)(CGPathRef);
@@ -106,6 +113,16 @@ typedef struct kido_ui_cg_vtable {
     size_t (*imageGetWidth)(CGImageRef);
     size_t (*imageGetHeight)(CGImageRef);
 } kido_ui_cg_vtable_t;
+
+typedef struct kido_ui_ct_vtable {
+    int probed;
+    CFTypeRef (*lineCreateWithAttrStr)(CFAttributedStringRef);
+    void (*lineDraw)(CFTypeRef, CGContextRef);
+    double (*lineGetTypographicBounds)(CFTypeRef, CGFloat *, CGFloat *, CGFloat *);
+    CFTypeRef (*fontCreateWithName)(CFStringRef, CGFloat, const CGAffineTransform *);
+    CFStringRef fontAttrName;
+    CFStringRef fgColorAttrName;
+} kido_ui_ct_vtable_t;
 #pragma clang diagnostic pop
 
 enum {
@@ -130,9 +147,12 @@ static inline int32_t kui_clamp_i32(double v, double fallback)
 NS_ASSUME_NONNULL_BEGIN
 
 const kido_ui_cg_vtable_t *kui_cg(void);
+const kido_ui_ct_vtable_t *kui_ct(void);
 
 /* Map KMTL/Yozora wire modifier bits to Apple UIKeyModifierFlags bits. */
 UIKeyModifierFlags kui_map_modifiers(uint32_t rawMods);
+/* Map macOS virtual keycode (Carbon kVK_*) to Apple UIKeyboardHIDUsage (USB HID 0x07). */
+UIKIT_EXPORT NSInteger kui_hid_usage_for_vk(uint16_t vk);
 
 /* Yozora clipboard bridge hook provided by KidoUIWindowApp.m */
 void kui_yozora_offer_clipboard(NSString *uti, NSData *payload);
@@ -343,6 +363,7 @@ UIKIT_EXPORT
                                  scale:(CGFloat)scale
                                cgImage:(nullable CGImageRef)cgImg;
 - (BOOL)kidoCopyRGBA8Pixels:(uint8_t * _Nullable * _Nonnull)outPixels width:(uint32_t *)outW height:(uint32_t *)outH;
+- (void)kidoDrawInRect:(CGRect)rect withTintColor:(nullable UIColor *)tint inContext:(CGContextRef)ctx;
 @end
 
 @interface UITouch (KidoInternal)
@@ -363,6 +384,7 @@ UIKIT_EXPORT
 @end
 
 @interface UIPress (KidoInternal)
+@property (nonatomic) BOOL kidoReachedWindow;
 - (instancetype)initWithKidoWindow:(nullable UIWindow *)window
                          responder:(nullable UIResponder *)resp
                                key:(nullable UIKey *)key
@@ -404,16 +426,22 @@ UIKIT_EXPORT
 - (void)kidoRenderIntoCGContext:(CGContextRef)ctx depth:(uint32_t)depth;
 @end
 
+@interface UITitlebar (KidoInternal)
+- (void)kidoSetWindowScene:(nullable UIWindowScene *)scene;
+@end
+
 @interface UIWindow (KidoInternal)
 - (void)kidoSetFirstResponder:(nullable UIResponder *)responder;
 - (void)kidoClearFirstResponderIfMatches:(UIResponder *)responder;
 - (void)kidoViewWillDetach:(UIView *)view;
 - (void)kidoClearWindowScene:(UIWindowScene *)scene;
+- (void)kidoTitlebarDidChange;
 - (void)kidoMarkNeedsComposite;
 - (BOOL)kidoNeedsComposite;
 - (NSUInteger)kidoSoftwareRenderCount;
 - (void)kidoCompositeWithClient:(id)cli surfaceID:(uint32_t)surfID;
 - (uint32_t)kidoYozoraWindowID;
+- (uint32_t)kidoSubsurfaceWindowID;
 - (void)kidoHandleYozoraInputEvent:(yz_input_ev_t)ev;
 - (void)kidoHandleYozoraWindowConfig:(yz_win_config_t)cfg;
 - (void)kidoHandleYozoraIMECommit:(NSString *)text;

@@ -60,6 +60,8 @@ let
     paths = [
       "System/Library/Frameworks/SwiftUI.framework"
       "System/iOSSupport/System/Library/Frameworks/SwiftUI.framework"
+      "System/Library/Frameworks/Symbols.framework"
+      "System/iOSSupport/System/Library/Frameworks/Symbols.framework"
       "usr/share/doc/kl/swiftui"
     ];
   };
@@ -122,8 +124,62 @@ stdenv.mkDerivation {
       -warnings-as-errors \
       -sdk "${sdkBase}" \
       -I "${swiftRuntime.dev}/lib/swift/macosx" \
+      -file-prefix-map "$PWD=." \
+      -file-prefix-map "$TMPDIR=." \
+      -module-name Symbols \
+      -emit-module -emit-module-path "$TMPDIR/mods/Symbols.swiftmodule" \
+      -c -whole-module-optimization \
+      Symbols.swift \
+      -o "$TMPDIR/build/Symbols.o"
+
+    "${clang21}/bin/clang" \
+      -target "${arch}-apple-macosx14.0" \
+      ${clangCpuFlags} \
+      -dynamiclib \
+      --ld-path="${linkerBin}" \
+      -nostdlib \
+      -isysroot "${sdkBase}" \
+      -L"${swiftRuntime}/usr/lib/swift" \
+      -L"${libSystem}/usr/lib" \
+      -L"${libSystem}/usr/lib/system" \
+      ${lib.optionalString useLd64 ''-Wl,-dylib_file,/usr/lib/system/libdyld.dylib:"${libSystem}/usr/lib/system/libdyld.dylib"''} \
+      -Wl,-platform_version,macos,26.5,26.5 \
+      -Wl,-fixup_chains \
+      -Wl,-dead_strip_dylibs \
+      -Wl,-install_name,/System/Library/Frameworks/Symbols.framework/Versions/A/Symbols \
+      -Wl,-compatibility_version,1.0.0 \
+      -Wl,-current_version,190.4.0 \
+      "$TMPDIR/build/Symbols.o" \
+      -lswiftCore -lSystem \
+      -Qunused-arguments \
+      -o "$TMPDIR/build/Symbols"
+
+    "${t}-nm" -gUj "$TMPDIR/build/Symbols" > "$TMPDIR/symbols.syms"
+    for sym in \
+      '_$s7Symbols19ReplaceSymbolEffectVAA0cD0AAMc' \
+      '_$s7Symbols19ReplaceSymbolEffectVACycfC' \
+      '_$s7Symbols19ReplaceSymbolEffectVMa' \
+      '_$s7Symbols19SymbolEffectOptionsV7defaultACvgZ' \
+      '_$s7Symbols19SymbolEffectOptionsVMa'; do
+      grep -Fxq "$sym" "$TMPDIR/symbols.syms" || {
+        echo "ERROR: Symbols.framework missing expected symbol $sym" >&2
+        exit 1
+      }
+    done
+
+    "${hostSwift}/bin/swift-frontend" \
+      -frontend \
+      -target "${arch}-apple-macosx14.0" \
+      ${swiftCpuFlags} \
+      -enable-library-evolution \
+      -parse-as-library \
+      -O \
+      -warnings-as-errors \
+      -sdk "${sdkBase}" \
+      -I "${swiftRuntime.dev}/lib/swift/macosx" \
       -I "${combine.dev}/lib/swift/macosx" \
       -I "${swiftOverlays.dev}/lib/swift/macosx" \
+      -I "$TMPDIR/mods" \
       -I "$TMPDIR/shim-mod" \
       -I "$TMPDIR/helpers-mod" \
       -I "$TMPDIR/fn-mod" \
@@ -167,6 +223,7 @@ stdenv.mkDerivation {
       -Wl,-current_version,6.4.41 \
       "$TMPDIR/build/SwiftUI.o" \
       "$TMPDIR/build/swiftui_helpers.o" \
+      "$TMPDIR/build/Symbols" \
       "${combine}/System/Library/Frameworks/Combine.framework/Versions/A/Combine" \
       "${coregraphics}/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics" \
       "${quartzcore}/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore" \
@@ -215,7 +272,8 @@ stdenv.mkDerivation {
       '_$sSM7SwiftUIE4move11fromOffsets8toOffsety10Foundation8IndexSetV_SitF' \
       '_$sSi7SwiftUI18_FormatSpecifiableAAWP' \
       '_$ss5NeverO7SwiftUI4ViewACWP' \
-      '_$sxSg7SwiftUI4ViewA2bCRzlMc'; do
+      '_$sxSg7SwiftUI4ViewA2bCRzlMc' \
+      '_$s7SwiftUI17ContentTransitionV12symbolEffect_7optionsACx_7Symbols06SymbolF7OptionsVtAF0cdiF0RzAF0iF0RzlFZ'; do
       grep -Fxq "$sym" "$TMPDIR/swiftui.syms" || {
         echo "ERROR: SwiftUI.framework missing expected symbol $sym" >&2
         exit 1
@@ -276,6 +334,46 @@ EOF
        "$dev/lib/swift/macosx/SwiftUI.swiftmodule/${arch}-apple-macos.swiftmodule"
     ln -s "$fw/Versions/A/SwiftUI" "$dev/lib/swift/macosx/SwiftUI"
 
+    sfw="$out/System/Library/Frameworks/Symbols.framework"
+    mkdir -p "$sfw/Versions/A/Resources" \
+             "$dev/lib/swift/macosx/Symbols.swiftmodule"
+    install -Dm755 "$TMPDIR/build/Symbols" "$sfw/Versions/A/Symbols"
+    if LC_ALL=C grep -qF '/nix/store/' "$sfw/Versions/A/Symbols"; then
+      echo "ERROR: /nix/store/ path leaked into Symbols.framework" >&2
+      exit 1
+    fi
+    cat > "$sfw/Versions/A/Resources/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>English</string>
+	<key>CFBundleExecutable</key>
+	<string>Symbols</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.apple.Symbols</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>Symbols</string>
+	<key>CFBundlePackageType</key>
+	<string>FMWK</string>
+	<key>CFBundleShortVersionString</key>
+	<string>190.4.0</string>
+	<key>CFBundleVersion</key>
+	<string>190.4.0</string>
+</dict>
+</plist>
+EOF
+    chmod 644 "$sfw/Versions/A/Resources/Info.plist"
+    ln -s A "$sfw/Versions/Current"
+    ln -s Versions/Current/Symbols "$sfw/Symbols"
+    ln -s Versions/Current/Resources "$sfw/Resources"
+    cp "$TMPDIR/mods/Symbols.swiftmodule" \
+       "$dev/lib/swift/macosx/Symbols.swiftmodule/${arch}-apple-macos.swiftmodule"
+    ln -s "$sfw/Versions/A/Symbols" "$dev/lib/swift/macosx/Symbols"
+
     install -Dm644 "${licenseText}" "$out/usr/share/doc/kl/swiftui/LICENSE"
 
     "${bash}/bin/bash" ${./check-gates.sh} \
@@ -293,16 +391,20 @@ EOF
       --allowed-dep /usr/lib/swift/libswiftObjectiveC.dylib \
       --allowed-dep /usr/lib/swift/libswiftUniformTypeIdentifiers.dylib \
       --allowed-dep /usr/lib/swift/libswiftos.dylib \
+      --allowed-dep /System/Library/Frameworks/Symbols.framework/Versions/A/Symbols \
       --allowed-dep /System/Library/Frameworks/Combine.framework/Versions/A/Combine \
       --allowed-dep /System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics \
       --allowed-dep /System/Library/Frameworks/AppKit.framework/Versions/C/AppKit \
       --allowed-dep /System/iOSSupport/System/Library/Frameworks/UIKit.framework/Versions/A/UIKit
 
-    # Expose Mac Catalyst framework path pointing to the unified macOS binary.
+    # Expose Mac Catalyst framework paths pointing to the unified macOS binaries.
     mkdir -p "$out/System/iOSSupport/System/Library/Frameworks"
     ln -s ../../../../Library/Frameworks/SwiftUI.framework \
       "$out/System/iOSSupport/System/Library/Frameworks/SwiftUI.framework"
     test -f "$out/System/iOSSupport/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI"
+    ln -s ../../../../Library/Frameworks/Symbols.framework \
+      "$out/System/iOSSupport/System/Library/Frameworks/Symbols.framework"
+    test -f "$out/System/iOSSupport/System/Library/Frameworks/Symbols.framework/Versions/A/Symbols"
 
     runHook postInstall
   '';

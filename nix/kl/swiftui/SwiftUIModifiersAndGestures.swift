@@ -738,6 +738,9 @@ internal struct _SuiTagModifier: ViewModifier {
   internal let onDismiss: (() -> Void)?
   internal let taskPriority: TaskPriority?
   internal let taskAction: (@Sendable () async -> Void)?
+  internal let glassCornerRadius: CGFloat?
+  internal let glassIsCircle: Bool
+  internal let buttonStyleApply: ((ButtonRole?, AnyView, Bool) -> AnyView)?
 
   internal init(
     kind: Int = 0,
@@ -750,7 +753,10 @@ internal struct _SuiTagModifier: ViewModifier {
     modalContent: (() -> AnyView)? = nil,
     onDismiss: (() -> Void)? = nil,
     taskPriority: TaskPriority? = nil,
-    taskAction: (@Sendable () async -> Void)? = nil
+    taskAction: (@Sendable () async -> Void)? = nil,
+    glassCornerRadius: CGFloat? = nil,
+    glassIsCircle: Bool = false,
+    buttonStyleApply: ((ButtonRole?, AnyView, Bool) -> AnyView)? = nil
   ) {
     self.kind = kind
     self.tapCount = tapCount
@@ -763,6 +769,9 @@ internal struct _SuiTagModifier: ViewModifier {
     self.onDismiss = onDismiss
     self.taskPriority = taskPriority
     self.taskAction = taskAction
+    self.glassCornerRadius = glassCornerRadius
+    self.glassIsCircle = glassIsCircle
+    self.buttonStyleApply = buttonStyleApply
   }
 
   internal typealias Body = Never
@@ -1297,13 +1306,14 @@ extension View {
   /* -- Opaque-Return (QOMQ) View Modifiers -- */
 
   public func buttonStyle<S: ButtonStyle>(_ style: S) -> some View {
-    _ = style
-    return modifier(_SuiTagModifier(kind: 1))
+    return modifier(_SuiTagModifier(kind: 1, buttonStyleApply: { role, label, isPressed in
+      AnyView(style.makeBody(configuration: ButtonStyleConfiguration(role: role, label: label, isPressed: isPressed)))
+    }))
   }
 
   public func buttonStyle<S: PrimitiveButtonStyle>(_ style: S) -> some View {
     _ = style
-    return modifier(_SuiTagModifier(kind: 2))
+    return modifier(_SuiTagModifier(kind: 2, buttonStyleApply: nil))
   }
 
   public func toggleStyle<S: ToggleStyle>(_ style: S) -> some View {
@@ -1597,8 +1607,14 @@ extension View {
   }
 
   public func glassEffect<S: Shape>(_ glass: Glass = .regular, in shape: S) -> some View {
-    _ = (glass, shape)
-    return modifier(_SuiTagModifier(kind: 41))
+    _ = glass
+    let desc = (shape as? any _SuiShapeInfo)?._suiShapeDescriptor
+      ?? _SuiShapeDescriptor(cornerRadius: 16, isCircle: false, strokeWidth: 0)
+    return modifier(_SuiTagModifier(
+      kind: 41,
+      glassCornerRadius: desc.cornerRadius,
+      glassIsCircle: desc.isCircle
+    ))
   }
 
   public func glassEffectTransition(_ transition: GlassEffectTransition) -> some View {

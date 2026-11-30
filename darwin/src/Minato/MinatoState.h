@@ -47,6 +47,7 @@ typedef struct minato_telemetry {
 @property (nonatomic) uint32_t globalID;
 @property (nonatomic) uint32_t clientID;
 @property (nonatomic) uint32_t clientWinID;
+@property (nonatomic) uint32_t parentClientWinID;
 @property (nonatomic) uint32_t surfaceID;
 @property (nonatomic) pid_t peerPID;
 @property (nonatomic) uid_t peerEUID;
@@ -82,6 +83,8 @@ typedef struct minato_telemetry {
 - (BOOL)hasShadow;
 - (BOOL)isMovableByBackground;
 - (BOOL)isStatusItem;
+- (BOOL)isSubsurface;
+- (BOOL)isFullContent;
 @end
 
 @interface MinatoCompositor : NSObject
@@ -116,6 +119,8 @@ typedef struct minato_telemetry {
 /* Window management (windowsOrdered returns bottom-to-top z-order). */
 - (NSArray *)windowsOrdered;
 - (NSArray *)statusItemsOrdered;
+- (NSArray *)subsurfacesOrdered;
+- (NSArray *)subsurfacesForParent:(MinatoWindow *)parent;
 - (NSArray *)activePopupItems;
 - (void)dismissActivePopup;
 - (MinatoWindow *)windowForGlobalID:(uint32_t)globalID;
@@ -129,6 +134,7 @@ typedef struct minato_telemetry {
 - (void)recordInputMetaTier:(uint32_t)tier coalesced:(uint64_t)coalesced;
 - (void)processInputEvent:(kmtl_input_event_t)ev;
 - (void)synthesizeClickAtX:(int32_t)x y:(int32_t)y;
+- (void)synthesizeKeyCode:(uint16_t)code flags:(uint32_t)flags;
 
 /* Notify clients of completed compositor frame. */
 - (void)notifyFramePresentedTimeNs:(uint64_t)presentNs;

@@ -1074,6 +1074,169 @@ func testSwiftUIABIReflectionAndLifecycleEdges() {
   check(ks.key == .return && ks.modifiers == [.command, .shift], "KeyboardShortcut uses KeyEquivalent & EventModifiers")
 }
 
+struct _TahoePillButtonStyle: ButtonStyle {
+  func makeBody(configuration: Configuration) -> some View {
+    configuration.label
+      .padding(8)
+      .background(Color.white.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+  }
+}
+
+struct _TahoeBoundsPrefKey: PreferenceKey {
+  static var defaultValue: Anchor<CGRect>? { nil }
+  static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+    if let n = nextValue() { value = n }
+  }
+}
+
+struct _TahoeEnvMod: ViewModifier {
+  @Environment(\.colorScheme) var scheme
+  let onEval: (ColorScheme) -> Void
+  func body(content: Content) -> some View {
+    onEval(scheme)
+    return content
+  }
+}
+
+func testTahoeChromeAndLayoutPolish() {
+  // 1. Custom Button child views & ButtonStyle render full child hierarchy
+  var tapped = false
+  let btnView = VStack(spacing: 8) {
+    Button(action: { tapped = true }) {
+      HStack(spacing: 6) {
+        Image(systemName: "plus")
+        Text("New Session")
+      }
+    }
+    .buttonStyle(_TahoePillButtonStyle())
+    Spacer()
+    HStack {
+      Button(action: {}) {
+        Image(systemName: "gearshape")
+          .frame(width: 40, height: 40)
+      }
+      .accessibilityLabel("Preferences")
+      Spacer()
+    }
+  }
+  .frame(width: 300, height: 600)
+  .glassEffect(.regular, in: Capsule())
+
+  let hc = UIHostingController(rootView: btnView)
+  hc.view.frame = CGRect(x: 0, y: 0, width: 300, height: 600)
+  hc.viewWillLayoutSubviews()
+  let subs = hc.view.subviews.compactMap { $0 as? UIView }
+  check(subs.count >= 5, "Tahoe: Button child views + ButtonStyle + glassEffect materialized (\(subs.count))")
+  var hasGearAtBottom = false
+  var hasCompactIcon = false
+  var hasLabel = false
+  for v in subs {
+    let f = v.frame
+    if f.size.width == 40 && f.size.height == 40 && f.origin.y >= 540 {
+      hasGearAtBottom = true
+    }
+    if String(describing: type(of: v)).contains("UIImageView") && f.size.width <= 24 && f.size.height <= 24 {
+      hasCompactIcon = true
+    }
+    if String(describing: type(of: v)).contains("UILabel") {
+      hasLabel = true
+    }
+  }
+  check(hasGearAtBottom, "Tahoe: HStack{Button; Spacer()} inside VStack pins gear button to bottom")
+  check(hasCompactIcon, "Tahoe: Non-resizable SF Symbol renders at natural compact size inside 40x40 hit target")
+  check(hasLabel, "Tahoe: Custom Button child label rendered as UILabel")
+  _ = tapped
+
+  // 2. _InsetViewModifier (safeAreaInset) top bar layout splits top bar (56pt) and base pane below
+  let topBar = HStack(spacing: 8) {
+    ZStack(alignment: .leading) {
+      Text("Session Title").padding(.horizontal, 16)
+    }
+    .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+    .background(Material.ultraThin, in: Capsule())
+    Image(systemName: "ellipsis")
+      .frame(width: 40, height: 40)
+      .background(Material.ultraThin, in: Circle())
+  }
+  .padding(.horizontal, 8)
+  .padding(.top, 8)
+  .padding(.bottom, 8)
+
+  let insetView = ModifiedContent(
+    content: Color.black,
+    modifier: _InsetViewModifier(
+      content: topBar,
+      edge: .top,
+      regions: .container,
+      spacing: 0,
+      alignmentKey: HorizontalAlignment.center.key
+    )
+  )
+  let insetHC = UIHostingController(rootView: insetView)
+  insetHC.view.frame = CGRect(x: 0, y: 0, width: 820, height: 620)
+  insetHC.viewWillLayoutSubviews()
+  let insetSubs = insetHC.view.subviews.compactMap { $0 as? UIView }
+  let hasBaseBelow56 = insetSubs.contains { $0.frame.origin.y >= 55 && $0.frame.size.height <= 566 && $0.frame.size.width >= 818 }
+  let hasTopTitle = insetSubs.contains { v in
+    String(describing: type(of: v)).contains("UILabel") && v.frame.origin.y >= 0 && v.frame.origin.y < 56
+  }
+  let hasTopEllipsis = insetSubs.contains { v in
+    String(describing: type(of: v)).contains("UIImageView") && v.frame.origin.x > 750 && v.frame.origin.y < 56
+  }
+  check(hasBaseBelow56 && hasTopTitle && hasTopEllipsis,
+        "Tahoe: _InsetViewModifier places top bar (56pt) above base content with capsule title and ellipsis")
+
+  // 3. PreferenceKey + Anchor<CGRect> resolution and custom ViewModifier @Environment injection
+  var resolvedRect: CGRect = .zero
+  var modScheme: ColorScheme = .light
+  let prefView = ModifiedContent(
+    content: Text("Anchored")
+      .frame(width: 120, height: 32)
+      .modifier(_AnchorWritingModifier<CGRect, _TahoeBoundsPrefKey>(
+        anchor: .bounds,
+        transform: { $0 }
+      ))
+      .modifier(_TahoeEnvMod { modScheme = $0 }),
+    modifier: _OverlayModifier(
+      overlay: _DelayedPreferenceView<_TahoeBoundsPrefKey, AnyView> { prefVal in
+        AnyView(_PreferenceReadingView(value: prefVal) { anchor in
+          GeometryReader { proxy in
+            let _ = { if let a = anchor { resolvedRect = proxy[a] } }()
+            Color.clear
+          }
+        })
+      },
+      alignment: .center
+    )
+  )
+  .environment(\.colorScheme, .dark)
+  let prefHC = UIHostingController(rootView: prefView)
+  prefHC.view.frame = CGRect(x: 0, y: 0, width: 200, height: 100)
+  prefHC.viewWillLayoutSubviews()
+  check(resolvedRect.size.width >= 119 && resolvedRect.size.height >= 31,
+        "Tahoe: Anchor<CGRect> preference resolves live layout bounds (\(resolvedRect))")
+  check(modScheme == .dark, "Tahoe: Custom ViewModifier receives injected @Environment(\\.colorScheme)")
+
+  // 4. UIViewRepresentable updateUIView called immediately on initial mount
+  let initTracker = RepTracker()
+  let initHC = UIHostingController(rootView: TestUIRep(tracker: initTracker, value: 99))
+  _ = initHC.view
+  check(initTracker.made == 1 && initTracker.updated >= 1,
+        "Tahoe: UIViewRepresentable invokes updateUIView on initial mount (made=\(initTracker.made), upd=\(initTracker.updated))")
+
+  // 5. @frozen ScrollViewReader evaluates cleanly inside GeometryReader
+  let svrView = GeometryReader { _ in
+    ScrollViewReader { _ in
+      Text("ChipItem")
+    }
+  }
+  let svrHC = UIHostingController(rootView: svrView)
+  svrHC.view.frame = CGRect(x: 0, y: 0, width: 400, height: 40)
+  svrHC.viewWillLayoutSubviews()
+  let hasChipLbl = svrHC.view.subviews.contains { String(describing: type(of: $0)).contains("UILabel") }
+  check(hasChipLbl, "Tahoe: @frozen ScrollViewReader evaluates content inside GeometryReader")
+}
+
 @main
 struct SwiftUIRealTestMain {
   static func main() {
@@ -1085,6 +1248,7 @@ struct SwiftUIRealTestMain {
     testUIKitCatalystHosting()
     testConcurrentStateSafety()
     testSwiftUIABIReflectionAndLifecycleEdges()
+    testTahoeChromeAndLayoutPolish()
     print("t_swiftui_real: \(gPassed) passed, \(gFailed) failed")
     if gFailed > 0 {
       exit(1)

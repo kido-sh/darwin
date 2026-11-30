@@ -1068,6 +1068,7 @@ CFArrayRef CTFontCollectionCreateMatchingFontDescriptors(CTFontCollectionRef col
             hb_variation_t vars[kKctMaxVarAxes];
             unsigned int nvars = 0u;
             BOOL hasExplicitWeight = NO;
+            BOOL hasExplicitOpsz = NO;
             if (_variations.count > 0u) {
                 for (id k in _variations) {
                     if (nvars >= kKctMaxVarAxes) break;
@@ -1081,14 +1082,37 @@ CFArrayRef CTFontCollectionCreateMatchingFontDescriptors(CTFontCollectionRef col
                         val = kct_clamp_weight(val, (float)kKctDefWeight);
                         hasExplicitWeight = YES;
                         _weightBucket = (uint32_t)llround(val);
+                    } else if (tag == HB_TAG('o', 'p', 's', 'z')) {
+                        hasExplicitOpsz = YES;
                     }
                     vars[nvars].tag = tag;
                     vars[nvars].value = val;
                     nvars++;
                 }
             }
-            if (!hasExplicitWeight && isfinite(weight) && weight > 0.0f &&
-                fabs(clampedW - (float)kKctDefWeight) > 1.0f && nvars < kKctMaxVarAxes) {
+            if (hb_ot_var_has_data(_hbFace)) {
+                hb_ot_var_axis_info_t wghtInfo;
+                if (!hasExplicitWeight && nvars < kKctMaxVarAxes &&
+                    hb_ot_var_find_axis_info(_hbFace, HB_TAG('w', 'g', 'h', 't'), &wghtInfo)) {
+                    float wVal = clampedW;
+                    if (wVal < wghtInfo.min_value) wVal = wghtInfo.min_value;
+                    if (wVal > wghtInfo.max_value) wVal = wghtInfo.max_value;
+                    vars[nvars].tag = HB_TAG('w', 'g', 'h', 't');
+                    vars[nvars].value = wVal;
+                    nvars++;
+                }
+                hb_ot_var_axis_info_t opszInfo;
+                if (!hasExplicitOpsz && nvars < kKctMaxVarAxes &&
+                    hb_ot_var_find_axis_info(_hbFace, HB_TAG('o', 'p', 's', 'z'), &opszInfo)) {
+                    float oVal = (float)_size;
+                    if (oVal < opszInfo.min_value) oVal = opszInfo.min_value;
+                    if (oVal > opszInfo.max_value) oVal = opszInfo.max_value;
+                    vars[nvars].tag = HB_TAG('o', 'p', 's', 'z');
+                    vars[nvars].value = oVal;
+                    nvars++;
+                }
+            } else if (!hasExplicitWeight && isfinite(weight) && weight > 0.0f &&
+                       fabs(clampedW - (float)kKctDefWeight) > 1.0f && nvars < kKctMaxVarAxes) {
                 vars[nvars].tag = HB_TAG('w', 'g', 'h', 't');
                 vars[nvars].value = clampedW;
                 nvars++;

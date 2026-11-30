@@ -319,10 +319,60 @@ int main(void)
         assert([staleResp[@"result"][@"isError"] boolValue]);
         assert([staleResp[@"result"][@"structuredContent"][@"status"] intValue] == SUISEI_ERR_STALE_TARGET);
 
+        /* 4b. Tahoe full-content window + zero-copy child subsurface + Mio key injection! */
+        uint32_t focusedBeforeSub = comp.focusedWindowID;
+        assert(focusedBeforeSub == mwB.globalID);
+        uint32_t subSurf = [cliB createSurface];
+        assert(subSurf != 0u);
+        yz_win_config_t subCfg;
+        memset(&subCfg, 0, sizeof(subCfg));
+        subCfg.role = YZ_WIN_NORMAL;
+        subCfg.style_mask = YZ_STYLE_BORDERLESS;
+        subCfg.flags = YZ_WIN_FLAG_NO_SHADOW | YZ_WIN_FLAG_SUBSURFACE;
+        subCfg.parent_win_id = winB;
+        subCfg.surface_id = subSurf;
+        subCfg.logical_bounds = (yz_rect_t){ 300, 0, 820, 620 };
+        subCfg.scale_120 = YZ_SCALE_2X;
+        uint32_t subWin = [cliB createWindowWithConfig:subCfg];
+        assert(subWin != 0u);
+        pumpAll(comp, cliA, cliB, 6);
+
+        assert([comp windowsOrdered].count == 2u); /* Subsurface NOT in top-level windowsOrdered */
+        assert([comp subsurfacesForParent:mwB].count == 1u);
+        assert(comp.focusedWindowID == focusedBeforeSub); /* Subsurface NEVER steals focus! */
+        BOOL hitSubTitle = NO;
+        MinatoWindow *hitParent = [comp hitTestX:(mwB.logicalBounds.x + 320)
+                                               y:(mwB.logicalBounds.y + 40)
+                                   outInTitlebar:&hitSubTitle];
+        assert(hitParent == mwB); /* Subsurface is hit-transparent! */
+
+        __block uint16_t rxKeyCode = 0u;
+        __block int rxKeyDowns = 0;
+        cliA.onInputEvent = ^(yz_input_ev_t ev) {
+            if (ev.type == KMTL_IN_EV_KEY_DOWN) {
+                rxKeyCode = ev.code;
+                rxKeyDowns++;
+            }
+        };
+        NSDictionary *keyResp = callMCP(mio, @{
+            @"jsonrpc": @"2.0", @"id": @9, @"method": @"tools/call",
+            @"params": @{
+                @"name": @"desktop_act",
+                @"arguments": @{@"tag": winATag, @"action": @"key", @"code": @51, @"flags": @0}
+            }
+        });
+        assert(![keyResp[@"result"][@"isError"] boolValue]);
+        pumpAll(comp, cliA, cliB, 6);
+        assert(rxKeyDowns == 1 && rxKeyCode == 51u);
+
         /* 5. Disconnect Client A -> compositor cleans up window cleanly. */
         [cliA disconnect];
         pumpAll(comp, nil, cliB, 6);
         assert([comp windowsOrdered].count == 1u);
+
+        /* Closing parent window B cascades and destroys its child subsurface! */
+        assert([comp closeWindowID:mwB.globalID]);
+        assert([comp subsurfacesOrdered].count == 0u);
 
         printf("MinatoMioTest: PASS (scale_120=%u drag=(140,125)->(100,90) winA=%s btnB=%s counter=%d rev=%llu->%llu stale=OK)\n",
                comp.scale120, winATag.UTF8String, boostTag.UTF8String, counterVal,

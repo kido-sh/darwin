@@ -1285,6 +1285,253 @@ static void testAssetsCarConstraintsAndTextFieldEdges(void)
     }
 }
 
+@interface KidoSubsurfaceMockClient : NSObject
+@property (nonatomic) uint32_t nextID;
+@property (nonatomic) NSUInteger createWinCount;
+@property (nonatomic) NSUInteger updateWinCount;
+@property (nonatomic) NSUInteger destroyWinCount;
+@property (nonatomic) NSUInteger attachCount;
+@property (nonatomic) NSUInteger commitCount;
+@property (nonatomic) uint32_t lastSubWinID;
+@property (nonatomic) uint32_t lastSubSurfID;
+@property (nonatomic) yz_win_config_t lastSubCfg;
+@property (nonatomic) uint32_t lastMainAttachedSurf;
+@property (nonatomic) uint32_t lastSubAttachedSurf;
+@end
+
+@implementation KidoSubsurfaceMockClient
+- (instancetype)init
+{
+    self = [super init];
+    if (self) _nextID = 10u;
+    return self;
+}
+- (uint32_t)createSurface { return _nextID++; }
+- (BOOL)destroySurface:(uint32_t)sid { (void)sid; return YES; }
+- (uint32_t)createWindowWithConfig:(yz_win_config_t)cfg
+{
+    uint32_t wid = _nextID++;
+    _createWinCount++;
+    if (cfg.flags & YZ_WIN_FLAG_SUBSURFACE) {
+        _lastSubWinID = wid;
+        _lastSubSurfID = cfg.surface_id;
+        _lastSubCfg = cfg;
+    }
+    return wid;
+}
+- (BOOL)updateWindowConfig:(yz_win_config_t)cfg forWindow:(uint32_t)wid
+{
+    _updateWinCount++;
+    if (wid == _lastSubWinID && (cfg.flags & YZ_WIN_FLAG_SUBSURFACE))
+        _lastSubCfg = cfg;
+    return YES;
+}
+- (BOOL)destroyWindow:(uint32_t)wid
+{
+    (void)wid;
+    _destroyWinCount++;
+    return YES;
+}
+- (BOOL)attachSurface:(uint32_t)surfID
+                token:(const uint8_t [YZ_TOKEN_LEN])token
+                width:(uint32_t)width
+               height:(uint32_t)height
+          pixelFormat:(uint32_t)pixelFormat
+          bytesPerRow:(uint32_t)bytesPerRow
+             scale120:(uint32_t)scale120
+         acquireEvent:(uint64_t)acquireEventID
+         acquireValue:(uint64_t)acquireValue
+         releaseEvent:(uint64_t)releaseEventID
+         releaseValue:(uint64_t)releaseValue
+{
+    (void)token; (void)width; (void)height; (void)pixelFormat; (void)bytesPerRow;
+    (void)scale120; (void)acquireEventID; (void)acquireValue; (void)releaseEventID; (void)releaseValue;
+    _attachCount++;
+    if (surfID == _lastSubSurfID && _lastSubSurfID != 0u)
+        _lastSubAttachedSurf = surfID;
+    else
+        _lastMainAttachedSurf = surfID;
+    return YES;
+}
+- (BOOL)commitSurface:(uint32_t)surfID
+{
+    (void)surfID;
+    _commitCount++;
+    return YES;
+}
+@end
+
+@interface KidoConsumingKeyView : UIView <UITextInput>
+@property (nonatomic) NSInteger lastHIDCode;
+@property (nonatomic, copy) NSString *lastChars;
+@property (nonatomic, copy) NSString *lastIgnChars;
+@property (nonatomic) UIKeyModifierFlags lastMods;
+@property (nonatomic) NSInteger pressesCount;
+@property (nonatomic) NSInteger deleteBackwardCount;
+@property (nonatomic) NSInteger insertTextCount;
+@property (nonatomic) BOOL consumePresses;
+@end
+
+@implementation KidoConsumingKeyView
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (void)dealloc
+{
+    KUI_RELEASE(_lastChars);
+    KUI_RELEASE(_lastIgnChars);
+    KUI_SUPER_DEALLOC();
+}
+- (void)pressesBegan:(NSSet *)presses withEvent:(UIEvent *)event
+{
+    _pressesCount++;
+    UIPress *p = [presses anyObject];
+    if (p && p.key) {
+        _lastHIDCode = p.key.keyCode;
+        self.lastChars = p.key.characters;
+        self.lastIgnChars = p.key.charactersIgnoringModifiers;
+        _lastMods = p.key.modifierFlags;
+    }
+    if (!_consumePresses)
+        [super pressesBegan:presses withEvent:event];
+}
+- (BOOL)hasText { return YES; }
+- (void)insertText:(NSString *)text { (void)text; _insertTextCount++; }
+- (void)deleteBackward { _deleteBackwardCount++; }
+- (NSString *)textInRange:(UITextRange *)range { (void)range; return @""; }
+- (void)replaceRange:(UITextRange *)range withText:(NSString *)text { (void)range; (void)text; }
+- (UITextRange *)selectedTextRange { return nil; }
+- (void)setSelectedTextRange:(UITextRange *)r { (void)r; }
+- (UITextRange *)markedTextRange { return nil; }
+- (NSDictionary *)markedTextStyle { return nil; }
+- (void)setMarkedTextStyle:(NSDictionary *)s { (void)s; }
+- (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange { (void)markedText; (void)selectedRange; }
+- (void)unmarkText {}
+- (UITextPosition *)beginningOfDocument { return nil; }
+- (UITextPosition *)endOfDocument { return nil; }
+- (UITextRange *)textRangeFromPosition:(UITextPosition *)fromPosition toPosition:(UITextPosition *)toPosition { (void)fromPosition; (void)toPosition; return nil; }
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position offset:(NSInteger)offset { (void)position; (void)offset; return nil; }
+- (NSComparisonResult)comparePosition:(UITextPosition *)position toPosition:(UITextPosition *)other { (void)position; (void)other; return NSOrderedSame; }
+- (NSInteger)offsetFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)toPosition { (void)from; (void)toPosition; return 0; }
+- (CGRect)firstRectForRange:(UITextRange *)range { (void)range; return KUI_RECT_ZERO; }
+- (CGRect)caretRectForPosition:(UITextPosition *)position { (void)position; return KUI_RECT_ZERO; }
+@end
+
+static void testTahoeChromeSubsurfaceAndHIDKeys(void)
+{
+    @autoreleasepool {
+        /* 1. Complete Apple kVK_* -> USB HID Usage Page 0x07 (UIKeyboardHIDUsage) mapping */
+        CHECK(kui_hid_usage_for_vk(51) == 0x2A, "HID: kVK_Delete (51) -> Backspace 0x2A");
+        CHECK(kui_hid_usage_for_vk(36) == 0x28, "HID: kVK_Return (36) -> Return 0x28");
+        CHECK(kui_hid_usage_for_vk(53) == 0x29, "HID: kVK_Escape (53) -> Escape 0x29");
+        CHECK(kui_hid_usage_for_vk(48) == 0x2B, "HID: kVK_Tab (48) -> Tab 0x2B");
+        CHECK(kui_hid_usage_for_vk(49) == 0x2C, "HID: kVK_Space (49) -> Space 0x2C");
+        CHECK(kui_hid_usage_for_vk(117) == 0x4C, "HID: kVK_ForwardDelete (117) -> 0x4C");
+        CHECK(kui_hid_usage_for_vk(123) == 0x50, "HID: kVK_LeftArrow (123) -> 0x50");
+        CHECK(kui_hid_usage_for_vk(124) == 0x4F, "HID: kVK_RightArrow (124) -> 0x4F");
+        CHECK(kui_hid_usage_for_vk(125) == 0x51, "HID: kVK_DownArrow (125) -> 0x51");
+        CHECK(kui_hid_usage_for_vk(126) == 0x52, "HID: kVK_UpArrow (126) -> 0x52");
+        CHECK(kui_hid_usage_for_vk(0) == 0x04 && kui_hid_usage_for_vk(11) == 0x05 &&
+              kui_hid_usage_for_vk(8) == 0x06 && kui_hid_usage_for_vk(6) == 0x1D,
+              "HID: kVK ANSI letters A/B/C/Z -> 0x04/0x05/0x06/0x1D");
+        CHECK(kui_hid_usage_for_vk(18) == 0x1E && kui_hid_usage_for_vk(29) == 0x27,
+              "HID: kVK ANSI digits 1/0 -> 0x1E/0x27");
+        CHECK(kui_hid_usage_for_vk(55) == 0xE3 && kui_hid_usage_for_vk(59) == 0xE0,
+              "HID: kVK modifiers LeftCmd/LeftCtrl -> 0xE3/0xE0");
+
+        /* 2. Custom pressesBegan: consumer receives exact USB HID 0x2A and does NOT double-fire UITextInput */
+        UIWindow *win = KUI_AUTORELEASE([[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 1120, 620)]);
+        KidoConsumingKeyView *kv = KUI_AUTORELEASE([[KidoConsumingKeyView alloc] initWithFrame:CGRectMake(300, 0, 820, 620)]);
+        kv.consumePresses = YES;
+        [win addSubview:kv];
+        [kv becomeFirstResponder];
+
+        yz_input_ev_t evBs;
+        memset(&evBs, 0, sizeof(evBs));
+        evBs.type = KMTL_IN_EV_KEY_DOWN;
+        evBs.code = 51u; /* kVK_Delete (Backspace) */
+        [win kidoHandleYozoraInputEvent:evBs];
+        CHECK(kv.pressesCount == 1 && kv.lastHIDCode == 0x2A &&
+              [kv.lastChars isEqualToString:UIKeyInputDelete] && kv.deleteBackwardCount == 0,
+              "HID: pressesBegan consumer gets Backspace HID 0x2A with zero deleteBackward double-fire");
+
+        /* Ctrl+C sends HID 0x06, characters=\x03, ignoringMods=c, UIKeyModifierControl */
+        yz_input_ev_t evCtrlC;
+        memset(&evCtrlC, 0, sizeof(evCtrlC));
+        evCtrlC.type = KMTL_IN_EV_KEY_DOWN;
+        evCtrlC.code = 8u; /* kVK_ANSI_C */
+        evCtrlC.flags = KMTL_INPUT_MOD_CTRL;
+        [win kidoHandleYozoraInputEvent:evCtrlC];
+        CHECK(kv.lastHIDCode == 0x06 && [kv.lastChars isEqualToString:@"\x03"] &&
+              [kv.lastIgnChars isEqualToString:@"c"] && (kv.lastMods & UIKeyModifierControl) != 0,
+              "HID: Ctrl+C produces HID 0x06 + ETX \\x03 + ignoringMods 'c'");
+
+        /* Unhandled pressesBegan: (UITextField) still fires UITextInput insertText/deleteBackward once */
+        UITextField *tf = KUI_AUTORELEASE([[UITextField alloc] initWithFrame:CGRectMake(12, 12, 200, 32)]);
+        [win addSubview:tf];
+        [tf becomeFirstResponder];
+        uint16_t seq[4] = { 0u, 11u, 8u, 51u }; /* a, b, c, Backspace */
+        for (int i = 0; i < 4; i++) {
+            yz_input_ev_t kev;
+            memset(&kev, 0, sizeof(kev));
+            kev.type = KMTL_IN_EV_KEY_DOWN;
+            kev.code = seq[i];
+            [win kidoHandleYozoraInputEvent:kev];
+        }
+        CHECK([tf.text isEqualToString:@"ab"],
+              "HID: UITextField typing a,b,c + Backspace(51) yields 'ab' without double-firing");
+
+        /* 3. CALayer convertRect:toLayer: across nested view hierarchy */
+        UIView *splitPane = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(300, 0, 820, 620)]);
+        MockTokenSurfaceView *subPane = KUI_AUTORELEASE([[MockTokenSurfaceView alloc] initWithFrame:CGRectMake(0, 48, 820, 572)]);
+        ((MockTokenSurfaceLayer *)subPane.layer).mockGen = 1ULL;
+        [splitPane addSubview:subPane];
+        [win addSubview:splitPane];
+        CGRect conv = [subPane.layer convertRect:subPane.layer.bounds toLayer:win.layer];
+        CHECK(fabs(conv.origin.x - 300.0) < 0.5 && fabs(conv.origin.y - 48.0) < 0.5 &&
+              fabs(conv.size.width - 820.0) < 0.5 && fabs(conv.size.height - 572.0) < 0.5,
+              "CALayer convertRect:toLayer: resolves exact nested pane rect (300,48,820,572)");
+
+        /* 4. SF Symbol vector generation produces non-empty 32x32 @2x icons */
+        NSArray *syms = @[@"sidebar.left", @"plus", @"xmark", @"gearshape", @"ellipsis"];
+        BOOL allSymsNonEmpty = YES;
+        for (NSString *sym in syms) {
+            UIImage *im = [UIImage systemImageNamed:sym];
+            uint8_t *px = NULL;
+            uint32_t w = 0, h = 0;
+            BOOL ok = im && [im kidoCopyRGBA8Pixels:&px width:&w height:&h];
+            uint64_t nonZero = 0;
+            if (ok && px) {
+                for (size_t i = 0; i < (size_t)w * (size_t)h; i++) {
+                    if (px[i * 4u + 3u] > 16u) nonZero++;
+                }
+                free(px);
+            }
+            if (!ok || w != 32u || h != 32u || nonZero < 20u)
+                allSymsNonEmpty = NO;
+        }
+        CHECK(allSymsNonEmpty, "SF Symbols sidebar.left/plus/xmark/gearshape/ellipsis render crisp 32x32 @2x pixels");
+
+        /* 5. UIButton layoutSubviews sizes titleLabel and UIImageView initWithFrame defaults userInteractionEnabled=NO */
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        btn.frame = CGRectMake(12, 68, 276, 44);
+        [btn setTitle:@"New Tab" forState:UIControlStateNormal];
+        [btn layoutIfNeeded];
+        CHECK(fabs(btn.titleLabel.frame.size.width - 276.0) < 0.5 &&
+              fabs(btn.titleLabel.frame.size.height - 44.0) < 0.5,
+              "UIButton layoutSubviews sizes _titleLabel to button bounds");
+
+        UIView *hitHost = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(0, 0, 100, 100)]);
+        UIButton *iconBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        iconBtn.frame = CGRectMake(10, 10, 40, 40);
+        UIImageView *iconIv = KUI_AUTORELEASE([[UIImageView alloc] initWithFrame:CGRectMake(22, 22, 16, 16)]);
+        iconIv.image = [UIImage systemImageNamed:@"sidebar.left"];
+        [hitHost addSubview:iconBtn];
+        [hitHost addSubview:iconIv];
+        UIView *hitRes = [hitHost hitTest:CGPointMake(30, 30) withEvent:nil];
+        CHECK(!iconIv.userInteractionEnabled && hitRes == iconBtn,
+              "UIImageView initWithFrame defaults userInteractionEnabled=NO so clicks hit underlying UIButton");
+    }
+}
+
 int main(void)
 {
     testLayerClassAndHierarchy();
@@ -1294,6 +1541,7 @@ int main(void)
     testSurfaceResponderModifierAndTextEdges();
     testAutoLayoutAndSceneAPIs();
     testAssetsCarConstraintsAndTextFieldEdges();
+    testTahoeChromeSubsurfaceAndHIDKeys();
 #if __has_feature(objc_arc)
     const char *mode = "ARC";
 #else

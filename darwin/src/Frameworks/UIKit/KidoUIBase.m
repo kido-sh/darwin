@@ -128,11 +128,16 @@ static void kui_cg_init(void)
     KUI_SYM(bitmapGetHeight, "CGBitmapContextGetHeight");
     KUI_SYM(bitmapGetBytesPerRow, "CGBitmapContextGetBytesPerRow");
     KUI_SYM(ctxFillRect, "CGContextFillRect");
+    KUI_SYM(ctxClearRect, "CGContextClearRect");
     KUI_SYM(ctxStrokeRect, "CGContextStrokeRect");
     KUI_SYM(ctxClipToRect, "CGContextClipToRect");
     KUI_SYM(ctxSetRGBFill, "CGContextSetRGBFillColor");
     KUI_SYM(ctxSetRGBStroke, "CGContextSetRGBStrokeColor");
     KUI_SYM(ctxSetLineWidth, "CGContextSetLineWidth");
+    KUI_SYM(ctxSetLineCap, "CGContextSetLineCap");
+    KUI_SYM(ctxSetLineJoin, "CGContextSetLineJoin");
+    KUI_SYM(ctxSetAlpha, "CGContextSetAlpha");
+    KUI_SYM(ctxBeginPath, "CGContextBeginPath");
     KUI_SYM(ctxAddPath, "CGContextAddPath");
     KUI_SYM(ctxFillPath, "CGContextFillPath");
     KUI_SYM(ctxEOFillPath, "CGContextEOFillPath");
@@ -144,6 +149,8 @@ static void kui_cg_init(void)
     KUI_SYM(ctxRestoreGState, "CGContextRestoreGState");
     KUI_SYM(ctxScaleCTM, "CGContextScaleCTM");
     KUI_SYM(ctxTranslateCTM, "CGContextTranslateCTM");
+    KUI_SYM(ctxSetTextMatrix, "CGContextSetTextMatrix");
+    KUI_SYM(ctxSetTextPosition, "CGContextSetTextPosition");
     KUI_SYM(pathCreateMutable, "CGPathCreateMutable");
     KUI_SYM(pathCreateMutableCopy, "CGPathCreateMutableCopy");
     KUI_SYM(pathRelease, "CGPathRelease");
@@ -170,6 +177,38 @@ const kido_ui_cg_vtable_t *kui_cg(void)
 {
     pthread_once(&gKuiCGOnce, kui_cg_init);
     return &gKuiCG;
+}
+
+static kido_ui_ct_vtable_t gKuiCT;
+static pthread_once_t gKuiCTOnce = PTHREAD_ONCE_INIT;
+
+static void kui_ct_init(void)
+{
+#ifdef __PUREDARWIN__
+    if (!dlsym(RTLD_DEFAULT, "CTLineCreateWithAttributedString"))
+        (void)dlopen("/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText",
+                     RTLD_LAZY | RTLD_GLOBAL);
+#endif
+#define KUI_CT_SYM(field, name) do { \
+    void *p = dlsym(RTLD_DEFAULT, name); \
+    memcpy(&gKuiCT.field, &p, sizeof(p)); \
+} while (0)
+    KUI_CT_SYM(lineCreateWithAttrStr, "CTLineCreateWithAttributedString");
+    KUI_CT_SYM(lineDraw, "CTLineDraw");
+    KUI_CT_SYM(lineGetTypographicBounds, "CTLineGetTypographicBounds");
+    KUI_CT_SYM(fontCreateWithName, "CTFontCreateWithName");
+#undef KUI_CT_SYM
+    void *pFontAttr = dlsym(RTLD_DEFAULT, "kCTFontAttributeName");
+    if (pFontAttr) gKuiCT.fontAttrName = *(CFStringRef *)pFontAttr;
+    void *pFgAttr = dlsym(RTLD_DEFAULT, "kCTForegroundColorAttributeName");
+    if (pFgAttr) gKuiCT.fgColorAttrName = *(CFStringRef *)pFgAttr;
+    gKuiCT.probed = 1;
+}
+
+const kido_ui_ct_vtable_t *kui_ct(void)
+{
+    pthread_once(&gKuiCTOnce, kui_ct_init);
+    return &gKuiCT;
 }
 
 /* --- Geometry Formatters & Helpers --- */
@@ -1836,28 +1875,257 @@ static pthread_mutex_t gKuiColorLock = PTHREAD_MUTEX_INITIALIZER;
     return [self systemImageNamed:name withConfiguration:nil];
 }
 
+static void kui_sf_add_rrect(const kido_ui_cg_vtable_t *cg, CGMutablePathRef p, CGRect r, CGFloat rad)
+{
+    CGFloat x0 = r.origin.x, y0 = r.origin.y;
+    CGFloat x1 = x0 + r.size.width, y1 = y0 + r.size.height;
+    CGFloat rr = fmin(rad, fmin(r.size.width, r.size.height) * 0.5);
+    if (rr <= 0.1) {
+        cg->pathAddRect(p, NULL, r);
+        return;
+    }
+    cg->pathMoveTo(p, NULL, x0 + rr, y0);
+    cg->pathAddLineTo(p, NULL, x1 - rr, y0);
+    cg->pathAddArc(p, NULL, x1 - rr, y0 + rr, rr, -M_PI_2, 0.0, false);
+    cg->pathAddLineTo(p, NULL, x1, y1 - rr);
+    cg->pathAddArc(p, NULL, x1 - rr, y1 - rr, rr, 0.0, M_PI_2, false);
+    cg->pathAddLineTo(p, NULL, x0 + rr, y1);
+    cg->pathAddArc(p, NULL, x0 + rr, y1 - rr, rr, M_PI_2, M_PI, false);
+    cg->pathAddLineTo(p, NULL, x0, y0 + rr);
+    cg->pathAddArc(p, NULL, x0 + rr, y0 + rr, rr, M_PI, M_PI + M_PI_2, false);
+    cg->pathCloseSubpath(p);
+}
+
+static void kui_draw_sf_symbol_vector(NSString *name, CGContextRef ctx, CGRect rect,
+                                      CGFloat r, CGFloat g, CGFloat b, CGFloat a)
+{
+    const kido_ui_cg_vtable_t *cg = kui_cg();
+    if (!ctx || !name || !cg->pathCreateMutable || !cg->pathRelease ||
+        !cg->ctxAddPath || !cg->ctxStrokePath || !cg->ctxFillPath ||
+        !cg->ctxSetRGBStroke || !cg->ctxSetRGBFill || !cg->ctxSetLineWidth)
+        return;
+
+    CGFloat side = fmin(rect.size.width, rect.size.height);
+    if (!isfinite((double)side) || side < 2.0) return;
+    CGFloat ox = rect.origin.x + (rect.size.width - side) * 0.5;
+    CGFloat oy = rect.origin.y + (rect.size.height - side) * 0.5;
+    CGFloat sc = side / 24.0;
+    CGFloat lw = fmax(1.15, 1.45 * sc);
+
+    if (cg->ctxSaveGState) cg->ctxSaveGState(ctx);
+    if (cg->ctxTranslateCTM) cg->ctxTranslateCTM(ctx, ox, oy);
+    if (cg->ctxScaleCTM) cg->ctxScaleCTM(ctx, sc, sc);
+    cg->ctxSetRGBStroke(ctx, r, g, b, a);
+    cg->ctxSetRGBFill(ctx, r, g, b, a);
+    cg->ctxSetLineWidth(ctx, lw / sc);
+    if (cg->ctxSetLineCap) cg->ctxSetLineCap(ctx, 1 /* kCGLineCapRound */);
+    if (cg->ctxSetLineJoin) cg->ctxSetLineJoin(ctx, 1 /* kCGLineJoinRound */);
+
+    CGMutablePathRef strokeP = cg->pathCreateMutable();
+    CGMutablePathRef fillP = cg->pathCreateMutable();
+
+    if ([name hasPrefix:@"sidebar.left"] || [name hasPrefix:@"sidebar.leading"]) {
+        /* macOS sidebar toggle icon: rounded frame + vertical split + 3 left shelf lines */
+        kui_sf_add_rrect(cg, strokeP, CGRectMake(2.0, 4.0, 20.0, 16.0), 3.0);
+        cg->pathMoveTo(strokeP, NULL, 9.0, 4.0);
+        cg->pathAddLineTo(strokeP, NULL, 9.0, 20.0);
+        cg->pathMoveTo(strokeP, NULL, 4.5, 8.0);
+        cg->pathAddLineTo(strokeP, NULL, 6.8, 8.0);
+        cg->pathMoveTo(strokeP, NULL, 4.5, 11.5);
+        cg->pathAddLineTo(strokeP, NULL, 6.8, 11.5);
+        cg->pathMoveTo(strokeP, NULL, 4.5, 15.0);
+        cg->pathAddLineTo(strokeP, NULL, 6.8, 15.0);
+    } else if ([name isEqualToString:@"plus"] || [name hasPrefix:@"plus."]) {
+        if ([name rangeOfString:@"circle"].location != NSNotFound)
+            cg->pathAddEllipse(strokeP, NULL, CGRectMake(2.5, 2.5, 19.0, 19.0));
+        CGFloat pad = ([name rangeOfString:@"circle"].location != NSNotFound) ? 7.5 : 5.0;
+        cg->pathMoveTo(strokeP, NULL, 12.0, pad);
+        cg->pathAddLineTo(strokeP, NULL, 12.0, 24.0 - pad);
+        cg->pathMoveTo(strokeP, NULL, pad, 12.0);
+        cg->pathAddLineTo(strokeP, NULL, 24.0 - pad, 12.0);
+    } else if ([name isEqualToString:@"minus"] || [name hasPrefix:@"minus."]) {
+        if ([name rangeOfString:@"circle"].location != NSNotFound)
+            cg->pathAddEllipse(strokeP, NULL, CGRectMake(2.5, 2.5, 19.0, 19.0));
+        cg->pathMoveTo(strokeP, NULL, 6.0, 12.0);
+        cg->pathAddLineTo(strokeP, NULL, 18.0, 12.0);
+    } else if ([name isEqualToString:@"xmark"] || [name hasPrefix:@"xmark."]) {
+        BOOL hasCircle = ([name rangeOfString:@"circle"].location != NSNotFound);
+        if (hasCircle)
+            cg->pathAddEllipse(strokeP, NULL, CGRectMake(2.5, 2.5, 19.0, 19.0));
+        CGFloat pad = hasCircle ? 8.2 : 6.2;
+        cg->pathMoveTo(strokeP, NULL, pad, pad);
+        cg->pathAddLineTo(strokeP, NULL, 24.0 - pad, 24.0 - pad);
+        cg->pathMoveTo(strokeP, NULL, 24.0 - pad, pad);
+        cg->pathAddLineTo(strokeP, NULL, pad, 24.0 - pad);
+    } else if ([name hasPrefix:@"gearshape"] || [name isEqualToString:@"gear"]) {
+        /* Crisp 8-tooth macOS settings gear */
+        const int teeth = 8;
+        const double cx = 12.0, cy = 12.0;
+        const double rIn = 6.6, rOut = 9.8;
+        const double step = (2.0 * M_PI) / (double)teeth;
+        for (int i = 0; i < teeth; i++) {
+            double a0 = i * step - step * 0.22;
+            double a1 = i * step + step * 0.22;
+            double a2 = i * step + step * 0.36;
+            double a3 = (i + 1) * step - step * 0.36;
+            CGFloat x0 = (CGFloat)(cx + cos(a0) * rOut);
+            CGFloat y0 = (CGFloat)(cy + sin(a0) * rOut);
+            CGFloat x1 = (CGFloat)(cx + cos(a1) * rOut);
+            CGFloat y1 = (CGFloat)(cy + sin(a1) * rOut);
+            CGFloat x2 = (CGFloat)(cx + cos(a2) * rIn);
+            CGFloat y2 = (CGFloat)(cy + sin(a2) * rIn);
+            CGFloat x3 = (CGFloat)(cx + cos(a3) * rIn);
+            CGFloat y3 = (CGFloat)(cy + sin(a3) * rIn);
+            if (i == 0) cg->pathMoveTo(strokeP, NULL, x0, y0);
+            else cg->pathAddLineTo(strokeP, NULL, x0, y0);
+            cg->pathAddLineTo(strokeP, NULL, x1, y1);
+            cg->pathAddLineTo(strokeP, NULL, x2, y2);
+            cg->pathAddLineTo(strokeP, NULL, x3, y3);
+        }
+        cg->pathCloseSubpath(strokeP);
+        cg->pathAddEllipse(strokeP, NULL, CGRectMake(8.8, 8.8, 6.4, 6.4));
+    } else if ([name hasPrefix:@"ellipsis"]) {
+        if ([name rangeOfString:@"circle"].location != NSNotFound)
+            cg->pathAddEllipse(strokeP, NULL, CGRectMake(2.5, 2.5, 19.0, 19.0));
+        cg->pathAddEllipse(fillP, NULL, CGRectMake(4.8, 10.6, 2.8, 2.8));
+        cg->pathAddEllipse(fillP, NULL, CGRectMake(10.6, 10.6, 2.8, 2.8));
+        cg->pathAddEllipse(fillP, NULL, CGRectMake(16.4, 10.6, 2.8, 2.8));
+    } else if ([name hasPrefix:@"terminal"] || [name rangeOfString:@"terminal"].location != NSNotFound) {
+        kui_sf_add_rrect(cg, strokeP, CGRectMake(2.5, 4.0, 19.0, 16.0), 3.0);
+        cg->pathMoveTo(strokeP, NULL, 6.5, 9.0);
+        cg->pathAddLineTo(strokeP, NULL, 10.0, 12.0);
+        cg->pathAddLineTo(strokeP, NULL, 6.5, 15.0);
+        cg->pathMoveTo(strokeP, NULL, 12.0, 15.0);
+        cg->pathAddLineTo(strokeP, NULL, 16.5, 15.0);
+    } else if ([name hasPrefix:@"chevron.right"]) {
+        cg->pathMoveTo(strokeP, NULL, 9.0, 6.0);
+        cg->pathAddLineTo(strokeP, NULL, 15.5, 12.0);
+        cg->pathAddLineTo(strokeP, NULL, 9.0, 18.0);
+    } else if ([name hasPrefix:@"chevron.left"]) {
+        cg->pathMoveTo(strokeP, NULL, 15.0, 6.0);
+        cg->pathAddLineTo(strokeP, NULL, 8.5, 12.0);
+        cg->pathAddLineTo(strokeP, NULL, 15.0, 18.0);
+    } else if ([name hasPrefix:@"chevron.down"]) {
+        cg->pathMoveTo(strokeP, NULL, 6.0, 9.0);
+        cg->pathAddLineTo(strokeP, NULL, 12.0, 15.5);
+        cg->pathAddLineTo(strokeP, NULL, 18.0, 9.0);
+    } else if ([name hasPrefix:@"chevron.up"]) {
+        cg->pathMoveTo(strokeP, NULL, 6.0, 15.0);
+        cg->pathAddLineTo(strokeP, NULL, 12.0, 8.5);
+        cg->pathAddLineTo(strokeP, NULL, 18.0, 15.0);
+    } else if ([name hasPrefix:@"checkmark"]) {
+        cg->pathMoveTo(strokeP, NULL, 5.0, 12.5);
+        cg->pathAddLineTo(strokeP, NULL, 10.0, 17.5);
+        cg->pathAddLineTo(strokeP, NULL, 19.0, 6.5);
+    } else if ([name hasPrefix:@"magnifyingglass"]) {
+        cg->pathAddEllipse(strokeP, NULL, CGRectMake(4.0, 4.0, 12.0, 12.0));
+        cg->pathMoveTo(strokeP, NULL, 14.4, 14.4);
+        cg->pathAddLineTo(strokeP, NULL, 19.8, 19.8);
+    } else if ([name hasPrefix:@"trash"]) {
+        cg->pathMoveTo(strokeP, NULL, 4.5, 7.0);
+        cg->pathAddLineTo(strokeP, NULL, 19.5, 7.0);
+        cg->pathMoveTo(strokeP, NULL, 9.5, 4.5);
+        cg->pathAddLineTo(strokeP, NULL, 14.5, 4.5);
+        kui_sf_add_rrect(cg, strokeP, CGRectMake(6.5, 7.0, 11.0, 13.0), 2.0);
+    } else if ([name hasPrefix:@"doc"] || [name hasPrefix:@"square.on.square"]) {
+        kui_sf_add_rrect(cg, strokeP, CGRectMake(7.5, 7.5, 11.5, 13.0), 2.0);
+        cg->pathMoveTo(strokeP, NULL, 5.0, 16.5);
+        cg->pathAddLineTo(strokeP, NULL, 5.0, 5.0);
+        cg->pathAddLineTo(strokeP, NULL, 15.5, 5.0);
+    } else if ([name hasPrefix:@"arrow.clockwise"]) {
+        cg->pathAddArc(strokeP, NULL, 12.0, 12.0, 7.5, -M_PI_2, M_PI * 1.15, false);
+        cg->pathMoveTo(strokeP, NULL, 12.0, 4.5);
+        cg->pathAddLineTo(strokeP, NULL, 15.8, 7.0);
+        cg->pathMoveTo(strokeP, NULL, 12.0, 4.5);
+        cg->pathAddLineTo(strokeP, NULL, 15.0, 1.5);
+    } else if ([name hasPrefix:@"rectangle.split.2x1"]) {
+        kui_sf_add_rrect(cg, strokeP, CGRectMake(2.5, 4.5, 19.0, 15.0), 2.5);
+        cg->pathMoveTo(strokeP, NULL, 12.0, 4.5);
+        cg->pathAddLineTo(strokeP, NULL, 12.0, 19.5);
+    } else if ([name hasPrefix:@"rectangle.split.1x2"]) {
+        kui_sf_add_rrect(cg, strokeP, CGRectMake(2.5, 4.5, 19.0, 15.0), 2.5);
+        cg->pathMoveTo(strokeP, NULL, 2.5, 12.0);
+        cg->pathAddLineTo(strokeP, NULL, 21.5, 12.0);
+    } else if ([name hasPrefix:@"slider.horizontal"]) {
+        cg->pathMoveTo(strokeP, NULL, 3.5, 7.0); cg->pathAddLineTo(strokeP, NULL, 20.5, 7.0);
+        cg->pathMoveTo(strokeP, NULL, 3.5, 12.0); cg->pathAddLineTo(strokeP, NULL, 20.5, 12.0);
+        cg->pathMoveTo(strokeP, NULL, 3.5, 17.0); cg->pathAddLineTo(strokeP, NULL, 20.5, 17.0);
+        cg->pathAddEllipse(fillP, NULL, CGRectMake(7.0, 5.2, 3.6, 3.6));
+        cg->pathAddEllipse(fillP, NULL, CGRectMake(14.0, 10.2, 3.6, 3.6));
+        cg->pathAddEllipse(fillP, NULL, CGRectMake(9.0, 15.2, 3.6, 3.6));
+    } else if ([name hasPrefix:@"folder"]) {
+        cg->pathMoveTo(strokeP, NULL, 3.0, 6.5);
+        cg->pathAddLineTo(strokeP, NULL, 9.5, 6.5);
+        cg->pathAddLineTo(strokeP, NULL, 11.5, 8.5);
+        cg->pathAddLineTo(strokeP, NULL, 21.0, 8.5);
+        cg->pathAddLineTo(strokeP, NULL, 21.0, 18.5);
+        cg->pathAddLineTo(strokeP, NULL, 3.0, 18.5);
+        cg->pathCloseSubpath(strokeP);
+    } else if ([name hasPrefix:@"info.circle"]) {
+        cg->pathAddEllipse(strokeP, NULL, CGRectMake(2.5, 2.5, 19.0, 19.0));
+        cg->pathAddEllipse(fillP, NULL, CGRectMake(10.8, 6.8, 2.4, 2.4));
+        cg->pathMoveTo(strokeP, NULL, 12.0, 11.2);
+        cg->pathAddLineTo(strokeP, NULL, 12.0, 17.2);
+    } else {
+        kui_sf_add_rrect(cg, strokeP, CGRectMake(4.0, 4.0, 16.0, 16.0), 3.5);
+    }
+
+    if (cg->pathIsEmpty && !cg->pathIsEmpty(strokeP)) {
+        if (cg->ctxBeginPath) cg->ctxBeginPath(ctx);
+        cg->ctxAddPath(ctx, strokeP);
+        cg->ctxStrokePath(ctx);
+    }
+    if (cg->pathIsEmpty && !cg->pathIsEmpty(fillP)) {
+        if (cg->ctxBeginPath) cg->ctxBeginPath(ctx);
+        cg->ctxAddPath(ctx, fillP);
+        cg->ctxFillPath(ctx);
+    }
+    cg->pathRelease(strokeP);
+    cg->pathRelease(fillP);
+    if (cg->ctxRestoreGState) cg->ctxRestoreGState(ctx);
+}
+
 + (UIImage *)systemImageNamed:(NSString *)name withConfiguration:(id)configuration
 {
     (void)configuration;
     if (name.length == 0u)
         return nil;
-    uint32_t sz = 16u;
+    uint32_t sz = 32u;
     uint8_t *px = (uint8_t *)calloc((size_t)sz * (size_t)sz, 4u);
     if (!px)
         return nil;
-    /* Crisp monochrome template glyph frame so symbol icons are non-empty. */
-    for (uint32_t y = 2u; y < sz - 2u; y++) {
-        for (uint32_t x = 2u; x < sz - 2u; x++) {
-            if (x == 2u || x == sz - 3u || y == 2u || y == sz - 3u) {
-                size_t idx = ((size_t)y * sz + x) * 4u;
-                px[idx + 0] = 255u;
-                px[idx + 1] = 255u;
-                px[idx + 2] = 255u;
-                px[idx + 3] = 255u;
+    CGImageRef cgImg = NULL;
+    const kido_ui_cg_vtable_t *cg = kui_cg();
+    if (cg->createDeviceRGB && cg->createBitmapCtx && cg->releaseContext && cg->releaseColorSpace) {
+        CGColorSpaceRef cs = cg->createDeviceRGB();
+        uint32_t binfo = 1u; /* kCGImageAlphaPremultipliedLast (RGBA) */
+        CGContextRef ctx = cs ? cg->createBitmapCtx(px, sz, sz, 8u, (size_t)sz * 4u, cs, binfo) : NULL;
+        if (cs) cg->releaseColorSpace(cs);
+        if (ctx) {
+            if (cg->ctxTranslateCTM && cg->ctxScaleCTM) {
+                cg->ctxTranslateCTM(ctx, 0.0, (CGFloat)sz);
+                cg->ctxScaleCTM(ctx, 1.0, -1.0);
+            }
+            kui_draw_sf_symbol_vector(name, ctx, CGRectMake(0.0, 0.0, (CGFloat)sz, (CGFloat)sz),
+                                      1.0, 1.0, 1.0, 1.0);
+            if (cg->bitmapCreateImage)
+                cgImg = cg->bitmapCreateImage(ctx);
+            cg->releaseContext(ctx);
+        }
+    } else {
+        /* Fallback when CoreGraphics is absent (headless host tests). */
+        for (uint32_t y = 4u; y < sz - 4u; y++) {
+            for (uint32_t x = 4u; x < sz - 4u; x++) {
+                if (x == 4u || x == sz - 5u || y == 4u || y == sz - 5u) {
+                    size_t idx = ((size_t)y * sz + x) * 4u;
+                    px[idx + 0] = 255u; px[idx + 1] = 255u; px[idx + 2] = 255u; px[idx + 3] = 255u;
+                }
             }
         }
     }
-    UIImage *img = KUI_AUTORELEASE([[self alloc] initWithKidoRGBA8Bytes:px width:sz height:sz scale:2.0 cgImage:NULL]);
+    UIImage *img = KUI_AUTORELEASE([[self alloc] initWithKidoRGBA8Bytes:px width:sz height:sz scale:2.0 cgImage:cgImg]);
+    if (cgImg && cg->imageRelease)
+        cg->imageRelease(cgImg);
     free(px);
     if (img)
         img->_symbolName = KUI_COPY(name);
@@ -1922,12 +2190,35 @@ static pthread_mutex_t gKuiColorLock = PTHREAD_MUTEX_INITIALIZER;
     return res;
 }
 
+- (void)kidoDrawInRect:(CGRect)rect withTintColor:(UIColor *)tint inContext:(CGContextRef)ctx
+{
+    if (!ctx || rect.size.width <= 0.0 || rect.size.height <= 0.0)
+        return;
+    if (_symbolName.length > 0u) {
+        CGFloat r = 0.85, g = 0.86, b = 0.90, a = 1.0;
+        if (tint)
+            [tint getRed:&r green:&g blue:&b alpha:&a];
+        kui_draw_sf_symbol_vector(_symbolName, ctx, rect, r, g, b, a);
+        return;
+    }
+    const kido_ui_cg_vtable_t *cg = kui_cg();
+    if (_cgImage && cg->ctxDrawImage) {
+        if (cg->ctxSaveGState) cg->ctxSaveGState(ctx);
+        if (cg->ctxTranslateCTM && cg->ctxScaleCTM) {
+            cg->ctxTranslateCTM(ctx, rect.origin.x, rect.origin.y + rect.size.height);
+            cg->ctxScaleCTM(ctx, 1.0, -1.0);
+            cg->ctxDrawImage(ctx, CGRectMake(0.0, 0.0, rect.size.width, rect.size.height), _cgImage);
+        } else {
+            cg->ctxDrawImage(ctx, rect, _cgImage);
+        }
+        if (cg->ctxRestoreGState) cg->ctxRestoreGState(ctx);
+    }
+}
+
 - (void)drawInRect:(CGRect)rect
 {
     CGContextRef ctx = UIGraphicsGetCurrentContext();
-    const kido_ui_cg_vtable_t *cg = kui_cg();
-    if (ctx && _cgImage && cg->ctxDrawImage)
-        cg->ctxDrawImage(ctx, rect, _cgImage);
+    [self kidoDrawInRect:rect withTintColor:nil inContext:ctx];
 }
 
 - (void)drawAtPoint:(CGPoint)point

@@ -702,6 +702,7 @@ public struct ScrollViewProxy {
 public struct ScrollViewReader<Content: View>: View {
   public var content: (ScrollViewProxy) -> Content
 
+  @inlinable
   public init(@ViewBuilder content: @escaping (ScrollViewProxy) -> Content) {
     self.content = content
   }
@@ -732,7 +733,7 @@ public struct GeometryProxy {
   }
 
   public subscript<T>(anchor: Anchor<T>) -> T {
-    return anchor._resolvedValue
+    return anchor._resolve(relativeTo: _globalOrigin)
   }
 }
 
