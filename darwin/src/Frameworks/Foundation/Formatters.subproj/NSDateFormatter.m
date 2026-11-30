@@ -7,6 +7,7 @@
  */
 
 #import <Foundation/NSDateFormatter.h>
+#import <Foundation/NSCalendar.h>
 #import <Foundation/NSDate.h>
 #import <Foundation/NSString.h>
 #import <Foundation/NSLocale.h>
@@ -19,13 +20,23 @@
 // formatting goes through CFDateFormatter and ICU, as Apple's does
 // strftime is only the fallback when ICU cannot make a formatter
 
-@implementation NSDateFormatter
+@interface NSCalendar (KidoDateFormatterCalendarID)
+- (NSString *)calendarIdentifier;
+@end
+
+@implementation NSDateFormatter {
+    NSCalendar *_calendar;
+    BOOL _lenient;
+    BOOL _doesRelativeDateFormatting;
+    NSInteger _formattingContext;
+}
 
 - (void)dealloc {
     [self _invalidate];
     [_dateFormat release];
     [_locale release];
     [_timeZone release];
+    [_calendar release];
     [super dealloc];
 }
 
@@ -56,6 +67,12 @@
             CFDateFormatterSetProperty((CFDateFormatterRef)_cfFormatter, kCFDateFormatterTimeZone, cfTz);
             if (_timeZone == nil) {
                 CFRelease(cfTz);
+            }
+        }
+        if (_calendar != nil) {
+            NSString *calID = [_calendar calendarIdentifier];
+            if (calID != nil) {
+                CFDateFormatterSetProperty((CFDateFormatterRef)_cfFormatter, kCFDateFormatterCalendarName, (CFStringRef)calID);
             }
         }
         if (_dateFormat != nil) {
@@ -131,6 +148,44 @@
     timeZone = [timeZone copy];
     [_timeZone release];
     _timeZone = timeZone;
+    [self _invalidate];
+}
+
+- (NSCalendar *)calendar {
+    return _calendar != nil ? _calendar : [NSCalendar currentCalendar];
+}
+
+- (void)setCalendar:(NSCalendar *)calendar {
+    calendar = [calendar copy];
+    [_calendar release];
+    _calendar = calendar;
+    [self _invalidate];
+}
+
+- (BOOL)isLenient {
+    return _lenient;
+}
+
+- (void)setLenient:(BOOL)lenient {
+    _lenient = lenient;
+    [self _invalidate];
+}
+
+- (BOOL)doesRelativeDateFormatting {
+    return _doesRelativeDateFormatting;
+}
+
+- (void)setDoesRelativeDateFormatting:(BOOL)flag {
+    _doesRelativeDateFormatting = flag;
+    [self _invalidate];
+}
+
+- (NSInteger)formattingContext {
+    return _formattingContext;
+}
+
+- (void)setFormattingContext:(NSInteger)context {
+    _formattingContext = context;
     [self _invalidate];
 }
 

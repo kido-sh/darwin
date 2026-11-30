@@ -99,6 +99,17 @@ static CFStringRef _applicationIDForDomain(NSString *domainName) {
     return [value isKindOfClass:[NSArray class]] ? value : nil;
 }
 
+- (NSArray *)stringArrayForKey:(NSString *)key {
+    NSArray *arr = [self arrayForKey:key];
+    if (arr == nil)
+        return nil;
+    for (id item in arr) {
+        if (![item isKindOfClass:[NSString class]])
+            return nil;
+    }
+    return arr;
+}
+
 - (NSDictionary *)dictionaryForKey:(NSString *)key {
     id value = [self objectForKey:key];
     return [value isKindOfClass:[NSDictionary class]] ? value : nil;

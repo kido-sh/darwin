@@ -46,15 +46,33 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
 }
 
 - (nullable NSString *)absoluteString {
-    return (NSString *)CFURLGetString((CFURLRef)self);
+    CFURLRef absURL = CFURLCopyAbsoluteURL((CFURLRef)self);
+    if (absURL == NULL) {
+        return (NSString *)CFURLGetString((CFURLRef)self);
+    }
+    CFStringRef s = CFURLGetString(absURL);
+    NSString *res = s != NULL ? [[(NSString *)s copy] autorelease] : nil;
+    CFRelease(absURL);
+    return res;
 }
 
 - (nullable NSString *)path {
-    return [(NSString *)CFURLCopyFileSystemPath((CFURLRef)self, kCFURLPOSIXPathStyle) autorelease];
+    CFURLRef absURL = CFURLCopyAbsoluteURL((CFURLRef)self);
+    CFURLRef target = absURL != NULL ? absURL : (CFURLRef)self;
+    NSString *res = [(NSString *)CFURLCopyFileSystemPath(target, kCFURLPOSIXPathStyle) autorelease];
+    if (absURL != NULL) {
+        CFRelease(absURL);
+    }
+    return res;
 }
 
 - (BOOL)isFileURL {
-    CFStringRef scheme = CFURLCopyScheme((CFURLRef)self);
+    CFURLRef absURL = CFURLCopyAbsoluteURL((CFURLRef)self);
+    CFURLRef target = absURL != NULL ? absURL : (CFURLRef)self;
+    CFStringRef scheme = CFURLCopyScheme(target);
+    if (absURL != NULL) {
+        CFRelease(absURL);
+    }
     if (scheme == NULL) {
         return NO;
     }
@@ -241,6 +259,15 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
     SInt32 port = CFURLGetPortNumber((CFURLRef)self);
 
     return (port < 0) ? nil : [NSNumber numberWithInt:(int)port];
+}
+
+- (BOOL)setResourceValue:(id)value forKey:(NSString *)key error:(NSError **)error {
+    (void)value;
+    (void)key;
+    if (error != NULL) {
+        *error = nil;
+    }
+    return YES;
 }
 
 

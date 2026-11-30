@@ -707,6 +707,10 @@ BOOL pd_write_plist(CFPropertyListRef plist, NSString *path,
     return [self objectForKey:key];
 }
 
+- (nullable id)__swift_objectForKeyedSubscript:(id)key {
+    return [self objectForKey:key];
+}
+
 /* Enumerates keys, which is what for..in over a dictionary yields. The key
  * array is created once on the first call and parked in the state so the rest
  * of the loop is just indexing. */

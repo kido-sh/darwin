@@ -382,18 +382,81 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
 
 @end
 
+@implementation UISceneSizeRestrictions {
+    CGSize _minimumSize;
+    CGSize _maximumSize;
+    BOOL _allowsFullScreen;
+}
+@synthesize minimumSize = _minimumSize;
+@synthesize maximumSize = _maximumSize;
+@synthesize allowsFullScreen = _allowsFullScreen;
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        _minimumSize = CGSizeMake(320.0, 240.0);
+        _maximumSize = CGSizeMake(4096.0, 4096.0);
+        _allowsFullScreen = YES;
+    }
+    return self;
+}
+@end
+
+@implementation UIWindowSceneGeometry {
+    CGRect _systemFrame;
+}
+@synthesize systemFrame = _systemFrame;
+
+- (instancetype)initWithKidoSystemFrame:(CGRect)frame
+{
+    self = [super init];
+    if (self) _systemFrame = frame;
+    return self;
+}
+
+- (id)copyWithZone:(NSZone *)zone
+{
+    return [[[self class] allocWithZone:zone] initWithKidoSystemFrame:_systemFrame];
+}
+@end
+
+@implementation UITitlebar {
+    NSInteger _titleVisibility;
+    id _toolbar;
+    NSInteger _toolbarStyle;
+    NSInteger _separatorStyle;
+}
+@synthesize titleVisibility = _titleVisibility;
+@synthesize toolbar = _toolbar;
+@synthesize toolbarStyle = _toolbarStyle;
+@synthesize separatorStyle = _separatorStyle;
+
+- (void)dealloc
+{
+    KUI_RELEASE(_toolbar);
+    KUI_SUPER_DEALLOC();
+}
+@end
+
 @implementation UIWindowScene {
     UIScreen *_screen;
     NSMutableArray *_windowRefs;
     __unsafe_unretained UIWindow *_keyWindow;
     UITraitCollection *_traitCollection;
-    id _titlebar;
+    UITitlebar *_titlebar;
+    UISceneSizeRestrictions *_sizeRestrictions;
 }
 
 @synthesize screen = _screen;
 @synthesize keyWindow = _keyWindow;
 @synthesize traitCollection = _traitCollection;
-@synthesize titlebar = _titlebar;
+@synthesize sizeRestrictions = _sizeRestrictions;
+
+- (nullable id)titlebar
+{
+    return _titlebar;
+}
 
 - (instancetype)initWithSession:(UISceneSession *)session connectionOptions:(id)connectionOptions
 {
@@ -402,6 +465,8 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
         _screen = KUI_RETAIN([UIScreen mainScreen]);
         _windowRefs = [[NSMutableArray alloc] init];
         _traitCollection = KUI_COPY([UITraitCollection currentTraitCollection]);
+        _titlebar = [[UITitlebar alloc] init];
+        _sizeRestrictions = [[UISceneSizeRestrictions alloc] init];
     }
     return self;
 }
@@ -419,7 +484,14 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     KUI_RELEASE(_windowRefs);
     KUI_RELEASE(_traitCollection);
     KUI_RELEASE(_titlebar);
+    KUI_RELEASE(_sizeRestrictions);
     KUI_SUPER_DEALLOC();
+}
+
+- (UIWindowSceneGeometry *)effectiveGeometry
+{
+    CGRect f = _keyWindow ? _keyWindow.frame : (_screen ? _screen.bounds : [UIScreen mainScreen].bounds);
+    return KUI_AUTORELEASE([[UIWindowSceneGeometry alloc] initWithKidoSystemFrame:f]);
 }
 
 - (NSArray *)windows
@@ -472,6 +544,8 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     uint32_t _physH;
     uint32_t _scale120;
     uint64_t _lastPresentedIOSurfGen;
+    BOOL _lastPresentedWasToken;
+    uint8_t _lastPresentedToken[16];
     BOOL _needsComposite;
     uint32_t _lastSwW;
     uint32_t _lastSwH;
@@ -490,32 +564,40 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
 @synthesize keyWindow = _keyWindow;
 @synthesize kidoFirstResponder = _firstResponder;
 
+- (void)kuiCommonWindowInitWithScreen:(UIScreen *)screen
+{
+    UIScreen *scr = screen ?: [UIScreen mainScreen];
+    _screen = KUI_RETAIN(scr);
+    double sc = kui_clamp_d((double)_screen.scale, 0.25, 8.0, 2.0);
+    self.contentScaleFactor = (CGFloat)sc;
+    _scale120 = (uint32_t)llround(sc * (double)YZ_SCALE_BASE);
+    if (_scale120 == 0u) _scale120 = YZ_SCALE_2X;
+    _needsComposite = YES;
+    _semToView = [[NSMutableDictionary alloc] init];
+    self.backgroundColor = [UIColor systemBackgroundColor];
+    [[UIApplication sharedApplication] kidoRegisterWindow:self];
+}
+
 - (instancetype)initWithFrame:(CGRect)frame
 {
     self = [super initWithFrame:frame];
     if (self) {
-        _screen = KUI_RETAIN([UIScreen mainScreen]);
-        _scale120 = YZ_SCALE_2X;
-        _needsComposite = YES;
-        _semToView = [[NSMutableDictionary alloc] init];
-        self.backgroundColor = [UIColor systemBackgroundColor];
-        [[UIApplication sharedApplication] kidoRegisterWindow:self];
+        [self kuiCommonWindowInitWithScreen:nil];
     }
     return self;
 }
 
 - (instancetype)initWithWindowScene:(UIWindowScene *)windowScene
 {
-    CGRect bounds = windowScene && windowScene.screen ? windowScene.screen.bounds : [UIScreen mainScreen].bounds;
-    self = [self initWithFrame:bounds];
+    UIScreen *scr = (windowScene && windowScene.screen) ? windowScene.screen : [UIScreen mainScreen];
+    CGRect sb = scr ? scr.bounds : CGRectMake(0.0, 0.0, 1280.0, 720.0);
+    CGFloat ww = (CGFloat)kui_clamp_d((double)sb.size.width - 80.0, 480.0, 1120.0, 960.0);
+    CGFloat wh = (CGFloat)kui_clamp_d((double)sb.size.height - 96.0, 320.0, 620.0, 580.0);
+    CGRect bounds = CGRectMake(40.0, 36.0, ww, wh);
+    self = [super initWithFrame:bounds];
     if (self) {
+        [self kuiCommonWindowInitWithScreen:scr];
         self.windowScene = windowScene;
-        if (windowScene.screen) {
-            UIScreen *nextScreen = KUI_RETAIN(windowScene.screen);
-            UIScreen *oldScreen = _screen;
-            _screen = nextScreen;
-            KUI_RELEASE(oldScreen);
-        }
     }
     return self;
 }
@@ -661,10 +743,13 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     cfg.role = YZ_WIN_NORMAL;
     cfg.style_mask = YZ_STYLE_TITLED | YZ_STYLE_CLOSABLE | YZ_STYLE_MINIATURIZE | YZ_STYLE_RESIZABLE;
     cfg.surface_id = _yzSurfID;
-    cfg.logical_bounds.x = kui_clamp_i32((double)f.origin.x, 64.0);
-    cfg.logical_bounds.y = kui_clamp_i32((double)f.origin.y, 64.0);
+    int32_t wx = kui_clamp_i32((double)f.origin.x, 40.0);
+    int32_t wy = kui_clamp_i32((double)f.origin.y, 36.0);
+    if (wy < 28) wy = 32;
+    cfg.logical_bounds.x = wx;
+    cfg.logical_bounds.y = wy;
     cfg.logical_bounds.w = (int32_t)rw;
-    cfg.logical_bounds.h = (int32_t)rh;
+    cfg.logical_bounds.h = (int32_t)rh + 28;
     cfg.scale_120 = _scale120;
     cfg.phys_w = yz_scale_phys((uint32_t)rw, _scale120);
     cfg.phys_h = yz_scale_phys((uint32_t)rh, _scale120);
@@ -829,6 +914,9 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     /* Fast Path 1: Zero-copy 128-bit VirtioMetal IOSurface token directly from CAIOSurfaceLayer! */
     CAIOSurfaceLayer *surfLayer = [self kidoFindIOSurfaceLayer];
     if (surfLayer) {
+        BOOL didDisplay = [surfLayer needsDisplay];
+        if (didDisplay)
+            [surfLayer displayIfNeeded];
         KidoCAIOSurfaceState st;
         memset(&st, 0, sizeof(st));
         [surfLayer kidoCopyIOSurfaceState:&st];
@@ -836,13 +924,20 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
             uint32_t fmt = st.pixelFormat ? st.pixelFormat : kUiFourccBGRA;
             uint32_t bpr = st.bytesPerRow ? st.bytesPerRow : st.width * 4u;
             if (st.hasToken) {
-                if (st.surfaceGen != _lastPresentedIOSurfGen && bpr >= st.width * 4u) {
+                BOOL tokenChanged = (!_lastPresentedWasToken ||
+                                     st.surfaceGen != _lastPresentedIOSurfGen ||
+                                     memcmp(st.token, _lastPresentedToken, 16u) != 0);
+                if (tokenChanged && bpr >= st.width * 4u) {
                     _lastPresentedIOSurfGen = st.surfaceGen;
+                    _lastPresentedWasToken = YES;
+                    memcpy(_lastPresentedToken, st.token, 16u);
                     ((BOOL (*)(id, SEL, uint32_t, const uint8_t *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint64_t, uint64_t))objc_msgSend)(
                         cli, attachSel, surfID, st.token, st.width, st.height, fmt, bpr,
                         _scale120, 0ULL, 0ULL, 0ULL, 0ULL);
                     ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, surfID);
                     [self kuiSyncSuiseiTreeToClient:cli];
+                } else if (_lastPresentedWasToken && (_needsComposite || didDisplay || [surfLayer needsDisplay])) {
+                    ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, commitSel, surfID);
                 }
                 _needsComposite = NO;
                 KidoCAIOSurfaceStateRelease(&st);
@@ -1164,8 +1259,11 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
         self.contentScaleFactor = (CGFloat)_scale120 / (CGFloat)YZ_SCALE_BASE;
     }
     if (cfg.logical_bounds.w > 0 && cfg.logical_bounds.h > 0) {
+        int32_t contentH = cfg.logical_bounds.h;
+        if ((cfg.style_mask & YZ_STYLE_TITLED) != 0u && contentH > 48)
+            contentH -= 28;
         self.frame = CGRectMake((CGFloat)cfg.logical_bounds.x, (CGFloat)cfg.logical_bounds.y,
-                                (CGFloat)cfg.logical_bounds.w, (CGFloat)cfg.logical_bounds.h);
+                                (CGFloat)cfg.logical_bounds.w, (CGFloat)contentH);
     }
     UIEdgeInsets insets = UIEdgeInsetsMake((CGFloat)cfg.safe_insets.top,
                                            (CGFloat)cfg.safe_insets.left,
@@ -1280,6 +1378,8 @@ static UIApplication *gUiSharedApp = nil;
             ((void (*)(id, SEL, id))objc_msgSend)(cli, @selector(setOnSemanticAction:), nil);
         if ([cli respondsToSelector:@selector(setOnAppearance:)])
             ((void (*)(id, SEL, id))objc_msgSend)(cli, @selector(setOnAppearance:), nil);
+        if ([cli respondsToSelector:@selector(setOnOutputInfo:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(cli, @selector(setOnOutputInfo:), nil);
         if ([cli respondsToSelector:@selector(disconnect)])
             ((void (*)(id, SEL))objc_msgSend)(cli, @selector(disconnect));
         KUI_RELEASE(cli);
@@ -1476,6 +1576,16 @@ static UIApplication *gUiSharedApp = nil;
         for (UIWindow *w in [weakApp windows])
             [w kidoSetTraitCollection:tc];
     };
+    void (^onOutput)(yz_output_info_t) = ^(yz_output_info_t info) {
+        CGFloat sc = (info.scale_120 > 0u) ? ((CGFloat)info.scale_120 / (CGFloat)YZ_SCALE_BASE) : 2.0;
+        CGFloat lw = (info.logical_w > 0u) ? (CGFloat)info.logical_w : ((sc > 0.0 && info.phys_w > 0u) ? ((CGFloat)info.phys_w / sc) : 0.0);
+        CGFloat lh = (info.logical_h > 0u) ? (CGFloat)info.logical_h : ((sc > 0.0 && info.phys_h > 0u) ? ((CGFloat)info.phys_h / sc) : 0.0);
+        NSInteger fps = 60;
+        if (info.min_frame_interval_ns >= 1000000ULL && info.min_frame_interval_ns <= 1000000000ULL)
+            fps = (NSInteger)llround(1e9 / (double)info.min_frame_interval_ns);
+        if (lw >= 64.0 && lh >= 64.0)
+            [[UIScreen mainScreen] kidoUpdateWithLogicalWidth:lw height:lh scale:sc maxFPS:fps];
+    };
 
     if ([cli respondsToSelector:@selector(setOnInputEvent:)])
         ((void (*)(id, SEL, id))objc_msgSend)(cli, @selector(setOnInputEvent:), onIn);
@@ -1489,6 +1599,21 @@ static UIApplication *gUiSharedApp = nil;
         ((void (*)(id, SEL, id))objc_msgSend)(cli, @selector(setOnSemanticAction:), onSem);
     if ([cli respondsToSelector:@selector(setOnAppearance:)])
         ((void (*)(id, SEL, id))objc_msgSend)(cli, @selector(setOnAppearance:), onAppear);
+    if ([cli respondsToSelector:@selector(setOnOutputInfo:)])
+        ((void (*)(id, SEL, id))objc_msgSend)(cli, @selector(setOnOutputInfo:), onOutput);
+
+    /* Pump initial HELLO/OUTPUT_INFO handshake so UIScreen.mainScreen reflects live display metrics immediately. */
+    SEL pollSel = @selector(pollEventsTimeoutMs:);
+    if ([cli respondsToSelector:pollSel]) {
+        for (int i = 0; i < 3; i++) {
+            if (((NSUInteger (*)(id, SEL, int))objc_msgSend)(cli, pollSel, 15) == 0u)
+                break;
+        }
+    }
+    if ([cli respondsToSelector:@selector(outputInfo)]) {
+        yz_output_info_t info = ((yz_output_info_t (*)(id, SEL))objc_msgSend)(cli, @selector(outputInfo));
+        onOutput(info);
+    }
 }
 
 - (BOOL)sendAction:(SEL)action to:(id)target from:(id)sender forEvent:(UIEvent *)event

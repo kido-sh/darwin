@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Copyright (c) 2026 The kido authors
  *
- * Clean-room QuartzCore CAIOSurfaceLayer / IOSurfaceLayer header for KidoDarwin darwin-sdk.
+ * Clean-room QuartzCore CAIOSurfaceLayer header for KidoDarwin darwin-sdk.
  */
 
 #ifndef _KIDO_QUARTZCORE_CAIOSURFACELAYER_H_
@@ -32,9 +32,6 @@ CA_EXTERN void KidoCAIOSurfaceStateRelease(KidoCAIOSurfaceState *state);
 - (void)kidoCopyIOSurfaceState:(KidoCAIOSurfaceState *)outState;
 + (void)kidoReleaseIOSurfaceState:(KidoCAIOSurfaceState *)state;
 - (uint64_t)kidoSurfaceGeneration;
-@end
-
-@interface IOSurfaceLayer : CAIOSurfaceLayer
 @end
 
 #endif /* __OBJC__ */

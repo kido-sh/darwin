@@ -61,7 +61,9 @@
 
 @end
 
-@implementation NSCalendar
+@implementation NSCalendar {
+    NSString *_identifier;
+}
 
 + (NSCalendar *)currentCalendar {
     static NSCalendar *shared = nil;
@@ -72,8 +74,29 @@
     return shared;
 }
 
++ (NSCalendar *)autoupdatingCurrentCalendar {
+    return [self currentCalendar];
+}
+
++ (NSCalendar *)calendarWithIdentifier:(NSString *)identifier {
+    return [[[self alloc] initWithCalendarIdentifier:identifier] autorelease];
+}
+
 - (instancetype)initWithCalendarIdentifier:(NSString *)identifier {
-    return [super init];
+    self = [super init];
+    if (self != nil) {
+        _identifier = [(identifier != nil ? identifier : @"gregorian") copy];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [_identifier release];
+    [super dealloc];
+}
+
+- (NSString *)calendarIdentifier {
+    return _identifier != nil ? _identifier : @"gregorian";
 }
 
 - (NSDateComponents *)components:(NSCalendarUnit)units fromDate:(NSDate *)date {

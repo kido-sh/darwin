@@ -22,6 +22,15 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
     return cf != NULL ? (id)CFAutorelease(cf) : nil;
 }
 
+static inline NSURL *__NSAbsoluteURLFromOwnedCFURL(CFURLRef cfURL) {
+    if (cfURL == NULL) {
+        return nil;
+    }
+    CFURLRef absURL = CFURLCopyAbsoluteURL(cfURL);
+    CFRelease(cfURL);
+    return absURL != NULL ? (NSURL *)CFAutorelease(absURL) : nil;
+}
+
 /* Backed by CFBundle: -bundlePath and friends unwrap the CFBundleRef we hold
  * rather than reimplementing bundle layout. */
 
@@ -47,7 +56,7 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
 }
 
 + (NSBundle *)bundleWithURL:(NSURL *)url {
-    return [[self alloc] initWithURL:url];
+    return [[[self alloc] initWithURL:url] autorelease];
 }
 
 // only file URLs name bundles
@@ -192,7 +201,7 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
 }
 
 - (NSURL *)resourceURL {
-    return [(NSURL *)CFBundleCopyResourcesDirectoryURL(_bundle) autorelease];
+    return __NSAbsoluteURLFromOwnedCFURL(CFBundleCopyResourcesDirectoryURL(_bundle));
 }
 
 - (NSURL *)URLForResource:(NSString *)name withExtension:(NSString *)extension {
@@ -202,16 +211,16 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
 - (NSURL *)URLForResource:(NSString *)name
             withExtension:(NSString *)extension
              subdirectory:(NSString *)subpath {
-    return [(NSURL *)CFBundleCopyResourceURL(_bundle, (CFStringRef)name, (CFStringRef)extension,
-                                             (CFStringRef)subpath) autorelease];
+    return __NSAbsoluteURLFromOwnedCFURL(CFBundleCopyResourceURL(_bundle, (CFStringRef)name, (CFStringRef)extension,
+                                                                 (CFStringRef)subpath));
 }
 
 - (NSURL *)URLForResource:(NSString *)name
             withExtension:(NSString *)extension
              subdirectory:(NSString *)subpath
              localization:(NSString *)localizationName {
-    return [(NSURL *)CFBundleCopyResourceURLForLocalization(_bundle, (CFStringRef)name, (CFStringRef)extension,
-                                                            (CFStringRef)subpath, (CFStringRef)localizationName) autorelease];
+    return __NSAbsoluteURLFromOwnedCFURL(CFBundleCopyResourceURLForLocalization(_bundle, (CFStringRef)name, (CFStringRef)extension,
+                                                                                (CFStringRef)subpath, (CFStringRef)localizationName));
 }
 
 // the .lproj names the bundle carries

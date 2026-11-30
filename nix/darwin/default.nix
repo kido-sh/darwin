@@ -27,6 +27,7 @@ let
     coreTextSource
     foundationSource
     gameControllerSource
+    serviceManagementSource
     ioSurfaceSource
     iokitCFSource
     kernelSource
@@ -382,6 +383,12 @@ let
     corefoundation = coreFoundationArm64Build;
     foundation = foundationArm64Build;
   };
+  serviceManagementArm64Build = mkArm64Build ./apple/servicemanagement.nix {
+    src = serviceManagementSource;
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+  };
   xcselectArm64eBuild = mkArm64Build ./apple/xcselect.nix {
     src = xcselectSource;
     arch = "arm64e";
@@ -693,6 +700,7 @@ in
     expatArm64eBuild
     foundationArm64Build
     gameControllerArm64Build
+    serviceManagementArm64Build
     harfbuzzArm64Build
     iconvArm64eBuild
     kernelArm64VirtBuild

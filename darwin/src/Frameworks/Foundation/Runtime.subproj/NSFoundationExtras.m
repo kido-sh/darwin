@@ -51,8 +51,14 @@ KFND_EXPORT
 - (void)registerDataRepresentationForTypeIdentifier:(NSString *)typeIdentifier
                                          visibility:(NSItemProviderRepresentationVisibility)visibility
                                         loadHandler:(NSItemProviderDataLoadHandler)loadHandler;
+- (void)registerObject:(id)object
+            visibility:(NSItemProviderRepresentationVisibility)visibility;
 - (NSProgress *)loadDataRepresentationForTypeIdentifier:(NSString *)typeIdentifier
                                       completionHandler:(void (^)(NSData *data, NSError *error))completionHandler;
+- (NSProgress *)loadFileRepresentationForTypeIdentifier:(NSString *)typeIdentifier
+                                      completionHandler:(void (^)(NSURL *url, NSError *error))completionHandler;
+- (NSProgress *)loadInPlaceFileRepresentationForTypeIdentifier:(NSString *)typeIdentifier
+                                             completionHandler:(void (^)(NSURL *url, BOOL isInPlace, NSError *error))completionHandler;
 - (void)loadItemForTypeIdentifier:(NSString *)typeIdentifier
                           options:(NSDictionary *)options
                 completionHandler:(NSItemProviderCompletionHandler)completionHandler;
@@ -206,6 +212,60 @@ KFND_EXPORT
     [_reps addObject:rep];
     pthread_mutex_unlock(&_lock);
     [rep release];
+}
+
+- (void)registerObject:(id)object
+            visibility:(NSItemProviderRepresentationVisibility)visibility
+{
+    (void)visibility;
+    if (!object) return;
+    NSString *uti = @"public.item";
+    if ([object isKindOfClass:[NSString class]])
+        uti = @"public.utf8-plain-text";
+    else if ([object isKindOfClass:[NSURL class]])
+        uti = @"public.url";
+    else if ([object isKindOfClass:[NSData class]])
+        uti = @"public.data";
+    KidoItemRep *rep = [[KidoItemRep alloc] init];
+    rep->_typeId = [uti copy];
+    rep->_item = [object retain];
+    pthread_mutex_lock(&_lock);
+    [_reps addObject:rep];
+    pthread_mutex_unlock(&_lock);
+    [rep release];
+}
+
+- (NSProgress *)loadFileRepresentationForTypeIdentifier:(NSString *)typeIdentifier
+                                      completionHandler:(void (^)(NSURL *url, NSError *error))completionHandler
+{
+    id item = nil;
+    pthread_mutex_lock(&_lock);
+    for (KidoItemRep *rep in _reps) {
+        if ([rep->_typeId isEqualToString:typeIdentifier] || [rep->_item isKindOfClass:[NSURL class]]) {
+            item = [rep->_item retain];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&_lock);
+    if (completionHandler) {
+        if ([item isKindOfClass:[NSURL class]]) {
+            completionHandler((NSURL *)item, nil);
+        } else {
+            completionHandler(nil, [NSError errorWithDomain:@"NSItemProviderErrorDomain" code:-1000 userInfo:nil]);
+        }
+    }
+    [item release];
+    return [NSProgress progressWithTotalUnitCount:1];
+}
+
+- (NSProgress *)loadInPlaceFileRepresentationForTypeIdentifier:(NSString *)typeIdentifier
+                                             completionHandler:(void (^)(NSURL *url, BOOL isInPlace, NSError *error))completionHandler
+{
+    return [self loadFileRepresentationForTypeIdentifier:typeIdentifier completionHandler:^(NSURL *url, NSError *error) {
+        if (completionHandler) {
+            completionHandler(url, url != nil, error);
+        }
+    }];
 }
 
 - (NSProgress *)loadDataRepresentationForTypeIdentifier:(NSString *)typeIdentifier

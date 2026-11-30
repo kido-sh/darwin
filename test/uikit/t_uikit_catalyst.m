@@ -43,13 +43,25 @@ static int gFailed = 0;
 }
 @end
 
+#include <objc/runtime.h>
+
 @interface TestAliasSurfaceView : UIView
 @end
+
+static Class kidoTestDynamicIOSurfaceLayerClass(void)
+{
+    Class cls = objc_getClass("IOSurfaceLayer");
+    if (!cls) {
+        cls = objc_allocateClassPair([CAIOSurfaceLayer class], "IOSurfaceLayer", 0);
+        if (cls) objc_registerClassPair(cls);
+    }
+    return cls;
+}
 
 @implementation TestAliasSurfaceView
 + (Class)layerClass
 {
-    return [IOSurfaceLayer class];
+    return kidoTestDynamicIOSurfaceLayerClass();
 }
 @end
 
@@ -181,8 +193,9 @@ static void testLayerClassAndHierarchy(void)
 
         CHECK([sv.layer isKindOfClass:[CAIOSurfaceLayer class]],
               "UIView +layerClass returning CAIOSurfaceLayer instantiates CAIOSurfaceLayer");
-        CHECK([av.layer isKindOfClass:[IOSurfaceLayer class]],
-              "UIView +layerClass returning IOSurfaceLayer instantiates IOSurfaceLayer");
+        CHECK([av.layer isKindOfClass:kidoTestDynamicIOSurfaceLayerClass()] &&
+              [av.layer isKindOfClass:[CAIOSurfaceLayer class]],
+              "UIView +layerClass returning dynamic IOSurfaceLayer subclass of CAIOSurfaceLayer succeeds");
         CHECK(sv.layer.delegate == sv, "UIView sets itself as layer.delegate");
 
         sv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -872,6 +885,127 @@ static void testSurfaceResponderModifierAndTextEdges(void)
     }
 }
 
+@protocol KidoTestLayoutConstraint
+@property (nonatomic) CGFloat constant;
+@property (nonatomic, getter=isActive) BOOL active;
+@end
+
+@protocol KidoTestLayoutAnchor
+- (id<KidoTestLayoutConstraint>)constraintEqualToAnchor:(id)anchor;
+- (id<KidoTestLayoutConstraint>)constraintEqualToAnchor:(id)anchor constant:(CGFloat)c;
+- (id<KidoTestLayoutConstraint>)constraintEqualToConstant:(CGFloat)c;
+@end
+
+static void testAutoLayoutAndSceneAPIs(void)
+{
+    @autoreleasepool {
+        /* 1. UIColor +colorNamed:, -initWithDynamicProvider:, and new system colors */
+        UIColor *namedFallback = [UIColor colorNamed:@"AccentColor"];
+        CHECK(namedFallback != nil, "UIColor colorNamed returns non-nil color");
+        UIColor *dyn = KUI_AUTORELEASE([[UIColor alloc] initWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+            return (tc && tc.userInterfaceStyle == UIUserInterfaceStyleDark)
+                ? [UIColor colorWithRed:0.1 green:0.2 blue:0.3 alpha:1.0]
+                : [UIColor colorWithRed:0.9 green:0.8 blue:0.7 alpha:1.0];
+        }]);
+        CGFloat r = 0, g = 0, b = 0, a = 0;
+        [[dyn resolvedColorWithTraitCollection:[UITraitCollection traitCollectionWithUserInterfaceStyle:UIUserInterfaceStyleDark]]
+            getRed:&r green:&g blue:&b alpha:&a];
+        CHECK(fabs(r - 0.1) < 0.01 && fabs(b - 0.3) < 0.01, "UIColor initWithDynamicProvider resolves dark mode");
+        CHECK([UIColor placeholderTextColor] != nil && [UIColor systemGroupedBackgroundColor] != nil &&
+              [UIColor systemFillColor] != nil && [UIColor quaternarySystemFillColor] != nil,
+              "UIColor system grouped and fill colors are non-nil");
+
+        /* 2. NSValue CGPoint/CGSize/CGRect bridging */
+        CGRect origR = CGRectMake(12.5, 24.5, 320.0, 180.0);
+        NSValue *rv = [NSValue valueWithCGRect:origR];
+        CGRect gotR = [rv CGRectValue];
+        CHECK(fabs(gotR.origin.x - 12.5) < 0.01 && fabs(gotR.size.width - 320.0) < 0.01 &&
+              fabs(gotR.size.height - 180.0) < 0.01, "NSValue valueWithCGRect / CGRectValue roundtrip");
+
+        /* 3. UIScreen dynamic bounds/scale sync & coordinate space */
+        UIScreen *scr = [UIScreen mainScreen];
+        [scr kidoUpdateWithLogicalWidth:1440.0 height:900.0 scale:2.0 maxFPS:120];
+        CHECK(fabs(scr.bounds.size.width - 1440.0) < 0.01 && fabs(scr.bounds.size.height - 900.0) < 0.01 &&
+              fabs(scr.scale - 2.0) < 0.01 && scr.maximumFramesPerSecond == 120,
+              "UIScreen kidoUpdateWithLogicalWidth updates bounds, scale, and maxFPS");
+        [scr kidoUpdateWithLogicalWidth:1280.0 height:720.0 scale:2.0 maxFPS:60];
+
+        /* 4. UIView AutoLayout anchor solver (edges, safeAreaLayoutGuide, constant mutation, detach) */
+        UIView *parent = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(0, 0, 800, 600)]);
+        [parent kidoSetSafeAreaInsets:UIEdgeInsetsMake(20, 10, 30, 15)];
+        UIView *child = KUI_AUTORELEASE([[UIView alloc] initWithFrame:KUI_RECT_ZERO]);
+        child.translatesAutoresizingMaskIntoConstraints = NO;
+        [parent addSubview:child];
+
+        id<KidoTestLayoutConstraint> cLead = [(id<KidoTestLayoutAnchor>)child.leadingAnchor
+            constraintEqualToAnchor:parent.safeAreaLayoutGuide.leadingAnchor constant:5.0];
+        id<KidoTestLayoutConstraint> cTrail = [(id<KidoTestLayoutAnchor>)child.trailingAnchor
+            constraintEqualToAnchor:parent.safeAreaLayoutGuide.trailingAnchor constant:-5.0];
+        id<KidoTestLayoutConstraint> cTop = [(id<KidoTestLayoutAnchor>)child.topAnchor
+            constraintEqualToAnchor:parent.safeAreaLayoutGuide.topAnchor constant:4.0];
+        id<KidoTestLayoutConstraint> cBot = [(id<KidoTestLayoutAnchor>)child.bottomAnchor
+            constraintEqualToAnchor:parent.safeAreaLayoutGuide.bottomAnchor constant:-6.0];
+        cLead.active = YES;
+        cTrail.active = YES;
+        cTop.active = YES;
+        cBot.active = YES;
+        [parent layoutIfNeeded];
+        CHECK(fabs(child.frame.origin.x - 15.0) < 0.01 &&
+              fabs(child.frame.origin.y - 24.0) < 0.01 &&
+              fabs(child.frame.size.width - 765.0) < 0.01 &&
+              fabs(child.frame.size.height - 540.0) < 0.01,
+              "UIView AutoLayout solves safeAreaLayoutGuide edge constraints accurately");
+
+        /* Dynamic constant update triggers re-layout */
+        cLead.constant = 25.0;
+        [parent layoutIfNeeded];
+        CHECK(fabs(child.frame.origin.x - 35.0) < 0.01 && fabs(child.frame.size.width - 745.0) < 0.01,
+              "Mutating constraint constant triggers setNeedsLayout and updates frame");
+
+        /* Center + fixed size constraint */
+        UIView *centered = KUI_AUTORELEASE([[UIView alloc] initWithFrame:KUI_RECT_ZERO]);
+        centered.translatesAutoresizingMaskIntoConstraints = NO;
+        [parent addSubview:centered];
+        [(id<KidoTestLayoutAnchor>)centered.centerXAnchor constraintEqualToAnchor:parent.centerXAnchor].active = YES;
+        [(id<KidoTestLayoutAnchor>)centered.centerYAnchor constraintEqualToAnchor:parent.centerYAnchor].active = YES;
+        [(id<KidoTestLayoutAnchor>)centered.widthAnchor constraintEqualToConstant:200.0].active = YES;
+        [(id<KidoTestLayoutAnchor>)centered.heightAnchor constraintEqualToConstant:100.0].active = YES;
+        [parent layoutIfNeeded];
+        CHECK(fabs(centered.frame.origin.x - 300.0) < 0.01 &&
+              fabs(centered.frame.origin.y - 250.0) < 0.01 &&
+              fabs(centered.frame.size.width - 200.0) < 0.01 &&
+              fabs(centered.frame.size.height - 100.0) < 0.01,
+              "UIView AutoLayout solves centerX/centerY + fixed width/height");
+
+        [centered removeFromSuperview];
+        [child removeFromSuperview];
+        CHECK(parent.constraints.count == 0u, "removeFromSuperview cleans up active layout constraints");
+
+        /* 5. Recursive CAIOSurfaceLayer discovery through CALayer sublayers */
+        UIView *hostView = KUI_AUTORELEASE([[UIView alloc] initWithFrame:CGRectMake(0, 0, 640, 480)]);
+        CAIOSurfaceLayer *subSurfLayer = KUI_AUTORELEASE([[CAIOSurfaceLayer alloc] init]);
+        [hostView.layer addSublayer:subSurfLayer];
+        CHECK([hostView kidoFindIOSurfaceLayer] == subSurfLayer,
+              "kidoFindIOSurfaceLayer discovers CAIOSurfaceLayer attached via layer.addSublayer");
+
+        /* 6. UIWindowScene titlebar, sizeRestrictions, effectiveGeometry */
+        UISceneSessionRole appRole = @"UIWindowSceneSessionRoleApplication";
+        UISceneConfiguration *cfg = [UISceneConfiguration configurationWithName:@"Default"
+                                                                   sessionRole:appRole];
+        UISceneSession *sess = KUI_AUTORELEASE([[UISceneSession alloc] initWithKidoRole:appRole
+                                                                         configuration:cfg]);
+        UIWindowScene *ws = KUI_AUTORELEASE([[UIWindowScene alloc] initWithSession:sess connectionOptions:nil]);
+        CHECK(ws.titlebar != nil && ws.sizeRestrictions != nil,
+              "UIWindowScene provides non-nil titlebar and sizeRestrictions");
+        ws.sizeRestrictions.minimumSize = CGSizeMake(400, 300);
+        CHECK(fabs(ws.sizeRestrictions.minimumSize.width - 400.0) < 0.01,
+              "UISceneSizeRestrictions stores minimumSize");
+        UIWindowSceneGeometry *geom = ws.effectiveGeometry;
+        CHECK(geom != nil && geom.systemFrame.size.width > 0.0 && geom.systemFrame.size.height > 0.0,
+              "UIWindowScene effectiveGeometry reports non-zero systemFrame");
+    }
+}
+
 int main(void)
 {
     testLayerClassAndHierarchy();
@@ -879,6 +1013,7 @@ int main(void)
     testResponderKeyCommandsTextAndGestures();
     testMenusPasteboardDrawingAndTraits();
     testSurfaceResponderModifierAndTextEdges();
+    testAutoLayoutAndSceneAPIs();
 #if __has_feature(objc_arc)
     const char *mode = "ARC";
 #else

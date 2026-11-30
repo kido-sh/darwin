@@ -235,6 +235,7 @@
     BOOL _delaysTouchesEnded;
     UIKeyModifierFlags _modifierFlags;
     UIEventButtonMask _buttonMask;
+    NSArray *_allowedTouchTypes;
     CGPoint _locationInView;
 }
 
@@ -247,6 +248,7 @@
 @synthesize delaysTouchesEnded = _delaysTouchesEnded;
 @synthesize modifierFlags = _modifierFlags;
 @synthesize buttonMask = _buttonMask;
+@synthesize allowedTouchTypes = _allowedTouchTypes;
 
 - (instancetype)init
 {
@@ -270,6 +272,7 @@
 - (void)dealloc
 {
     KUI_RELEASE(_targets);
+    KUI_RELEASE(_allowedTouchTypes);
     KUI_SUPER_DEALLOC();
 }
 
@@ -739,10 +742,337 @@ static UIFocusSystem *gKuiFocusSys = nil;
 
 @end
 
+/* --- Input Assistant, Layout Guides, AutoLayout Anchors, Popover Presentation --- */
+
+enum {
+    kKuiAttrNone     = 0,
+    kKuiAttrLeft     = 1,
+    kKuiAttrRight    = 2,
+    kKuiAttrTop      = 3,
+    kKuiAttrBottom   = 4,
+    kKuiAttrLeading  = 5,
+    kKuiAttrTrailing = 6,
+    kKuiAttrWidth    = 7,
+    kKuiAttrHeight   = 8,
+    kKuiAttrCenterX  = 9,
+    kKuiAttrCenterY  = 10,
+};
+
+#ifndef __PUREDARWIN__
+@interface KidoHostLayoutConstraint : NSObject {
+    __unsafe_unretained id _firstItem;
+    __unsafe_unretained id _secondItem;
+    NSInteger _firstAttribute;
+    NSInteger _secondAttribute;
+    NSInteger _relation;
+    CGFloat _multiplier;
+    CGFloat _constant;
+    float _priority;
+    BOOL _active;
+    __unsafe_unretained id _owner;
+}
+@property (nonatomic, readonly, assign) id firstItem;
+@property (nonatomic, readonly, assign) id secondItem;
+@property (nonatomic, readonly) NSInteger firstAttribute;
+@property (nonatomic, readonly) NSInteger secondAttribute;
+@property (nonatomic, readonly) NSInteger relation;
+@property (nonatomic, readonly) CGFloat multiplier;
+@property (nonatomic) CGFloat constant;
+@property (nonatomic) float priority;
+@property (nonatomic, getter=isActive) BOOL active;
+- (void)_setOwner:(id)owner;
+@end
+
+@implementation KidoHostLayoutConstraint
+@synthesize firstItem = _firstItem, secondItem = _secondItem;
+@synthesize firstAttribute = _firstAttribute, secondAttribute = _secondAttribute;
+@synthesize relation = _relation, multiplier = _multiplier, priority = _priority;
+
++ (instancetype)constraintWithItem:(id)item1 attribute:(NSInteger)a1 relatedBy:(NSInteger)rel
+                            toItem:(id)item2 attribute:(NSInteger)a2 multiplier:(CGFloat)m constant:(CGFloat)c
+{
+    KidoHostLayoutConstraint *lc = KUI_AUTORELEASE([[self alloc] init]);
+    if (lc) {
+        lc->_firstItem = item1;
+        lc->_firstAttribute = a1;
+        lc->_relation = rel;
+        lc->_secondItem = item2;
+        lc->_secondAttribute = a2;
+        lc->_multiplier = m;
+        lc->_constant = c;
+        lc->_priority = 1000.0f;
+    }
+    return lc;
+}
+
+- (CGFloat)constant { return _constant; }
+- (void)setConstant:(CGFloat)constant
+{
+    if (_constant == constant) return;
+    _constant = constant;
+    if (_owner && [_owner respondsToSelector:@selector(_pdLayoutConstraints)])
+        ((void (*)(id, SEL))objc_msgSend)(_owner, @selector(_pdLayoutConstraints));
+    else if (_owner && [_owner respondsToSelector:@selector(setNeedsLayout)])
+        ((void (*)(id, SEL))objc_msgSend)(_owner, @selector(setNeedsLayout));
+}
+- (BOOL)isActive { return _active; }
+- (void)setActive:(BOOL)active
+{
+    if (_active == active) return;
+    _active = active;
+    if (active) {
+        if (_firstItem && [_firstItem respondsToSelector:@selector(kidoLayoutConstraintDidActivate:)])
+            [_firstItem kidoLayoutConstraintDidActivate:self];
+        else if (_secondItem && [_secondItem respondsToSelector:@selector(kidoLayoutConstraintDidActivate:)])
+            [_secondItem kidoLayoutConstraintDidActivate:self];
+    } else {
+        id tgt = _owner ?: _firstItem ?: _secondItem;
+        if (tgt && [tgt respondsToSelector:@selector(kidoLayoutConstraintDidDeactivate:)])
+            [tgt kidoLayoutConstraintDidDeactivate:self];
+    }
+}
+- (void)_setOwner:(id)owner { _owner = owner; }
+@end
+
+@interface KidoHostLayoutAnchor : NSObject {
+@protected
+    __unsafe_unretained id _item;
+    NSInteger _attr;
+}
+- (instancetype)initWithKidoItem:(id)item attribute:(NSInteger)attr;
+@property (nonatomic, readonly, assign) id kidoItem;
+@property (nonatomic, readonly) NSInteger kidoAttribute;
+- (id)constraintEqualToAnchor:(KidoHostLayoutAnchor *)anchor;
+- (id)constraintEqualToAnchor:(KidoHostLayoutAnchor *)anchor constant:(CGFloat)c;
+- (id)constraintGreaterThanOrEqualToAnchor:(KidoHostLayoutAnchor *)anchor;
+- (id)constraintGreaterThanOrEqualToAnchor:(KidoHostLayoutAnchor *)anchor constant:(CGFloat)c;
+- (id)constraintLessThanOrEqualToAnchor:(KidoHostLayoutAnchor *)anchor;
+- (id)constraintLessThanOrEqualToAnchor:(KidoHostLayoutAnchor *)anchor constant:(CGFloat)c;
+@end
+
+@implementation KidoHostLayoutAnchor
+@synthesize kidoItem = _item, kidoAttribute = _attr;
+- (instancetype)initWithKidoItem:(id)item attribute:(NSInteger)attr
+{
+    self = [super init];
+    if (self) { _item = item; _attr = attr; }
+    return self;
+}
+- (id)constraintEqualToAnchor:(KidoHostLayoutAnchor *)a { return [self constraintEqualToAnchor:a constant:0.0]; }
+- (id)constraintEqualToAnchor:(KidoHostLayoutAnchor *)a constant:(CGFloat)c
+{
+    return [KidoHostLayoutConstraint constraintWithItem:_item attribute:_attr relatedBy:0
+                                                 toItem:a ? a->_item : nil attribute:a ? a->_attr : 0
+                                             multiplier:1.0 constant:c];
+}
+- (id)constraintGreaterThanOrEqualToAnchor:(KidoHostLayoutAnchor *)a { return [self constraintGreaterThanOrEqualToAnchor:a constant:0.0]; }
+- (id)constraintGreaterThanOrEqualToAnchor:(KidoHostLayoutAnchor *)a constant:(CGFloat)c
+{
+    return [KidoHostLayoutConstraint constraintWithItem:_item attribute:_attr relatedBy:1
+                                                 toItem:a ? a->_item : nil attribute:a ? a->_attr : 0
+                                             multiplier:1.0 constant:c];
+}
+- (id)constraintLessThanOrEqualToAnchor:(KidoHostLayoutAnchor *)a { return [self constraintLessThanOrEqualToAnchor:a constant:0.0]; }
+- (id)constraintLessThanOrEqualToAnchor:(KidoHostLayoutAnchor *)a constant:(CGFloat)c
+{
+    return [KidoHostLayoutConstraint constraintWithItem:_item attribute:_attr relatedBy:-1
+                                                 toItem:a ? a->_item : nil attribute:a ? a->_attr : 0
+                                             multiplier:1.0 constant:c];
+}
+@end
+
+@interface KidoHostLayoutDimension : KidoHostLayoutAnchor
+- (id)constraintEqualToConstant:(CGFloat)c;
+- (id)constraintGreaterThanOrEqualToConstant:(CGFloat)c;
+- (id)constraintLessThanOrEqualToConstant:(CGFloat)c;
+- (id)constraintEqualToAnchor:(KidoHostLayoutDimension *)anchor multiplier:(CGFloat)m;
+- (id)constraintEqualToAnchor:(KidoHostLayoutDimension *)anchor multiplier:(CGFloat)m constant:(CGFloat)c;
+@end
+
+@implementation KidoHostLayoutDimension
+- (id)constraintEqualToConstant:(CGFloat)c
+{
+    return [KidoHostLayoutConstraint constraintWithItem:_item attribute:_attr relatedBy:0
+                                                 toItem:nil attribute:0 multiplier:1.0 constant:c];
+}
+- (id)constraintGreaterThanOrEqualToConstant:(CGFloat)c
+{
+    return [KidoHostLayoutConstraint constraintWithItem:_item attribute:_attr relatedBy:1
+                                                 toItem:nil attribute:0 multiplier:1.0 constant:c];
+}
+- (id)constraintLessThanOrEqualToConstant:(CGFloat)c
+{
+    return [KidoHostLayoutConstraint constraintWithItem:_item attribute:_attr relatedBy:-1
+                                                 toItem:nil attribute:0 multiplier:1.0 constant:c];
+}
+- (id)constraintEqualToAnchor:(KidoHostLayoutDimension *)a multiplier:(CGFloat)m
+{
+    return [self constraintEqualToAnchor:a multiplier:m constant:0.0];
+}
+- (id)constraintEqualToAnchor:(KidoHostLayoutDimension *)a multiplier:(CGFloat)m constant:(CGFloat)c
+{
+    return [KidoHostLayoutConstraint constraintWithItem:_item attribute:_attr relatedBy:0
+                                                 toItem:a ? a->_item : nil attribute:a ? a->_attr : 0
+                                             multiplier:m constant:c];
+}
+@end
+#endif
+
+#ifdef __PUREDARWIN__
+#import <Foundation/NSLayoutConstraint.h>
+@interface NSLayoutConstraint (KidoLayoutDetach)
++ (void)kidoDetachLayoutItem:(id)item;
+@end
+@interface NSLayoutAnchor : NSObject
+- (instancetype)initWithKidoItem:(id)item attribute:(NSLayoutAttribute)attribute;
+@end
+@interface NSLayoutXAxisAnchor : NSLayoutAnchor
+@end
+@interface NSLayoutYAxisAnchor : NSLayoutAnchor
+@end
+@interface NSLayoutDimension : NSLayoutAnchor
+@end
+#endif
+
+static id kui_make_anchor(id item, NSInteger attr, BOOL isDim, BOOL isY)
+{
+#ifdef __PUREDARWIN__
+    Class cls = isDim ? [NSLayoutDimension class]
+                      : (isY ? [NSLayoutYAxisAnchor class] : [NSLayoutXAxisAnchor class]);
+    return KUI_AUTORELEASE([[cls alloc] initWithKidoItem:item attribute:(NSLayoutAttribute)attr]);
+#else
+    (void)isY;
+    Class cls = isDim ? [KidoHostLayoutDimension class] : [KidoHostLayoutAnchor class];
+    return KUI_AUTORELEASE([[cls alloc] initWithKidoItem:item attribute:attr]);
+#endif
+}
+
+@implementation UITextInputAssistantItem {
+    NSArray *_leadingBarButtonGroups;
+    NSArray *_trailingBarButtonGroups;
+}
+@synthesize leadingBarButtonGroups = _leadingBarButtonGroups;
+@synthesize trailingBarButtonGroups = _trailingBarButtonGroups;
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        _leadingBarButtonGroups = [[NSArray alloc] init];
+        _trailingBarButtonGroups = [[NSArray alloc] init];
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+    KUI_RELEASE(_leadingBarButtonGroups);
+    KUI_RELEASE(_trailingBarButtonGroups);
+    KUI_SUPER_DEALLOC();
+}
+@end
+
+@implementation UILayoutGuide {
+    __unsafe_unretained UIView *_owningView;
+    NSString *_identifier;
+    NSInteger _kidoKind; /* 0=generic, 1=safeArea, 2=keyboard */
+}
+@synthesize owningView = _owningView;
+@synthesize identifier = _identifier;
+
+- (instancetype)initWithKidoOwningView:(UIView *)view kind:(NSInteger)kind
+{
+    self = [super init];
+    if (self) {
+        _owningView = view;
+        _kidoKind = kind;
+        _identifier = [[NSString alloc] init];
+    }
+    return self;
+}
+
+- (void)dealloc
+{
+#ifdef __PUREDARWIN__
+    [NSLayoutConstraint kidoDetachLayoutItem:self];
+#endif
+    KUI_RELEASE(_identifier);
+    KUI_SUPER_DEALLOC();
+}
+
+- (CGRect)layoutFrame
+{
+    UIView *v = _owningView;
+    if (!v) return KUI_RECT_ZERO;
+    CGRect b = v.bounds;
+    if (_kidoKind == 1) {
+        UIEdgeInsets ins = v.safeAreaInsets;
+        CGFloat w = (CGFloat)kui_clamp_d((double)b.size.width - (double)ins.left - (double)ins.right, 0.0, 1e9, 0.0);
+        CGFloat h = (CGFloat)kui_clamp_d((double)b.size.height - (double)ins.top - (double)ins.bottom, 0.0, 1e9, 0.0);
+        return CGRectMake(b.origin.x + ins.left, b.origin.y + ins.top, w, h);
+    }
+    if (_kidoKind == 2) {
+        /* Desktop / hardware-keyboard layout guide rests at the bottom edge with 0 height. */
+        return CGRectMake(b.origin.x, b.origin.y + b.size.height, b.size.width, 0.0);
+    }
+    return b;
+}
+
+- (void)kidoLayoutConstraintDidActivate:(id)constraint
+{
+    if (_owningView)
+        [_owningView kidoLayoutConstraintDidActivate:constraint];
+}
+
+- (void)kidoLayoutConstraintDidDeactivate:(id)constraint
+{
+    if (_owningView)
+        [_owningView kidoLayoutConstraintDidDeactivate:constraint];
+}
+
+- (id)leadingAnchor  { return kui_make_anchor(self, kKuiAttrLeading, NO, NO); }
+- (id)trailingAnchor { return kui_make_anchor(self, kKuiAttrTrailing, NO, NO); }
+- (id)leftAnchor     { return kui_make_anchor(self, kKuiAttrLeft, NO, NO); }
+- (id)rightAnchor    { return kui_make_anchor(self, kKuiAttrRight, NO, NO); }
+- (id)topAnchor      { return kui_make_anchor(self, kKuiAttrTop, NO, YES); }
+- (id)bottomAnchor   { return kui_make_anchor(self, kKuiAttrBottom, NO, YES); }
+- (id)widthAnchor    { return kui_make_anchor(self, kKuiAttrWidth, YES, NO); }
+- (id)heightAnchor   { return kui_make_anchor(self, kKuiAttrHeight, YES, YES); }
+- (id)centerXAnchor  { return kui_make_anchor(self, kKuiAttrCenterX, NO, NO); }
+- (id)centerYAnchor  { return kui_make_anchor(self, kKuiAttrCenterY, NO, YES); }
+
+@end
+
+@implementation UIKeyboardLayoutGuide {
+    BOOL _followsUndockedKeyboard;
+}
+@synthesize followsUndockedKeyboard = _followsUndockedKeyboard;
+@end
+
+@implementation UIPopoverPresentationController {
+    __unsafe_unretained UIView *_sourceView;
+    CGRect _sourceRect;
+    NSUInteger _permittedArrowDirections;
+}
+@synthesize sourceView = _sourceView;
+@synthesize sourceRect = _sourceRect;
+@synthesize permittedArrowDirections = _permittedArrowDirections;
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        _permittedArrowDirections = 0xFu;
+    }
+    return self;
+}
+@end
+
 /* --- UIResponder --- */
 
 @implementation UIResponder {
     BOOL _isFirstResponder;
+    UITextInputAssistantItem *_inputAssistantItem;
 }
 
 - (void)dealloc
@@ -752,8 +1082,18 @@ static UIFocusSystem *gKuiFocusSys = nil;
         [[UIApplication sharedApplication] kidoClearResponderIfMatches:self];
     }
     [UIFocusSystem kidoClearFocusedItemIfMatches:self];
+    KUI_RELEASE(_inputAssistantItem);
     KUI_SUPER_DEALLOC();
 }
+
+- (UIView *)inputAccessoryView { return nil; }
+- (UITextInputAssistantItem *)inputAssistantItem
+{
+    if (!_inputAssistantItem)
+        _inputAssistantItem = [[UITextInputAssistantItem alloc] init];
+    return _inputAssistantItem;
+}
+- (void)reloadInputViews {}
 
 - (UIResponder *)nextResponder { return nil; }
 - (BOOL)canBecomeFirstResponder { return NO; }
@@ -877,7 +1217,18 @@ static UIFocusSystem *gKuiFocusSys = nil;
     BOOL _userInteractionEnabled;
     NSInteger _tag;
     UIEdgeInsets _layoutMargins;
+    BOOL _insetsLayoutMarginsFromSafeArea;
+    BOOL _preservesSuperviewLayoutMargins;
     UIEdgeInsets _safeAreaInsets;
+    UILayoutGuide *_safeAreaLayoutGuide;
+    UIKeyboardLayoutGuide *_keyboardLayoutGuide;
+    UIUserInterfaceStyle _overrideUserInterfaceStyle;
+    id _focusEffect;
+    float _huggingPriorityH;
+    float _huggingPriorityV;
+    float _compressionPriorityH;
+    float _compressionPriorityV;
+    NSMutableArray *_constraints;
     UITraitCollection *_traitCollection;
     __unsafe_unretained UIView *_superview;
     NSMutableArray *_subviews;
@@ -887,6 +1238,7 @@ static UIFocusSystem *gKuiFocusSys = nil;
     NSMutableArray *_interactions;
     NSString *_accessibilityLabel;
     NSString *_accessibilityIdentifier;
+    NSString *_accessibilityValue;
     UIAccessibilityTraits _accessibilityTraits;
     BOOL _isAccessibilityElement;
     BOOL _needsLayout;
@@ -900,11 +1252,16 @@ static UIFocusSystem *gKuiFocusSys = nil;
 @synthesize userInteractionEnabled = _userInteractionEnabled;
 @synthesize tag = _tag;
 @synthesize layoutMargins = _layoutMargins;
+@synthesize insetsLayoutMarginsFromSafeArea = _insetsLayoutMarginsFromSafeArea;
+@synthesize preservesSuperviewLayoutMargins = _preservesSuperviewLayoutMargins;
 @synthesize safeAreaInsets = _safeAreaInsets;
+@synthesize overrideUserInterfaceStyle = _overrideUserInterfaceStyle;
+@synthesize focusEffect = _focusEffect;
 @synthesize superview = _superview;
 @synthesize window = _window;
 @synthesize accessibilityLabel = _accessibilityLabel;
 @synthesize accessibilityIdentifier = _accessibilityIdentifier;
+@synthesize accessibilityValue = _accessibilityValue;
 @synthesize accessibilityTraits = _accessibilityTraits;
 @synthesize isAccessibilityElement = _isAccessibilityElement;
 
@@ -934,7 +1291,13 @@ static UIFocusSystem *gKuiFocusSys = nil;
         _translatesAutoresizingMaskIntoConstraints = YES;
         _userInteractionEnabled = YES;
         _layoutMargins = UIEdgeInsetsMake(8.0, 8.0, 8.0, 8.0);
+        _insetsLayoutMarginsFromSafeArea = YES;
         _safeAreaInsets = UIEdgeInsetsZero;
+        _huggingPriorityH = 250.0f;
+        _huggingPriorityV = 250.0f;
+        _compressionPriorityH = 750.0f;
+        _compressionPriorityV = 750.0f;
+        _constraints = [[NSMutableArray alloc] init];
         _traitCollection = KUI_COPY([UITraitCollection currentTraitCollection]);
         _subviews = [[NSMutableArray alloc] init];
         _gestureRecognizers = [[NSMutableArray alloc] init];
@@ -945,6 +1308,13 @@ static UIFocusSystem *gKuiFocusSys = nil;
 
 - (void)dealloc
 {
+#ifdef __PUREDARWIN__
+    [NSLayoutConstraint kidoDetachLayoutItem:self];
+#endif
+    if (_safeAreaLayoutGuide)
+        _safeAreaLayoutGuide.owningView = nil;
+    if (_keyboardLayoutGuide)
+        _keyboardLayoutGuide.owningView = nil;
     if (_window)
         [_window kidoViewWillDetach:self];
     NSArray *subSnap = KUI_COPY(_subviews);
@@ -968,13 +1338,332 @@ static UIFocusSystem *gKuiFocusSys = nil;
     KUI_RELEASE(_layer);
     KUI_RELEASE(_backgroundColor);
     KUI_RELEASE(_tintColor);
+    KUI_RELEASE(_safeAreaLayoutGuide);
+    KUI_RELEASE(_keyboardLayoutGuide);
+    KUI_RELEASE(_focusEffect);
+    KUI_RELEASE(_constraints);
     KUI_RELEASE(_traitCollection);
     KUI_RELEASE(_subviews);
     KUI_RELEASE(_gestureRecognizers);
     KUI_RELEASE(_interactions);
     KUI_RELEASE(_accessibilityLabel);
     KUI_RELEASE(_accessibilityIdentifier);
+    KUI_RELEASE(_accessibilityValue);
     KUI_SUPER_DEALLOC();
+}
+
+- (UILayoutGuide *)safeAreaLayoutGuide
+{
+    if (!_safeAreaLayoutGuide)
+        _safeAreaLayoutGuide = [[UILayoutGuide alloc] initWithKidoOwningView:self kind:1];
+    return _safeAreaLayoutGuide;
+}
+
+- (UIKeyboardLayoutGuide *)keyboardLayoutGuide
+{
+    if (!_keyboardLayoutGuide)
+        _keyboardLayoutGuide = [[UIKeyboardLayoutGuide alloc] initWithKidoOwningView:self kind:2];
+    return _keyboardLayoutGuide;
+}
+
+- (NSInteger)effectiveUserInterfaceLayoutDirection { return 0; }
+- (id)coordinateSpace { return self; }
+
+- (id)leadingAnchor  { return kui_make_anchor(self, kKuiAttrLeading, NO, NO); }
+- (id)trailingAnchor { return kui_make_anchor(self, kKuiAttrTrailing, NO, NO); }
+- (id)leftAnchor     { return kui_make_anchor(self, kKuiAttrLeft, NO, NO); }
+- (id)rightAnchor    { return kui_make_anchor(self, kKuiAttrRight, NO, NO); }
+- (id)topAnchor      { return kui_make_anchor(self, kKuiAttrTop, NO, YES); }
+- (id)bottomAnchor   { return kui_make_anchor(self, kKuiAttrBottom, NO, YES); }
+- (id)widthAnchor    { return kui_make_anchor(self, kKuiAttrWidth, YES, NO); }
+- (id)heightAnchor   { return kui_make_anchor(self, kKuiAttrHeight, YES, YES); }
+- (id)centerXAnchor  { return kui_make_anchor(self, kKuiAttrCenterX, NO, NO); }
+- (id)centerYAnchor  { return kui_make_anchor(self, kKuiAttrCenterY, NO, YES); }
+
+- (NSArray *)constraints
+{
+    NSArray *snap = KUI_COPY(_constraints);
+    return KUI_AUTORELEASE(snap);
+}
+
+- (void)addConstraint:(id)constraint
+{
+    if (!constraint) return;
+    if ([_constraints indexOfObjectIdenticalTo:constraint] == NSNotFound) {
+        [_constraints addObject:constraint];
+        if ([constraint respondsToSelector:@selector(_setOwner:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(constraint, @selector(_setOwner:), self);
+        [self setNeedsLayout];
+    }
+}
+
+- (void)removeConstraint:(id)constraint
+{
+    if (!constraint) return;
+    if ([_constraints indexOfObjectIdenticalTo:constraint] != NSNotFound) {
+        if ([constraint respondsToSelector:@selector(_setOwner:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(constraint, @selector(_setOwner:), nil);
+        [_constraints removeObjectIdenticalTo:constraint];
+        [self setNeedsLayout];
+    }
+}
+
+- (void)setContentHuggingPriority:(float)priority forAxis:(NSInteger)axis
+{
+    if (axis == 0) _huggingPriorityH = priority;
+    else _huggingPriorityV = priority;
+}
+
+- (float)contentHuggingPriorityForAxis:(NSInteger)axis
+{
+    return (axis == 0) ? _huggingPriorityH : _huggingPriorityV;
+}
+
+- (void)setContentCompressionResistancePriority:(float)priority forAxis:(NSInteger)axis
+{
+    if (axis == 0) _compressionPriorityH = priority;
+    else _compressionPriorityV = priority;
+}
+
+- (float)contentCompressionResistancePriorityForAxis:(NSInteger)axis
+{
+    return (axis == 0) ? _compressionPriorityH : _compressionPriorityV;
+}
+
+static UIView *kui_view_for_layout_item(id item)
+{
+    if ([item isKindOfClass:[UIView class]])
+        return (UIView *)item;
+    if ([item isKindOfClass:[UILayoutGuide class]])
+        return ((UILayoutGuide *)item).owningView;
+    return nil;
+}
+
+- (UIView *)kuiCommonAncestorWithView:(UIView *)other
+{
+    if (!other || other == self) return self;
+    UIView *a = self;
+    uint32_t da = 0u;
+    while (a && da < kUiMaxTreeDepth) {
+        UIView *b = other;
+        uint32_t db = 0u;
+        while (b && db < kUiMaxTreeDepth) {
+            if (a == b) return a;
+            b = b->_superview;
+            db++;
+        }
+        a = a->_superview;
+        da++;
+    }
+    return _superview ?: self;
+}
+
+- (void)kidoLayoutConstraintDidActivate:(id)constraint
+{
+    if (!constraint) return;
+    id item1 = [constraint respondsToSelector:@selector(firstItem)]
+                   ? ((id (*)(id, SEL))objc_msgSend)(constraint, @selector(firstItem))
+                   : nil;
+    id item2 = [constraint respondsToSelector:@selector(secondItem)]
+                   ? ((id (*)(id, SEL))objc_msgSend)(constraint, @selector(secondItem))
+                   : nil;
+    UIView *v1 = kui_view_for_layout_item(item1);
+    UIView *v2 = kui_view_for_layout_item(item2);
+    UIView *host = nil;
+    if (v1 && v2)
+        host = [v1 kuiCommonAncestorWithView:v2];
+    else
+        host = v1 ?: v2 ?: self;
+    [host addConstraint:constraint];
+}
+
+- (void)kidoLayoutConstraintDidDeactivate:(id)constraint
+{
+    if (!constraint) return;
+    [self removeConstraint:constraint];
+    if (_superview)
+        [_superview removeConstraint:constraint];
+}
+
+- (void)_pdLayoutConstraints
+{
+    [self setNeedsLayout];
+    [self kidoSolveLayoutConstraints];
+}
+
+typedef struct kui_solved_box {
+    BOOL hasL, hasR, hasT, hasB, hasCX, hasCY, hasW, hasH;
+    CGFloat l, r, t, b, cx, cy, w, h;
+} kui_solved_box_t;
+
+static CGRect kui_rect_for_ref_item(UIView *container, id refItem)
+{
+    if (!refItem) return KUI_RECT_ZERO;
+    if (refItem == container)
+        return container.bounds;
+    if ([refItem isKindOfClass:[UILayoutGuide class]]) {
+        UILayoutGuide *g = (UILayoutGuide *)refItem;
+        CGRect lf = g.layoutFrame;
+        UIView *owner = g.owningView;
+        if (!owner || owner == container)
+            return lf;
+        return [owner convertRect:lf toView:container];
+    }
+    if ([refItem isKindOfClass:[UIView class]]) {
+        UIView *rv = (UIView *)refItem;
+        if (rv->_superview == container)
+            return rv.frame;
+        return [rv convertRect:rv.bounds toView:container];
+    }
+    return KUI_RECT_ZERO;
+}
+
+static CGFloat kui_attr_value_from_rect(CGRect r, NSInteger attr)
+{
+    switch (attr) {
+    case kKuiAttrLeft:
+    case kKuiAttrLeading:  return r.origin.x;
+    case kKuiAttrRight:
+    case kKuiAttrTrailing: return r.origin.x + r.size.width;
+    case kKuiAttrTop:      return r.origin.y;
+    case kKuiAttrBottom:   return r.origin.y + r.size.height;
+    case kKuiAttrWidth:    return r.size.width;
+    case kKuiAttrHeight:   return r.size.height;
+    case kKuiAttrCenterX:  return r.origin.x + r.size.width * 0.5;
+    case kKuiAttrCenterY:  return r.origin.y + r.size.height * 0.5;
+    default:               return 0.0;
+    }
+}
+
+static void kui_apply_constraint_to_box(kui_solved_box_t *box, NSInteger attr, CGFloat val)
+{
+    if (!isfinite((double)val)) return;
+    switch (attr) {
+    case kKuiAttrLeft:
+    case kKuiAttrLeading:  box->hasL = YES;  box->l = val; break;
+    case kKuiAttrRight:
+    case kKuiAttrTrailing: box->hasR = YES;  box->r = val; break;
+    case kKuiAttrTop:      box->hasT = YES;  box->t = val; break;
+    case kKuiAttrBottom:   box->hasB = YES;  box->b = val; break;
+    case kKuiAttrWidth:    box->hasW = YES;  box->w = val; break;
+    case kKuiAttrHeight:   box->hasH = YES;  box->h = val; break;
+    case kKuiAttrCenterX:  box->hasCX = YES; box->cx = val; break;
+    case kKuiAttrCenterY:  box->hasCY = YES; box->cy = val; break;
+    default: break;
+    }
+}
+
+- (void)kidoSolveLayoutConstraints
+{
+    if (_subviews.count == 0u && _constraints.count == 0u)
+        return;
+
+    NSArray *subSnap = KUI_COPY(_subviews);
+    NSArray *ownSnap = KUI_COPY(_constraints);
+
+    /* Multi-pass solver so sibling-to-sibling constraints converge cleanly. */
+    for (int pass = 0; pass < 3; pass++) {
+        BOOL anyChanged = NO;
+        for (UIView *sv in subSnap) {
+            kui_solved_box_t box;
+            memset(&box, 0, sizeof(box));
+            BOOL touched = NO;
+
+            /* Inspect container constraints and self-dimension constraints on sv. */
+            NSArray *svOwn = KUI_COPY(sv->_constraints);
+            for (int listIdx = 0; listIdx < 2; listIdx++) {
+                NSArray *clist = (listIdx == 0) ? ownSnap : svOwn;
+                for (id c in clist) {
+                    BOOL active = [c respondsToSelector:@selector(isActive)]
+                                      ? ((BOOL (*)(id, SEL))objc_msgSend)(c, @selector(isActive))
+                                      : YES;
+                    if (!active) continue;
+                    id item1 = ((id (*)(id, SEL))objc_msgSend)(c, @selector(firstItem));
+                    id item2 = ((id (*)(id, SEL))objc_msgSend)(c, @selector(secondItem));
+                    NSInteger a1 = ((NSInteger (*)(id, SEL))objc_msgSend)(c, @selector(firstAttribute));
+                    NSInteger a2 = ((NSInteger (*)(id, SEL))objc_msgSend)(c, @selector(secondAttribute));
+                    NSInteger rel = ((NSInteger (*)(id, SEL))objc_msgSend)(c, @selector(relation));
+                    CGFloat mult = ((CGFloat (*)(id, SEL))objc_msgSend)(c, @selector(multiplier));
+                    CGFloat k = ((CGFloat (*)(id, SEL))objc_msgSend)(c, @selector(constant));
+                    if (rel != 0) continue; /* Exact equality constraints drive frame geometry. */
+                    if (!isfinite((double)mult) || !isfinite((double)k)) continue;
+
+                    if (item1 == sv) {
+                        CGFloat refVal = item2 ? kui_attr_value_from_rect(kui_rect_for_ref_item(self, item2), a2) : 0.0;
+                        kui_apply_constraint_to_box(&box, a1, refVal * mult + k);
+                        touched = YES;
+                    } else if (item2 == sv && (item1 == self || ([item1 isKindOfClass:[UILayoutGuide class]] && ((UILayoutGuide *)item1).owningView == self))) {
+                        if (fabs((double)mult) > 1e-6) {
+                            CGFloat refVal = kui_attr_value_from_rect(kui_rect_for_ref_item(self, item1), a1);
+                            kui_apply_constraint_to_box(&box, a2, (refVal - k) / mult);
+                            touched = YES;
+                        }
+                    }
+                }
+            }
+            KUI_RELEASE(svOwn);
+
+            if (!touched) continue;
+
+            CGRect cur = sv.frame;
+            CGRect next = cur;
+            if (box.hasL && box.hasR) {
+                next.origin.x = box.l;
+                next.size.width = (CGFloat)fmax(0.0, (double)(box.r - box.l));
+            } else if (box.hasL && box.hasW) {
+                next.origin.x = box.l;
+                next.size.width = (CGFloat)fmax(0.0, (double)box.w);
+            } else if (box.hasR && box.hasW) {
+                next.size.width = (CGFloat)fmax(0.0, (double)box.w);
+                next.origin.x = box.r - next.size.width;
+            } else if (box.hasCX && box.hasW) {
+                next.size.width = (CGFloat)fmax(0.0, (double)box.w);
+                next.origin.x = box.cx - next.size.width * 0.5;
+            } else if (box.hasCX) {
+                next.origin.x = box.cx - next.size.width * 0.5;
+            } else if (box.hasL) {
+                next.origin.x = box.l;
+            } else if (box.hasR) {
+                next.origin.x = box.r - next.size.width;
+            } else if (box.hasW) {
+                next.size.width = (CGFloat)fmax(0.0, (double)box.w);
+            }
+
+            if (box.hasT && box.hasB) {
+                next.origin.y = box.t;
+                next.size.height = (CGFloat)fmax(0.0, (double)(box.b - box.t));
+            } else if (box.hasT && box.hasH) {
+                next.origin.y = box.t;
+                next.size.height = (CGFloat)fmax(0.0, (double)box.h);
+            } else if (box.hasB && box.hasH) {
+                next.size.height = (CGFloat)fmax(0.0, (double)box.h);
+                next.origin.y = box.b - next.size.height;
+            } else if (box.hasCY && box.hasH) {
+                next.size.height = (CGFloat)fmax(0.0, (double)box.h);
+                next.origin.y = box.cy - next.size.height * 0.5;
+            } else if (box.hasCY) {
+                next.origin.y = box.cy - next.size.height * 0.5;
+            } else if (box.hasT) {
+                next.origin.y = box.t;
+            } else if (box.hasB) {
+                next.origin.y = box.b - next.size.height;
+            } else if (box.hasH) {
+                next.size.height = (CGFloat)fmax(0.0, (double)box.h);
+            }
+
+            if (fabs((double)(next.origin.x - cur.origin.x)) > 1e-4 ||
+                fabs((double)(next.origin.y - cur.origin.y)) > 1e-4 ||
+                fabs((double)(next.size.width - cur.size.width)) > 1e-4 ||
+                fabs((double)(next.size.height - cur.size.height)) > 1e-4) {
+                sv.frame = next;
+                anyChanged = YES;
+            }
+        }
+        if (!anyChanged) break;
+    }
+
+    KUI_RELEASE(ownSnap);
+    KUI_RELEASE(subSnap);
 }
 
 - (UIResponder *)nextResponder
@@ -1259,6 +1948,20 @@ static UIFocusSystem *gKuiFocusSys = nil;
     if (!parent) return;
     KUI_HOLD_LOCAL(holdSelf, self);
     [self willMoveToSuperview:nil];
+    for (NSInteger i = (NSInteger)parent->_constraints.count - 1; i >= 0; i--) {
+        id c = parent->_constraints[(NSUInteger)i];
+        id i1 = [c respondsToSelector:@selector(firstItem)]
+                    ? ((id (*)(id, SEL))objc_msgSend)(c, @selector(firstItem))
+                    : nil;
+        id i2 = [c respondsToSelector:@selector(secondItem)]
+                    ? ((id (*)(id, SEL))objc_msgSend)(c, @selector(secondItem))
+                    : nil;
+        if (kui_view_for_layout_item(i1) == self || kui_view_for_layout_item(i2) == self) {
+            if ([c respondsToSelector:@selector(_setOwner:)])
+                ((void (*)(id, SEL, id))objc_msgSend)(c, @selector(_setOwner:), nil);
+            [parent->_constraints removeObjectAtIndex:(NSUInteger)i];
+        }
+    }
     [parent->_subviews removeObjectIdenticalTo:self];
     _superview = nil;
     [_layer removeFromSuperlayer];
@@ -1318,6 +2021,7 @@ static UIFocusSystem *gKuiFocusSys = nil;
         _needsLayout = NO;
         if (_viewController)
             [_viewController viewWillLayoutSubviews];
+        [self kidoSolveLayoutConstraints];
         [self layoutSubviews];
         if (_viewController)
             [_viewController viewDidLayoutSubviews];
@@ -1333,7 +2037,10 @@ static UIFocusSystem *gKuiFocusSys = nil;
     [self kuiLayoutIfNeededDepth:0u];
 }
 
-- (void)layoutSubviews {}
+- (void)layoutSubviews
+{
+    [self kidoSolveLayoutConstraints];
+}
 
 - (void)setNeedsDisplay
 {
@@ -1406,6 +2113,46 @@ static UIFocusSystem *gKuiFocusSys = nil;
 {
     CGPoint o = [self convertPoint:rect.origin fromView:view];
     return CGRectMake(o.x, o.y, rect.size.width, rect.size.height);
+}
+
+- (CGPoint)convertPoint:(CGPoint)point toCoordinateSpace:(id)coordinateSpace
+{
+    if ([coordinateSpace isKindOfClass:[UIView class]])
+        return [self convertPoint:point toView:(UIView *)coordinateSpace];
+    return [self convertPoint:point toView:nil];
+}
+
+- (CGPoint)convertPoint:(CGPoint)point fromCoordinateSpace:(id)coordinateSpace
+{
+    if ([coordinateSpace isKindOfClass:[UIView class]])
+        return [self convertPoint:point fromView:(UIView *)coordinateSpace];
+    return [self convertPoint:point fromView:nil];
+}
+
+- (CGRect)convertRect:(CGRect)rect toCoordinateSpace:(id)coordinateSpace
+{
+    CGPoint o = [self convertPoint:rect.origin toCoordinateSpace:coordinateSpace];
+    return CGRectMake(o.x, o.y, rect.size.width, rect.size.height);
+}
+
+- (CGRect)convertRect:(CGRect)rect fromCoordinateSpace:(id)coordinateSpace
+{
+    CGPoint o = [self convertPoint:rect.origin fromCoordinateSpace:coordinateSpace];
+    return CGRectMake(o.x, o.y, rect.size.width, rect.size.height);
+}
+
+- (BOOL)drawViewHierarchyInRect:(CGRect)rect afterScreenUpdates:(BOOL)afterUpdates
+{
+    (void)afterUpdates;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return NO;
+    const kido_ui_cg_vtable_t *cg = kui_cg();
+    if (cg->ctxSaveGState) cg->ctxSaveGState(ctx);
+    if (cg->ctxTranslateCTM && (rect.origin.x != 0.0 || rect.origin.y != 0.0))
+        cg->ctxTranslateCTM(ctx, rect.origin.x, rect.origin.y);
+    [self kidoRenderIntoCGContext:ctx];
+    if (cg->ctxRestoreGState) cg->ctxRestoreGState(ctx);
+    return YES;
 }
 
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event
@@ -1540,9 +2287,46 @@ static UIFocusSystem *gKuiFocusSys = nil;
     if (completion) completion(YES);
 }
 
++ (void)animateWithDuration:(NSTimeInterval)duration
+                      delay:(NSTimeInterval)delay
+                    options:(NSUInteger)options
+                 animations:(void (^)(void))animations
+                 completion:(void (^)(BOOL))completion
+{
+    (void)duration; (void)delay; (void)options;
+    if (animations) animations();
+    if (completion) completion(YES);
+}
+
++ (void)animateWithDuration:(NSTimeInterval)duration
+                      delay:(NSTimeInterval)delay
+     usingSpringWithDamping:(CGFloat)dampingRatio
+      initialSpringVelocity:(CGFloat)velocity
+                    options:(NSUInteger)options
+                 animations:(void (^)(void))animations
+                 completion:(void (^)(BOOL))completion
+{
+    (void)duration; (void)delay; (void)dampingRatio; (void)velocity; (void)options;
+    if (animations) animations();
+    if (completion) completion(YES);
+}
+
 + (void)performWithoutAnimation:(void (^)(void))actionsWithoutAnimation
 {
     if (actionsWithoutAnimation) actionsWithoutAnimation();
+}
+
+static CAIOSurfaceLayer *kui_find_iosurface_in_layer(CALayer *layer, uint32_t depth)
+{
+    if (!layer || depth >= kUiMaxTreeDepth || layer.isHidden) return nil;
+    NSArray *subs = layer.sublayers;
+    for (NSInteger i = (NSInteger)subs.count - 1; i >= 0; i--) {
+        CAIOSurfaceLayer *hit = kui_find_iosurface_in_layer(subs[(NSUInteger)i], depth + 1u);
+        if (hit) return hit;
+    }
+    if ([layer isKindOfClass:[CAIOSurfaceLayer class]])
+        return (CAIOSurfaceLayer *)layer;
+    return nil;
 }
 
 - (CAIOSurfaceLayer *)kidoFindIOSurfaceLayerDepth:(uint32_t)depth
@@ -1556,9 +2340,7 @@ static UIFocusSystem *gKuiFocusSys = nil;
     }
     KUI_RELEASE(subSnap);
     if (found) return found;
-    if ([_layer isKindOfClass:[CAIOSurfaceLayer class]])
-        return (CAIOSurfaceLayer *)_layer;
-    return nil;
+    return kui_find_iosurface_in_layer(_layer, depth);
 }
 
 - (CAIOSurfaceLayer *)kidoFindIOSurfaceLayer
@@ -1694,12 +2476,16 @@ static UIFocusSystem *gKuiFocusSys = nil;
     BOOL _enabled;
     BOOL _selected;
     BOOL _highlighted;
+    BOOL _showsMenuAsPrimaryAction;
+    UIMenu *_menu;
 }
 
 @synthesize titleLabel = _titleLabel;
 @synthesize enabled = _enabled;
 @synthesize selected = _selected;
 @synthesize highlighted = _highlighted;
+@synthesize showsMenuAsPrimaryAction = _showsMenuAsPrimaryAction;
+@synthesize menu = _menu;
 
 + (instancetype)buttonWithType:(UIButtonType)buttonType
 {
@@ -1730,6 +2516,7 @@ static UIFocusSystem *gKuiFocusSys = nil;
     KUI_RELEASE(_titleColors);
     KUI_RELEASE(_images);
     KUI_RELEASE(_actions);
+    KUI_RELEASE(_menu);
     KUI_SUPER_DEALLOC();
 }
 
@@ -1866,10 +2653,14 @@ static NSUInteger kui_sel_arg_count(SEL sel)
 @implementation UICollectionView {
     id _collectionViewLayout;
     __unsafe_unretained id _dataSource;
+    __unsafe_unretained id _dropDelegate;
+    BOOL _allowsMultipleSelection;
 }
 
 @synthesize collectionViewLayout = _collectionViewLayout;
 @synthesize dataSource = _dataSource;
+@synthesize dropDelegate = _dropDelegate;
+@synthesize allowsMultipleSelection = _allowsMultipleSelection;
 
 - (instancetype)initWithFrame:(CGRect)frame collectionViewLayout:(id)layout
 {
@@ -1977,7 +2768,11 @@ static NSUInteger kui_sel_arg_count(SEL sel)
     NSMutableArray *_childViewControllers;
     UIViewController *_presentedViewController;
     __unsafe_unretained UIViewController *_presentingViewController;
+    BOOL _beingPresented;
+    BOOL _beingDismissed;
     NSInteger _modalPresentationStyle;
+    NSInteger _modalTransitionStyle;
+    UIPopoverPresentationController *_popoverPresentationController;
 }
 
 @synthesize title = _title;
@@ -1985,7 +2780,10 @@ static NSUInteger kui_sel_arg_count(SEL sel)
 @synthesize parentViewController = _parentViewController;
 @synthesize presentedViewController = _presentedViewController;
 @synthesize presentingViewController = _presentingViewController;
+@synthesize beingPresented = _beingPresented;
+@synthesize beingDismissed = _beingDismissed;
 @synthesize modalPresentationStyle = _modalPresentationStyle;
+@synthesize modalTransitionStyle = _modalTransitionStyle;
 
 - (instancetype)init
 {
@@ -2019,8 +2817,18 @@ static NSUInteger kui_sel_arg_count(SEL sel)
     KUI_RELEASE(_title);
     KUI_RELEASE(_childViewControllers);
     KUI_RELEASE(_presentedViewController);
+    KUI_RELEASE(_popoverPresentationController);
     KUI_SUPER_DEALLOC();
 }
+
+- (UIPopoverPresentationController *)popoverPresentationController
+{
+    if (!_popoverPresentationController)
+        _popoverPresentationController = [[UIPopoverPresentationController alloc] init];
+    return _popoverPresentationController;
+}
+
+- (id)transitionCoordinator { return nil; }
 
 - (UIResponder *)nextResponder
 {

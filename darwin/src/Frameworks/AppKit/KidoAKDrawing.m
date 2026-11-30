@@ -7,7 +7,9 @@
  */
 #import "KidoAppKitInternal.h"
 
+#include <dlfcn.h>
 #include <math.h>
+#include <objc/message.h>
 #include <string.h>
 
 /* --- NSShadow --- */
@@ -917,8 +919,10 @@ static CGImageRef kak_render_symbol_cgimage(NSString *symbolName, NSSize sz, NSI
     }
     if (_cgImage)
         CGContextDrawImage(_focusCtx, CGRectMake(0.0, 0.0, w, h), _cgImage);
-    KAK_RELEASE(_prevFocusGC);
-    _prevFocusGC = KAK_RETAIN([NSGraphicsContext currentContext]);
+    NSGraphicsContext *prevNext = KAK_RETAIN([NSGraphicsContext currentContext]);
+    NSGraphicsContext *prevOld = _prevFocusGC;
+    _prevFocusGC = prevNext;
+    KAK_RELEASE(prevOld);
     NSGraphicsContext *gc = [NSGraphicsContext graphicsContextWithCGContext:_focusCtx flipped:flipped];
     [NSGraphicsContext setCurrentContext:gc];
     _focusLocked = YES;
@@ -1018,14 +1022,60 @@ static CGImageRef kak_render_symbol_cgimage(NSString *symbolName, NSSize sz, NSI
 
 /* --- NSString (KidoAppKitDrawing) --- */
 
+static NSFont *kak_resolve_attr_font(NSDictionary *attrs)
+{
+    id raw = attrs ? attrs[NSFontAttributeName] : nil;
+    if ([raw isKindOfClass:[NSFont class]])
+        return (NSFont *)raw;
+    if (raw && [raw respondsToSelector:@selector(fontName)] && [raw respondsToSelector:@selector(pointSize)]) {
+        NSString *name = [raw fontName];
+        CGFloat sz = ((CGFloat (*)(id, SEL))objc_msgSend)(raw, @selector(pointSize));
+        if (name.length > 0u && isfinite((double)sz) && sz > 0.0) {
+            NSFont *f = [NSFont fontWithName:name size:sz];
+            if (f) return f;
+        }
+        if (isfinite((double)sz) && sz > 0.0)
+            return [NSFont systemFontOfSize:sz];
+    }
+    return [NSFont systemFontOfSize:13.0];
+}
+
+static NSColor *kak_resolve_attr_color(NSDictionary *attrs)
+{
+    id raw = attrs ? attrs[NSForegroundColorAttributeName] : nil;
+    if ([raw isKindOfClass:[NSColor class]])
+        return (NSColor *)raw;
+    if (raw && [raw respondsToSelector:@selector(getRed:green:blue:alpha:)]) {
+        CGFloat r = 0.0, g = 0.0, b = 0.0, a = 1.0;
+        if (((BOOL (*)(id, SEL, CGFloat *, CGFloat *, CGFloat *, CGFloat *))objc_msgSend)(
+                raw, @selector(getRed:green:blue:alpha:), &r, &g, &b, &a)) {
+            return [NSColor colorWithRed:r green:g blue:b alpha:a];
+        }
+    }
+    return [NSColor labelColor];
+}
+
+static CGContextRef kak_current_drawing_cgcontext(void)
+{
+    CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
+    if (ctx) return ctx;
+    typedef CGContextRef (*kui_get_ctx_fn)(void);
+    static kui_get_ctx_fn sUiGetCtx = NULL;
+    static int sProbed = 0;
+    if (!sProbed) {
+        void *p = dlsym(RTLD_DEFAULT, "UIGraphicsGetCurrentContext");
+        memcpy(&sUiGetCtx, &p, sizeof(p));
+        sProbed = 1;
+    }
+    return sUiGetCtx ? sUiGetCtx() : NULL;
+}
+
 @implementation NSString (KidoAppKitDrawing)
 
 - (NSSize)sizeWithAttributes:(NSDictionary *)attrs
 {
     if (self.length == 0u) return NSZeroSize;
-    NSFont *font = [attrs[NSFontAttributeName] isKindOfClass:[NSFont class]]
-                       ? (NSFont *)attrs[NSFontAttributeName]
-                       : [NSFont systemFontOfSize:13.0];
+    NSFont *font = kak_resolve_attr_font(attrs);
     NSDictionary *useAttrs = @{ NSFontAttributeName: font };
     NSAttributedString *as = [[NSAttributedString alloc] initWithString:self attributes:useAttrs];
     CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)as);
@@ -1040,22 +1090,46 @@ static CGImageRef kak_render_symbol_cgimage(NSString *symbolName, NSSize sz, NSI
     return NSMakeSize((CGFloat)w, h);
 }
 
+- (CGRect)boundingRectWithSize:(CGSize)size
+                       options:(NSInteger)options
+                    attributes:(NSDictionary *)attrs
+                       context:(id)context
+{
+    (void)options;
+    (void)context;
+    NSSize sz = [self sizeWithAttributes:attrs];
+    CGFloat maxW = (isfinite((double)size.width) && size.width > 0.0) ? size.width : 1e9;
+    CGFloat maxH = (isfinite((double)size.height) && size.height > 0.0) ? size.height : 1e9;
+    CGFloat w = sz.width;
+    CGFloat h = sz.height;
+    if (w > maxW && maxW > 1.0 && (options & 1)) {
+        double lines = ceil((double)w / (double)maxW);
+        if (!isfinite(lines) || lines < 1.0) lines = 1.0;
+        w = maxW;
+        h = (CGFloat)fmin((double)maxH, (double)sz.height * lines);
+    }
+    return CGRectMake(0.0, 0.0, w, h);
+}
+
 - (void)drawInRect:(NSRect)rect withAttributes:(NSDictionary *)attrs
 {
     if (self.length == 0u) return;
-    CGContextRef ctx = [NSGraphicsContext currentContext].CGContext;
+    CGContextRef ctx = kak_current_drawing_cgcontext();
     if (!ctx) return;
-    NSFont *font = [attrs[NSFontAttributeName] isKindOfClass:[NSFont class]]
-                       ? (NSFont *)attrs[NSFontAttributeName]
-                       : [NSFont systemFontOfSize:13.0];
-    NSColor *col = [attrs[NSForegroundColorAttributeName] isKindOfClass:[NSColor class]]
-                       ? (NSColor *)attrs[NSForegroundColorAttributeName]
-                       : [NSColor labelColor];
+    NSFont *font = kak_resolve_attr_font(attrs);
+    NSColor *col = kak_resolve_attr_color(attrs);
     NSTextAlignment align = NSTextAlignmentLeft;
     id ps = attrs[NSParagraphStyleAttributeName];
     if ([ps isKindOfClass:[NSParagraphStyle class]])
         align = [(NSParagraphStyle *)ps alignment];
     KidoAKDrawCTText(ctx, self, font, col, rect, align);
+}
+
+- (void)drawAtPoint:(CGPoint)point withAttributes:(NSDictionary *)attrs
+{
+    if (self.length == 0u) return;
+    NSSize sz = [self sizeWithAttributes:attrs];
+    [self drawInRect:NSMakeRect(point.x, point.y, sz.width, sz.height) withAttributes:attrs];
 }
 
 @end

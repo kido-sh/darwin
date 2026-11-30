@@ -4,10 +4,30 @@
  */
 #include "IOSurface.h"
 
+#if defined(__has_include)
+#if __has_include(<CoreFoundation/CFRuntime.h>)
+#define KIDO_IOSURFACE_HAS_CFRUNTIME 1
+#include <CoreFoundation/CFRuntime.h>
+#endif
+#endif
+#ifndef KIDO_IOSURFACE_HAS_CFRUNTIME
+#define KIDO_IOSURFACE_HAS_CFRUNTIME 0
+#endif
+
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if KIDO_IOSURFACE_HAS_CFRUNTIME
+_Static_assert(sizeof(CFRuntimeBase) == 16, "CFRuntimeBase must be 16 bytes on 64-bit Darwin");
+_Static_assert(offsetof(kido_iosurface_abi_t, magic) == sizeof(CFRuntimeBase),
+               "kido_iosurface_abi_t.magic must immediately follow CFRuntimeBase");
+#else
+_Static_assert(offsetof(kido_iosurface_abi_t, magic) == 16,
+               "kido_iosurface_abi_t.magic must immediately follow 16-byte CFRuntimeBase");
+#endif
 
 enum {
     kIOSurfRowAlign   = 16u,
@@ -49,6 +69,60 @@ const CFStringRef kIOSurfaceColorSpace       = CFSTR("IOSurfaceColorSpace");
 #endif
 
 static atomic_uint gNextSurfaceId = 1u;
+
+static void kido_iosurface_destroy_fields(struct __KidoIOSurface *surface)
+{
+    if (!surface || surface->abi.magic != KIDO_IOSURF_MAGIC)
+        return;
+    pthread_mutex_destroy(&surface->meta_lock);
+    pthread_mutex_destroy(&surface->lock);
+    if (surface->values)
+        CFRelease(surface->values);
+    free(surface->base_addr);
+    surface->base_addr = NULL;
+    surface->values = NULL;
+    surface->abi.magic = 0u;
+}
+
+#if KIDO_IOSURFACE_HAS_CFRUNTIME
+static CFTypeID gKidoIOSurfaceTypeID = _kCFRuntimeNotATypeID;
+static pthread_once_t gKidoIOSurfaceTypeOnce = PTHREAD_ONCE_INIT;
+
+static void kido_iosurface_cf_finalize(CFTypeRef cf)
+{
+    kido_iosurface_destroy_fields((struct __KidoIOSurface *)cf);
+}
+
+static const CFRuntimeClass gKidoIOSurfaceCFClass = {
+    0,
+    "IOSurface",
+    NULL,
+    NULL,
+    kido_iosurface_cf_finalize,
+    NULL,
+    NULL,
+    NULL,
+    NULL
+};
+
+static void kido_iosurface_register_type(void)
+{
+    gKidoIOSurfaceTypeID = _CFRuntimeRegisterClass(&gKidoIOSurfaceCFClass);
+}
+
+CFTypeID
+KidoIOSurfaceGetTypeID(void)
+{
+    pthread_once(&gKidoIOSurfaceTypeOnce, kido_iosurface_register_type);
+    return gKidoIOSurfaceTypeID;
+}
+#else
+CFTypeID
+KidoIOSurfaceGetTypeID(void)
+{
+    return (CFTypeID)0;
+}
+#endif
 
 static bool token_is_zero(const uint8_t tok[KIDO_IOSURF_TOK_LEN])
 {
@@ -102,14 +176,29 @@ static KidoIOSurfaceRef alloc_surface_common(uint32_t width,
     if (finalAlloc == 0 || finalAlloc > (512ULL << 20))
         return NULL;
 
+#if KIDO_IOSURFACE_HAS_CFRUNTIME
+    struct __KidoIOSurface *s = (struct __KidoIOSurface *)_CFRuntimeCreateInstance(
+        kCFAllocatorDefault,
+        KidoIOSurfaceGetTypeID(),
+        (CFIndex)(sizeof(*s) - sizeof(CFRuntimeBase)),
+        NULL);
+    if (!s)
+        return NULL;
+    memset((uint8_t *)s + sizeof(CFRuntimeBase), 0, sizeof(*s) - sizeof(CFRuntimeBase));
+#else
     struct __KidoIOSurface *s = (struct __KidoIOSurface *)calloc(1, sizeof(*s));
     if (!s)
         return NULL;
+#endif
 
     if (allocBacking) {
         s->base_addr = calloc(1, finalAlloc);
         if (!s->base_addr) {
+#if KIDO_IOSURFACE_HAS_CFRUNTIME
+            CFRelease((CFTypeRef)s);
+#else
             free(s);
+#endif
             return NULL;
         }
     }
@@ -175,8 +264,12 @@ KidoIOSurfaceRetain(KidoIOSurfaceRef surface)
 {
     if (!surface || surface->abi.magic != KIDO_IOSURF_MAGIC)
         return NULL;
+#if KIDO_IOSURFACE_HAS_CFRUNTIME
+    return (KidoIOSurfaceRef)CFRetain((CFTypeRef)surface);
+#else
     atomic_fetch_add_explicit(&surface->ref_count, 1u, memory_order_relaxed);
     return surface;
+#endif
 }
 
 void
@@ -184,15 +277,14 @@ KidoIOSurfaceRelease(KidoIOSurfaceRef surface)
 {
     if (!surface || surface->abi.magic != KIDO_IOSURF_MAGIC)
         return;
+#if KIDO_IOSURFACE_HAS_CFRUNTIME
+    CFRelease((CFTypeRef)surface);
+#else
     if (atomic_fetch_sub_explicit(&surface->ref_count, 1u, memory_order_acq_rel) == 1u) {
-        pthread_mutex_destroy(&surface->meta_lock);
-        pthread_mutex_destroy(&surface->lock);
-        if (surface->values)
-            CFRelease(surface->values);
-        free(surface->base_addr);
-        surface->abi.magic = 0u;
+        kido_iosurface_destroy_fields(surface);
         free(surface);
     }
+#endif
 }
 
 size_t KidoIOSurfaceGetWidth(KidoIOSurfaceRef s) { return (s && s->abi.magic == KIDO_IOSURF_MAGIC) ? s->abi.width : 0; }
@@ -400,6 +492,7 @@ KidoIOSurfaceReleaseXPCObject(void *xobj)
 }
 
 #ifndef KIDO_IOSURFACE_NO_APPLE_ALIAS
+CFTypeID IOSurfaceGetTypeID(void) { return KidoIOSurfaceGetTypeID(); }
 IOSurfaceRef IOSurfaceCreate(CFDictionaryRef p) { return KidoIOSurfaceCreate(p); }
 size_t IOSurfaceGetWidth(IOSurfaceRef s) { return KidoIOSurfaceGetWidth(s); }
 size_t IOSurfaceGetHeight(IOSurfaceRef s) { return KidoIOSurfaceGetHeight(s); }

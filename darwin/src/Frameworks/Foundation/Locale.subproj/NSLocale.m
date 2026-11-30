@@ -25,12 +25,25 @@ NSLocaleKey const NSLocaleGroupingSeparator = @"kCFLocaleGroupingSeparatorKey";
     return (NSLocale *)CFAutorelease(CFLocaleCopyCurrent());
 }
 
++ (NSLocale *)autoupdatingCurrentLocale {
+    return [self currentLocale];
+}
+
 + (NSLocale *)systemLocale {
     return (NSLocale *)CFLocaleGetSystem();
 }
 
++ (instancetype)localeWithLocaleIdentifier:(NSString *)ident {
+    return [[[self alloc] initWithLocaleIdentifier:ident] autorelease];
+}
+
 + (NSArray *)preferredLanguages {
     return (NSArray *)CFAutorelease(CFLocaleCopyPreferredLanguages());
+}
+
++ (NSString *)canonicalLocaleIdentifierFromString:(NSString *)string {
+    if (string == nil) return nil;
+    return (NSString *)CFAutorelease(CFLocaleCreateCanonicalLocaleIdentifierFromString(kCFAllocatorDefault, (CFStringRef)string));
 }
 
 - (instancetype)initWithLocaleIdentifier:(NSString *)identifier {
@@ -43,6 +56,27 @@ NSLocaleKey const NSLocaleGroupingSeparator = @"kCFLocaleGroupingSeparatorKey";
 
 - (id)objectForKey:(NSLocaleKey)key {
     return (id)CFLocaleGetValue((CFLocaleRef)self, (CFStringRef)key);
+}
+
+- (NSString *)languageCode {
+    return [self objectForKey:NSLocaleLanguageCode];
+}
+
+- (NSString *)countryCode {
+    return [self objectForKey:NSLocaleCountryCode];
+}
+
+- (NSString *)decimalSeparator {
+    return [self objectForKey:NSLocaleDecimalSeparator];
+}
+
+- (NSString *)groupingSeparator {
+    return [self objectForKey:NSLocaleGroupingSeparator];
+}
+
+- (NSString *)displayNameForKey:(NSLocaleKey)key value:(id)value {
+    if (key == nil || value == nil) return nil;
+    return (NSString *)CFAutorelease(CFLocaleCopyDisplayNameForPropertyValue((CFLocaleRef)self, (CFStringRef)key, (CFStringRef)value));
 }
 
 - (id)copyWithZone:(NSZone *)zone {

@@ -100,8 +100,10 @@ static void kak_on_signal(int sig)
 - (void)setApplicationIconImage:(NSImage *)image
 {
     if (_applicationIconImage != image) {
-        KAK_RELEASE(_applicationIconImage);
-        _applicationIconImage = KAK_RETAIN(image);
+        NSImage *next = KAK_RETAIN(image);
+        NSImage *old = _applicationIconImage;
+        _applicationIconImage = next;
+        KAK_RELEASE(old);
     }
 }
 

@@ -1082,8 +1082,10 @@ static void kak_draw_layer_tree(CALayer *layer, CGContextRef ctx, int depth)
 - (void)setImage:(NSImage *)image
 {
     if (_image != image) {
-        KAK_RELEASE(_image);
-        _image = KAK_RETAIN(image);
+        NSImage *next = KAK_RETAIN(image);
+        NSImage *old = _image;
+        _image = next;
+        KAK_RELEASE(old);
         [self setNeedsDisplay:YES];
     }
 }

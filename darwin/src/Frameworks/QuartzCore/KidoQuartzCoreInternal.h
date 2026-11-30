@@ -317,6 +317,7 @@ KCA_EXPORT
     BOOL _masksToBounds;
     BOOL _geometryFlipped;
     BOOL _needsDisplay;
+    BOOL _needsDisplayOnBoundsChange;
     BOOL _needsLayout;
     CGColorRef _backgroundColor;
     void *_contentsRaw;
@@ -353,6 +354,8 @@ KCA_EXPORT
 @property (nonatomic) CGColorRef backgroundColor;
 @property (nonatomic, retain) id contents;
 @property (nonatomic, copy) CALayerContentsGravity contentsGravity;
+@property (nonatomic) BOOL needsDisplayOnBoundsChange;
+- (id)actionForKey:(NSString *)event;
 @property (nonatomic, copy) NSDictionary *actions;
 @property (nonatomic, copy) NSString *name;
 @property (nonatomic, readonly) CALayer *superlayer;
@@ -393,10 +396,6 @@ KCA_EXPORT
 - (void)kidoCopyIOSurfaceState:(KidoCAIOSurfaceState *)outState;
 + (void)kidoReleaseIOSurfaceState:(KidoCAIOSurfaceState *)state;
 - (uint64_t)kidoSurfaceGeneration;
-@end
-
-KCA_EXPORT
-@interface IOSurfaceLayer : CAIOSurfaceLayer
 @end
 
 typedef struct {

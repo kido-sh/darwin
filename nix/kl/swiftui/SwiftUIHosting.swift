@@ -1189,18 +1189,48 @@ internal struct _SuiLaidOutItem {
   internal let node: _SuiNode
 }
 
-internal func _suiIsFlexible(_ node: _SuiNode, depth: Int = 0) -> Bool {
+internal func _suiIsFlexibleH(_ node: _SuiNode, depth: Int = 0) -> Bool {
   guard depth < kSuiMaxDepth else { return false }
   switch node {
-  case .spacer, .color, .shape, .geometry, .scroll:
+  case .spacer, .color, .shape, .geometry, .scroll, .representable:
     return true
-  case .flexFrame(_, _, let maxW, _, _, let maxH, _, _):
-    return maxW == .infinity || maxH == .infinity
-  case .styled(_, let c), .lifecycle(_, _, _, let c), .task(_, _, _, let c), .padding(_, let c):
-    return _suiIsFlexible(c, depth: depth + 1)
+  case .fixedFrame(let w, _, _, let c):
+    return w == nil ? _suiIsFlexibleH(c, depth: depth + 1) : false
+  case .flexFrame(_, _, let maxW, _, _, _, _, let c):
+    if let mw = maxW { return mw == .infinity }
+    return _suiIsFlexibleH(c, depth: depth + 1)
+  case .styled(_, let c), .lifecycle(_, _, _, let c), .task(_, _, _, let c),
+       .padding(_, let c), .overlay(let c, _, _, _):
+    return _suiIsFlexibleH(c, depth: depth + 1)
+  case .zstack(_, let ch), .hstack(_, _, let ch), .vstack(_, _, let ch), .group(let ch):
+    return ch.contains { _suiIsFlexibleH($0, depth: depth + 1) }
   default:
     return false
   }
+}
+
+internal func _suiIsFlexibleV(_ node: _SuiNode, depth: Int = 0) -> Bool {
+  guard depth < kSuiMaxDepth else { return false }
+  switch node {
+  case .spacer, .color, .shape, .geometry, .scroll, .representable:
+    return true
+  case .fixedFrame(_, let h, _, let c):
+    return h == nil ? _suiIsFlexibleV(c, depth: depth + 1) : false
+  case .flexFrame(_, _, _, _, _, let maxH, _, let c):
+    if let mh = maxH { return mh == .infinity }
+    return _suiIsFlexibleV(c, depth: depth + 1)
+  case .styled(_, let c), .lifecycle(_, _, _, let c), .task(_, _, _, let c),
+       .padding(_, let c), .overlay(let c, _, _, _):
+    return _suiIsFlexibleV(c, depth: depth + 1)
+  case .zstack(_, let ch), .hstack(_, _, let ch), .vstack(_, _, let ch), .group(let ch):
+    return ch.contains { _suiIsFlexibleV($0, depth: depth + 1) }
+  default:
+    return false
+  }
+}
+
+internal func _suiIsFlexible(_ node: _SuiNode, depth: Int = 0) -> Bool {
+  return _suiIsFlexibleH(node, depth: depth) || _suiIsFlexibleV(node, depth: depth)
 }
 
 internal func _suiSafeSize(_ w: CGFloat, _ h: CGFloat) -> CGSize {
@@ -1277,22 +1307,28 @@ internal func _suiMeasure(
     let spacing = max(0, _suiFinite(rawSpacing, fallback: 8))
     var totalH: CGFloat = CGFloat(max(0, children.count - 1)) * spacing
     var maxW: CGFloat = 0
+    var hasFlexV = false
     for c in children {
+      if _suiIsFlexibleV(c, depth: depth + 1) { hasFlexV = true }
       let s = _suiMeasure(c, proposal: ProposedViewSize(width: safeProp.width, height: nil), mounted: mounted, depth: depth + 1)
       maxW = max(maxW, s.width)
       totalH += s.height
     }
+    if hasFlexV, let ph = safeProp.height { totalH = max(totalH, ph) }
     return _suiSafeSize(maxW, totalH)
   case .hstack(_, let rawSpacing, let children):
     if children.isEmpty { return CGSize(width: 0, height: 0) }
     let spacing = max(0, _suiFinite(rawSpacing, fallback: 8))
     var totalW: CGFloat = CGFloat(max(0, children.count - 1)) * spacing
     var maxH: CGFloat = 0
+    var hasFlexH = false
     for c in children {
+      if _suiIsFlexibleH(c, depth: depth + 1) { hasFlexH = true }
       let s = _suiMeasure(c, proposal: ProposedViewSize(width: nil, height: safeProp.height), mounted: mounted, depth: depth + 1)
       totalW += s.width
       maxH = max(maxH, s.height)
     }
+    if hasFlexH, let pw = safeProp.width { totalW = max(totalW, pw) }
     return _suiSafeSize(totalW, maxH)
   case .zstack(_, let children):
     var maxW: CGFloat = 0
@@ -1442,7 +1478,7 @@ internal func _suiCollectFrames(
     var flexIndices: [Int] = []
     var fixedH: CGFloat = 0
     for (idx, c) in children.enumerated() {
-      if _suiIsFlexible(c) {
+      if _suiIsFlexibleV(c, depth: depth + 1) {
         sizes.append(CGSize(width: rect.size.width, height: 0))
         flexIndices.append(idx)
       } else {
@@ -1472,7 +1508,7 @@ internal func _suiCollectFrames(
     var flexIndices: [Int] = []
     var fixedW: CGFloat = 0
     for (idx, c) in children.enumerated() {
-      if _suiIsFlexible(c) {
+      if _suiIsFlexibleH(c, depth: depth + 1) {
         sizes.append(CGSize(width: 0, height: rect.size.height))
         flexIndices.append(idx)
       } else {

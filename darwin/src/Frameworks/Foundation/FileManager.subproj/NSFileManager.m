@@ -26,6 +26,7 @@
 #include <sys/param.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <time.h>
 #include <pwd.h>
 #include <grp.h>
 
@@ -830,6 +831,98 @@ static BOOL _copyFileBytes(const char *from, const char *to, mode_t mode,
         *error = nil;
     }
     return ok;
+}
+
+- (NSURL *)temporaryDirectory {
+    NSString *tmp = NSTemporaryDirectory();
+    if (tmp == nil || [tmp length] == 0) {
+        tmp = @"/tmp/";
+    }
+    return [NSURL fileURLWithPath:tmp isDirectory:YES];
+}
+
+- (BOOL)removeItemAtURL:(NSURL *)URL error:(NSError **)error {
+    NSString *path = [URL path];
+    if (path == nil) {
+        return NO;
+    }
+    return [self removeItemAtPath:path error:error];
+}
+
+- (BOOL)copyItemAtURL:(NSURL *)srcURL toURL:(NSURL *)dstURL error:(NSError **)error {
+    NSString *srcPath = [srcURL path];
+    NSString *dstPath = [dstURL path];
+    if (srcPath == nil || dstPath == nil) {
+        return NO;
+    }
+    return [self copyItemAtPath:srcPath toPath:dstPath error:error];
+}
+
+- (BOOL)trashItemAtURL:(NSURL *)url
+      resultingItemURL:(NSURL **)outResultingURL
+                 error:(NSError **)error {
+    NSString *srcPath = [url path];
+    if (srcPath == nil) {
+        return NO;
+    }
+    NSString *home = NSHomeDirectory();
+    if (home != nil && [home length] > 0) {
+        NSString *trashDir = [home stringByAppendingPathComponent:@".Trash"];
+        if ([self createDirectoryAtPath:trashDir
+            withIntermediateDirectories:YES
+                             attributes:nil
+                                  error:NULL]) {
+            NSString *base = [srcPath lastPathComponent];
+            NSString *dstPath = [trashDir stringByAppendingPathComponent:base];
+            if ([self fileExistsAtPath:dstPath]) {
+                dstPath = [trashDir stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"%@-%lu", base, (unsigned long)time(NULL)]];
+            }
+            if ([self moveItemAtPath:srcPath toPath:dstPath error:NULL]) {
+                if (outResultingURL != NULL) {
+                    *outResultingURL = [NSURL fileURLWithPath:dstPath];
+                }
+                return YES;
+            }
+        }
+    }
+    if ([self removeItemAtPath:srcPath error:error]) {
+        if (outResultingURL != NULL) {
+            *outResultingURL = nil;
+        }
+        return YES;
+    }
+    return NO;
+}
+
+- (NSArray<NSURL *> *)contentsOfDirectoryAtURL:(NSURL *)url
+                    includingPropertiesForKeys:(NSArray *)keys
+                                       options:(NSUInteger)mask
+                                         error:(NSError **)error {
+    (void)keys;
+    NSString *path = [url path];
+    if (path == nil) {
+        return nil;
+    }
+    NSArray<NSString *> *names = [self contentsOfDirectoryAtPath:path error:error];
+    if (names == nil) {
+        return nil;
+    }
+    BOOL skipHidden = (mask & (1UL << 2)) != 0; /* NSDirectoryEnumerationSkipsHiddenFiles */
+    NSMutableArray<NSURL *> *out = [NSMutableArray arrayWithCapacity:[names count]];
+    for (NSString *name in names) {
+        if (skipHidden && [name hasPrefix:@"."]) {
+            continue;
+        }
+        NSString *full = [path stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        [self fileExistsAtPath:full isDirectory:&isDir];
+        NSURL *child = [NSURL fileURLWithPath:full isDirectory:isDir];
+        if (child != nil) {
+            [out addObject:child];
+        }
+    }
+    return out;
 }
 
 @end

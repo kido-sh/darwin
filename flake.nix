@@ -62,6 +62,7 @@
         coretext = darwin.coreTextArm64Build;
         appkit = darwin.appKitArm64Build;
         gamecontroller = darwin.gameControllerArm64Build;
+        servicemanagement = darwin.serviceManagementArm64Build;
         uikit = darwin.uiKitArm64Build;
         combine = kl.arm64.combine;
         libswiftUIKit = kl.arm64.libswiftUIKit;

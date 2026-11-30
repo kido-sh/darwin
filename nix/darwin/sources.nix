@@ -255,6 +255,9 @@ let
   gameControllerSource = sourceWith "kido-gamecontroller-source" [
     "src/Frameworks/GameController"
   ];
+  serviceManagementSource = sourceWith "kido-servicemanagement-source" [
+    "src/Frameworks/ServiceManagement"
+  ];
   appKitSource = sourceWith "kido-appkit-source" [
     "src/Frameworks/AppKit"
     "src/Frameworks/CoreText/Headers"
@@ -299,6 +302,7 @@ in {
     coreTextSource
     foundationSource
     gameControllerSource
+    serviceManagementSource
     ioSurfaceSource
     iokitCFSource
     kernelSource

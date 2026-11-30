@@ -186,6 +186,55 @@ NSString *NSStringFromCGSize(CGSize size)
     return [NSString stringWithFormat:@"{%g, %g}", (double)size.width, (double)size.height];
 }
 
+@implementation NSValue (KidoUIGeometry)
+
++ (NSValue *)valueWithCGPoint:(CGPoint)point
+{
+    return [NSValue valueWithBytes:&point objCType:@encode(CGPoint)];
+}
+
++ (NSValue *)valueWithCGSize:(CGSize)size
+{
+    return [NSValue valueWithBytes:&size objCType:@encode(CGSize)];
+}
+
++ (NSValue *)valueWithCGRect:(CGRect)rect
+{
+    return [NSValue valueWithBytes:&rect objCType:@encode(CGRect)];
+}
+
+- (CGPoint)CGPointValue
+{
+    CGPoint pt = KUI_POINT_ZERO;
+    NSUInteger sz = 0u;
+    NSGetSizeAndAlignment(self.objCType, &sz, NULL);
+    if (sz == sizeof(CGPoint))
+        [self getValue:&pt];
+    return pt;
+}
+
+- (CGSize)CGSizeValue
+{
+    CGSize out = KUI_SIZE_ZERO;
+    NSUInteger sz = 0u;
+    NSGetSizeAndAlignment(self.objCType, &sz, NULL);
+    if (sz == sizeof(CGSize))
+        [self getValue:&out];
+    return out;
+}
+
+- (CGRect)CGRectValue
+{
+    CGRect r = KUI_RECT_ZERO;
+    NSUInteger sz = 0u;
+    NSGetSizeAndAlignment(self.objCType, &sz, NULL);
+    if (sz == sizeof(CGRect))
+        [self getValue:&r];
+    return r;
+}
+
+@end
+
 UIEventButtonMask UIEventButtonMaskForButtonNumber(NSInteger buttonNumber)
 {
     if (buttonNumber < 1 || buttonNumber > kUiMaxBtnNum)
@@ -738,20 +787,298 @@ static CGFloat kui_clamp01(CGFloat v)
     return KUI_AUTORELEASE([[self alloc] initWithCGColor:cgColor]);
 }
 
-+ (UIColor *)colorWithDynamicProvider:(UIColor *(^)(UITraitCollection *))dynamicProvider
+- (instancetype)initWithDynamicProvider:(UIColor *(^)(UITraitCollection *))dynamicProvider
 {
-    UIColor *col = KUI_AUTORELEASE([[self alloc] initWithRed:0.0 green:0.0 blue:0.0 alpha:1.0]);
-    if (col && dynamicProvider) {
-        col->_dynamicProvider = KUI_COPY(dynamicProvider);
+    self = [self initWithRed:0.0 green:0.0 blue:0.0 alpha:1.0];
+    if (self && dynamicProvider) {
+        _dynamicProvider = KUI_COPY(dynamicProvider);
         UIColor *resolved = dynamicProvider([UITraitCollection currentTraitCollection]);
         if (resolved) {
-            col->_r = resolved->_r;
-            col->_g = resolved->_g;
-            col->_b = resolved->_b;
-            col->_a = resolved->_a;
+            _r = resolved->_r;
+            _g = resolved->_g;
+            _b = resolved->_b;
+            _a = resolved->_a;
         }
     }
-    return col;
+    return self;
+}
+
++ (UIColor *)colorWithDynamicProvider:(UIColor *(^)(UITraitCollection *))dynamicProvider
+{
+    return KUI_AUTORELEASE([[self alloc] initWithDynamicProvider:dynamicProvider]);
+}
+
+/* Clean-room BOMStore/CAR named color lookup (Assets.car FACETKEYS + RENDITIONS COLR). */
+static uint32_t kui_read_be32(const uint8_t *p)
+{
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint16_t kui_read_be16(const uint8_t *p)
+{
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static uint16_t kui_read_le16(const uint8_t *p)
+{
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static uint32_t kui_read_le32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+typedef struct kui_bom_ctx {
+    const uint8_t *data;
+    size_t len;
+    uint32_t idxOff;
+    uint32_t tblCount;
+} kui_bom_ctx_t;
+
+static BOOL kui_bom_block(const kui_bom_ctx_t *ctx, uint32_t blkIdx, const uint8_t **outPtr, uint32_t *outLen)
+{
+    if (!ctx || blkIdx >= ctx->tblCount) return NO;
+    uint64_t entryOff = (uint64_t)ctx->idxOff + 4ULL + (uint64_t)blkIdx * 8ULL;
+    if (entryOff + 8ULL > (uint64_t)ctx->len) return NO;
+    uint32_t off = kui_read_be32(ctx->data + entryOff);
+    uint32_t blen = kui_read_be32(ctx->data + entryOff + 4u);
+    if ((uint64_t)off + (uint64_t)blen > (uint64_t)ctx->len) return NO;
+    *outPtr = ctx->data + off;
+    *outLen = blen;
+    return YES;
+}
+
+typedef BOOL (*kui_bom_kv_cb)(const uint8_t *k, uint32_t klen, const uint8_t *v, uint32_t vlen, void *ud);
+
+static BOOL kui_bom_walk_node(const kui_bom_ctx_t *ctx, uint32_t nodeBlk, uint32_t depth,
+                              kui_bom_kv_cb cb, void *ud)
+{
+    if (depth > 16u) return NO;
+    const uint8_t *nb = NULL;
+    uint32_t nlen = 0u;
+    if (!kui_bom_block(ctx, nodeBlk, &nb, &nlen) || nlen < 12u) return NO;
+    uint16_t isLeaf = kui_read_be16(nb + 0);
+    uint16_t count = kui_read_be16(nb + 2);
+    if (12ULL + (uint64_t)count * 8ULL > (uint64_t)nlen) return NO;
+    for (uint16_t i = 0u; i < count; i++) {
+        uint32_t vIdx = kui_read_be32(nb + 12u + (uint32_t)i * 8u);
+        uint32_t kIdx = kui_read_be32(nb + 16u + (uint32_t)i * 8u);
+        if (isLeaf) {
+            const uint8_t *kp = NULL, *vp = NULL;
+            uint32_t kl = 0u, vl = 0u;
+            if (kui_bom_block(ctx, kIdx, &kp, &kl) && kui_bom_block(ctx, vIdx, &vp, &vl)) {
+                if (cb(kp, kl, vp, vl, ud))
+                    return YES;
+            }
+        } else {
+            if (kui_bom_walk_node(ctx, vIdx, depth + 1u, cb, ud))
+                return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL kui_bom_walk_tree(const kui_bom_ctx_t *ctx, uint32_t treeBlk, kui_bom_kv_cb cb, void *ud)
+{
+    const uint8_t *tb = NULL;
+    uint32_t tlen = 0u;
+    if (!kui_bom_block(ctx, treeBlk, &tb, &tlen) || tlen < 20u) return NO;
+    if (memcmp(tb, "tree", 4) != 0) return NO;
+    uint32_t rootBlk = kui_read_be32(tb + 8);
+    return kui_bom_walk_node(ctx, rootBlk, 0u, cb, ud);
+}
+
+typedef struct kui_car_facet_q {
+    const char *name;
+    size_t nameLen;
+    BOOL found;
+    uint16_t nameId;
+} kui_car_facet_q_t;
+
+static BOOL kui_car_facet_cb(const uint8_t *k, uint32_t klen, const uint8_t *v, uint32_t vlen, void *ud)
+{
+    kui_car_facet_q_t *q = (kui_car_facet_q_t *)ud;
+    if (klen != q->nameLen || memcmp(k, q->name, klen) != 0)
+        return NO;
+    if (vlen < 6u) return NO;
+    uint16_t n = kui_read_le16(v + 4);
+    if (6ULL + (uint64_t)n * 4ULL > (uint64_t)vlen) return NO;
+    for (uint16_t i = 0u; i < n; i++) {
+        uint16_t attr = kui_read_le16(v + 6u + (uint32_t)i * 4u);
+        uint16_t val = kui_read_le16(v + 8u + (uint32_t)i * 4u);
+        if (attr == 17u) { /* kCRThemeIdentifierName */
+            q->nameId = val;
+            q->found = YES;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+typedef struct kui_car_rend_q {
+    uint16_t nameId;
+    int idPos;
+    int appearPos;
+    BOOL preferDark;
+    BOOL hasLight;
+    BOOL hasDark;
+    double lightRGBA[4];
+    double darkRGBA[4];
+} kui_car_rend_q_t;
+
+static BOOL kui_car_rend_cb(const uint8_t *k, uint32_t klen, const uint8_t *v, uint32_t vlen, void *ud)
+{
+    kui_car_rend_q_t *q = (kui_car_rend_q_t *)ud;
+    if (vlen < 168u || memcmp(v, "ISTC", 4) != 0)
+        return NO;
+    if (q->idPos < 0 || (uint32_t)(q->idPos + 1) * 2u > klen)
+        return NO;
+    uint16_t kid = kui_read_le16(k + (uint32_t)q->idPos * 2u);
+    if (kid != q->nameId)
+        return NO;
+    uint16_t appear = 0u;
+    if (q->appearPos >= 0 && (uint32_t)(q->appearPos + 1) * 2u <= klen)
+        appear = kui_read_le16(k + (uint32_t)q->appearPos * 2u);
+    /* Scan rendition payload for COLR ("RLOC") block. */
+    for (uint32_t off = 164u; off + 48u <= vlen; off += 4u) {
+        if (memcmp(v + off, "RLOC", 4) == 0) {
+            uint32_t ncomp = kui_read_le32(v + off + 12u);
+            if (ncomp >= 3u && ncomp <= 4u && off + 16u + ncomp * 8u <= vlen) {
+                double rgba[4] = { 0.0, 0.0, 0.0, 1.0 };
+                for (uint32_t c = 0u; c < ncomp; c++) {
+                    double dv = 0.0;
+                    memcpy(&dv, v + off + 16u + c * 8u, sizeof(double));
+                    rgba[c] = isfinite(dv) ? dv : 0.0;
+                }
+                if (appear != 0u) {
+                    memcpy(q->darkRGBA, rgba, sizeof(rgba));
+                    q->hasDark = YES;
+                } else {
+                    memcpy(q->lightRGBA, rgba, sizeof(rgba));
+                    q->hasLight = YES;
+                }
+            }
+            break;
+        }
+    }
+    return NO;
+}
+
+static UIColor *kui_lookup_car_color(NSString *name, NSBundle *bundle)
+{
+    if (name.length == 0u) return nil;
+    NSBundle *b = bundle ?: [NSBundle mainBundle];
+    NSString *carPath = [b pathForResource:@"Assets" ofType:@"car"];
+    if (carPath.length == 0u) return nil;
+    NSData *carData = [NSData dataWithContentsOfFile:carPath];
+    if (!carData || carData.length < 32u || carData.length > 32u * 1024u * 1024u)
+        return nil;
+
+    const uint8_t *bytes = (const uint8_t *)carData.bytes;
+    size_t len = (size_t)carData.length;
+    if (memcmp(bytes, "BOMStore", 8) != 0)
+        return nil;
+    uint32_t idxOff = kui_read_be32(bytes + 16);
+    uint32_t varsOff = kui_read_be32(bytes + 24);
+    if ((uint64_t)idxOff + 4ULL > (uint64_t)len || (uint64_t)varsOff + 4ULL > (uint64_t)len)
+        return nil;
+
+    kui_bom_ctx_t ctx;
+    ctx.data = bytes;
+    ctx.len = len;
+    ctx.idxOff = idxOff;
+    ctx.tblCount = kui_read_be32(bytes + idxOff);
+
+    uint32_t nvars = kui_read_be32(bytes + varsOff);
+    size_t p = (size_t)varsOff + 4u;
+    uint32_t fkBlk = 0u, rendBlk = 0u, kfBlk = 0u;
+    BOOL hasFk = NO, hasRend = NO, hasKf = NO;
+    for (uint32_t i = 0u; i < nvars && p + 5u <= len; i++) {
+        uint32_t bi = kui_read_be32(bytes + p);
+        uint8_t slen = bytes[p + 4u];
+        if (p + 5u + (size_t)slen > len) break;
+        const char *vn = (const char *)(bytes + p + 5u);
+        if (slen == 9u && memcmp(vn, "FACETKEYS", 9) == 0) { fkBlk = bi; hasFk = YES; }
+        else if (slen == 10u && memcmp(vn, "RENDITIONS", 10) == 0) { rendBlk = bi; hasRend = YES; }
+        else if (slen == 9u && memcmp(vn, "KEYFORMAT", 9) == 0) { kfBlk = bi; hasKf = YES; }
+        p += 5u + (size_t)slen;
+    }
+    if (!hasFk || !hasRend || !hasKf)
+        return nil;
+
+    const uint8_t *kfb = NULL;
+    uint32_t kflen = 0u;
+    if (!kui_bom_block(&ctx, kfBlk, &kfb, &kflen) || kflen < 12u)
+        return nil;
+    uint32_t kfCount = kui_read_le32(kfb + 8u);
+    if (12ULL + (uint64_t)kfCount * 4ULL > (uint64_t)kflen)
+        return nil;
+    int idPos = -1, appearPos = -1;
+    for (uint32_t i = 0u; i < kfCount; i++) {
+        uint32_t attr = kui_read_le32(kfb + 12u + i * 4u);
+        if (attr == 17u) idPos = (int)i;
+        else if (attr == 7u) appearPos = (int)i;
+    }
+    if (idPos < 0) return nil;
+
+    const char *utf8 = name.UTF8String;
+    if (!utf8) return nil;
+    kui_car_facet_q_t fq;
+    memset(&fq, 0, sizeof(fq));
+    fq.name = utf8;
+    fq.nameLen = strlen(utf8);
+    kui_bom_walk_tree(&ctx, fkBlk, kui_car_facet_cb, &fq);
+    if (!fq.found) return nil;
+
+    kui_car_rend_q_t rq;
+    memset(&rq, 0, sizeof(rq));
+    rq.nameId = fq.nameId;
+    rq.idPos = idPos;
+    rq.appearPos = appearPos;
+    kui_bom_walk_tree(&ctx, rendBlk, kui_car_rend_cb, &rq);
+    if (!rq.hasLight && !rq.hasDark)
+        return nil;
+    if (rq.hasLight && rq.hasDark) {
+        double lr = rq.lightRGBA[0], lg = rq.lightRGBA[1], lb = rq.lightRGBA[2], la = rq.lightRGBA[3];
+        double dr = rq.darkRGBA[0], dg = rq.darkRGBA[1], db = rq.darkRGBA[2], da = rq.darkRGBA[3];
+        return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+            if (tc && tc.userInterfaceStyle == UIUserInterfaceStyleDark)
+                return [UIColor colorWithRed:(CGFloat)dr green:(CGFloat)dg blue:(CGFloat)db alpha:(CGFloat)da];
+            return [UIColor colorWithRed:(CGFloat)lr green:(CGFloat)lg blue:(CGFloat)lb alpha:(CGFloat)la];
+        }];
+    }
+    const double *c = rq.hasDark ? rq.darkRGBA : rq.lightRGBA;
+    return [UIColor colorWithRed:(CGFloat)c[0] green:(CGFloat)c[1] blue:(CGFloat)c[2] alpha:(CGFloat)c[3]];
+}
+
++ (UIColor *)colorNamed:(NSString *)name
+{
+    return [self colorNamed:name inBundle:nil compatibleWithTraitCollection:nil];
+}
+
++ (UIColor *)colorNamed:(NSString *)name
+               inBundle:(NSBundle *)bundle
+compatibleWithTraitCollection:(UITraitCollection *)traitCollection
+{
+    if (name.length == 0u)
+        return nil;
+    UIColor *carCol = kui_lookup_car_color(name, bundle);
+    if (carCol)
+        return traitCollection ? [carCol resolvedColorWithTraitCollection:traitCollection] : carCol;
+    if ([name isEqualToString:@"AccentColor"] || [name isEqualToString:@"accentColor"])
+        return [self tintColor];
+    if ([name isEqualToString:@"label"] || [name isEqualToString:@"labelColor"])
+        return [self labelColor];
+    if ([name isEqualToString:@"systemBackground"] || [name isEqualToString:@"systemBackgroundColor"])
+        return [self systemBackgroundColor];
+    if ([name isEqualToString:@"systemBlue"]) return [self systemBlueColor];
+    if ([name isEqualToString:@"systemRed"]) return [self systemRedColor];
+    if ([name isEqualToString:@"systemGreen"]) return [self systemGreenColor];
+    if ([name isEqualToString:@"systemOrange"]) return [self systemOrangeColor];
+    if ([name isEqualToString:@"systemYellow"]) return [self systemYellowColor];
+    if ([name isEqualToString:@"systemGray"]) return [self systemGrayColor];
+    return nil;
 }
 
 - (UIColor *)resolvedColorWithTraitCollection:(UITraitCollection *)traitCollection
@@ -925,6 +1252,78 @@ static pthread_mutex_t gKuiColorLock = PTHREAD_MUTEX_INITIALIZER;
         return (tc.userInterfaceStyle == UIUserInterfaceStyleLight)
                    ? [UIColor colorWithRed:0.235 green:0.235 blue:0.263 alpha:0.3]
                    : [UIColor colorWithRed:0.922 green:0.922 blue:0.961 alpha:0.3];
+    }];
+}
+
++ (UIColor *)placeholderTextColor
+{
+    return [self colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        return (tc.userInterfaceStyle == UIUserInterfaceStyleLight)
+                   ? [UIColor colorWithRed:0.235 green:0.235 blue:0.263 alpha:0.3]
+                   : [UIColor colorWithRed:0.922 green:0.922 blue:0.961 alpha:0.3];
+    }];
+}
+
++ (UIColor *)systemGroupedBackgroundColor
+{
+    return [self colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        return (tc.userInterfaceStyle == UIUserInterfaceStyleLight)
+                   ? [UIColor colorWithRed:0.95 green:0.95 blue:0.97 alpha:1.0]
+                   : [UIColor colorWithRed:0.08 green:0.08 blue:0.09 alpha:1.0];
+    }];
+}
+
++ (UIColor *)secondarySystemGroupedBackgroundColor
+{
+    return [self colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        return (tc.userInterfaceStyle == UIUserInterfaceStyleLight)
+                   ? [UIColor colorWithRed:1.0 green:1.0 blue:1.0 alpha:1.0]
+                   : [UIColor colorWithRed:0.14 green:0.14 blue:0.16 alpha:1.0];
+    }];
+}
+
++ (UIColor *)tertiarySystemGroupedBackgroundColor
+{
+    return [self colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        return (tc.userInterfaceStyle == UIUserInterfaceStyleLight)
+                   ? [UIColor colorWithRed:0.95 green:0.95 blue:0.97 alpha:1.0]
+                   : [UIColor colorWithRed:0.19 green:0.19 blue:0.21 alpha:1.0];
+    }];
+}
+
++ (UIColor *)systemFillColor
+{
+    return [self colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        return (tc.userInterfaceStyle == UIUserInterfaceStyleLight)
+                   ? [UIColor colorWithRed:0.47 green:0.47 blue:0.50 alpha:0.20]
+                   : [UIColor colorWithRed:0.47 green:0.47 blue:0.50 alpha:0.36];
+    }];
+}
+
++ (UIColor *)secondarySystemFillColor
+{
+    return [self colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        return (tc.userInterfaceStyle == UIUserInterfaceStyleLight)
+                   ? [UIColor colorWithRed:0.47 green:0.47 blue:0.50 alpha:0.16]
+                   : [UIColor colorWithRed:0.47 green:0.47 blue:0.50 alpha:0.32];
+    }];
+}
+
++ (UIColor *)tertiarySystemFillColor
+{
+    return [self colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        return (tc.userInterfaceStyle == UIUserInterfaceStyleLight)
+                   ? [UIColor colorWithRed:0.46 green:0.46 blue:0.50 alpha:0.12]
+                   : [UIColor colorWithRed:0.46 green:0.46 blue:0.50 alpha:0.24];
+    }];
+}
+
++ (UIColor *)quaternarySystemFillColor
+{
+    return [self colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+        return (tc.userInterfaceStyle == UIUserInterfaceStyleLight)
+                   ? [UIColor colorWithRed:0.45 green:0.45 blue:0.50 alpha:0.08]
+                   : [UIColor colorWithRed:0.45 green:0.45 blue:0.50 alpha:0.18];
     }];
 }
 
@@ -1789,7 +2188,7 @@ static pthread_mutex_t gKuiColorLock = PTHREAD_MUTEX_INITIALIZER;
 {
     self = [super init];
     if (self) {
-        _bounds = CGRectMake(0.0, 0.0, 1440.0, 900.0);
+        _bounds = CGRectMake(0.0, 0.0, 1280.0, 720.0);
         _scale = 2.0;
         _maxFPS = 60;
         _traitCollection = [[UITraitCollection alloc] init];
@@ -1803,12 +2202,50 @@ static pthread_mutex_t gKuiColorLock = PTHREAD_MUTEX_INITIALIZER;
     KUI_SUPER_DEALLOC();
 }
 
+- (void)kidoUpdateWithLogicalWidth:(CGFloat)w height:(CGFloat)h scale:(CGFloat)scale maxFPS:(NSInteger)fps
+{
+    if (isfinite((double)w) && w >= 64.0 && isfinite((double)h) && h >= 64.0)
+        _bounds = CGRectMake(0.0, 0.0, w, h);
+    if (isfinite((double)scale) && scale > 0.0 && scale <= 8.0)
+        _scale = scale;
+    if (fps > 0 && fps <= 1000)
+        _maxFPS = fps;
+}
+
 - (CGRect)nativeBounds
 {
     return CGRectMake(0.0, 0.0, _bounds.size.width * _scale, _bounds.size.height * _scale);
 }
 
 - (CGFloat)nativeScale { return _scale; }
+
+- (id)coordinateSpace { return self; }
+
+- (CGPoint)convertPoint:(CGPoint)point toCoordinateSpace:(id)coordinateSpace
+{
+    if ([coordinateSpace isKindOfClass:[UIView class]])
+        return [(UIView *)coordinateSpace convertPoint:point fromView:nil];
+    return point;
+}
+
+- (CGPoint)convertPoint:(CGPoint)point fromCoordinateSpace:(id)coordinateSpace
+{
+    if ([coordinateSpace isKindOfClass:[UIView class]])
+        return [(UIView *)coordinateSpace convertPoint:point toView:nil];
+    return point;
+}
+
+- (CGRect)convertRect:(CGRect)rect toCoordinateSpace:(id)coordinateSpace
+{
+    CGPoint o = [self convertPoint:rect.origin toCoordinateSpace:coordinateSpace];
+    return CGRectMake(o.x, o.y, rect.size.width, rect.size.height);
+}
+
+- (CGRect)convertRect:(CGRect)rect fromCoordinateSpace:(id)coordinateSpace
+{
+    CGPoint o = [self convertPoint:rect.origin fromCoordinateSpace:coordinateSpace];
+    return CGRectMake(o.x, o.y, rect.size.width, rect.size.height);
+}
 
 - (CADisplayLink *)displayLinkWithTarget:(id)target selector:(SEL)sel
 {
@@ -1828,6 +2265,7 @@ static NSMutableDictionary *gKuiNamedPasteboards = nil;
     NSInteger _changeCount;
     NSMutableDictionary *_itemsByType;
     UIImage *_image;
+    NSArray *_itemProviders;
 }
 
 @synthesize name = _name;
@@ -1839,6 +2277,7 @@ static NSMutableDictionary *gKuiNamedPasteboards = nil;
         pthread_mutex_init(&_lock, NULL);
         _name = KUI_COPY(name ?: @"com.apple.UIKit.pboard.general");
         _itemsByType = [[NSMutableDictionary alloc] init];
+        _itemProviders = [[NSArray alloc] init];
     }
     return self;
 }
@@ -1848,6 +2287,7 @@ static NSMutableDictionary *gKuiNamedPasteboards = nil;
     KUI_RELEASE(_name);
     KUI_RELEASE(_itemsByType);
     KUI_RELEASE(_image);
+    KUI_RELEASE(_itemProviders);
     pthread_mutex_destroy(&_lock);
     KUI_SUPER_DEALLOC();
 }
@@ -1994,6 +2434,41 @@ static NSMutableDictionary *gKuiNamedPasteboards = nil;
 - (BOOL)hasStrings { return self.string != nil; }
 - (BOOL)hasURLs { return self.URL != nil; }
 - (BOOL)hasImages { return self.image != nil; }
+
+- (NSArray *)itemProviders
+{
+    pthread_mutex_lock(&_lock);
+    NSArray *copy = KUI_COPY(_itemProviders ?: [NSArray array]);
+    pthread_mutex_unlock(&_lock);
+    return KUI_AUTORELEASE(copy);
+}
+
+- (void)setItemProviders:(NSArray *)itemProviders
+{
+    NSArray *copy = KUI_COPY(itemProviders ?: [NSArray array]);
+    pthread_mutex_lock(&_lock);
+    NSArray *old = _itemProviders;
+    _itemProviders = copy;
+    _changeCount++;
+    pthread_mutex_unlock(&_lock);
+    KUI_RELEASE(old);
+}
+
+- (BOOL)containsPasteboardTypes:(NSArray *)pasteboardTypes
+{
+    if (![pasteboardTypes isKindOfClass:[NSArray class]] || pasteboardTypes.count == 0u)
+        return NO;
+    pthread_mutex_lock(&_lock);
+    BOOL hit = NO;
+    for (id t in pasteboardTypes) {
+        if ([t isKindOfClass:[NSString class]] && _itemsByType[t] != nil) {
+            hit = YES;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&_lock);
+    return hit;
+}
 
 - (NSData *)dataForPasteboardType:(NSString *)pasteboardType
 {

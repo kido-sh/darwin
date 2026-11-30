@@ -169,6 +169,22 @@ static NSFileHandle *_openURL(Class cls, NSURL *url, int flags, NSError **error)
     lseek(_fd, (off_t)offset, SEEK_SET);
 }
 
+- (BOOL)seekToOffset:(unsigned long long)offset error:(NSError **)error {
+    if (_fd < 0) {
+        if (error != NULL) {
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:EBADF userInfo:nil];
+        }
+        return NO;
+    }
+    if (lseek(_fd, (off_t)offset, SEEK_SET) == (off_t)-1) {
+        if (error != NULL) {
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+        }
+        return NO;
+    }
+    return YES;
+}
+
 - (void)truncateFileAtOffset:(unsigned long long)offset {
     ftruncate(_fd, (off_t)offset);
     lseek(_fd, (off_t)offset, SEEK_SET);
@@ -228,6 +244,21 @@ NSString *const NSFileHandleDataAvailableNotification =
         close(_fd);
         _fd = -1;
     }
+}
+
+- (BOOL)closeAndReturnError:(NSError **)error {
+    if (_fd < 0) {
+        return YES;
+    }
+    int rc = close(_fd);
+    _fd = -1;
+    if (rc != 0) {
+        if (error != NULL) {
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:nil];
+        }
+        return NO;
+    }
+    return YES;
 }
 
 

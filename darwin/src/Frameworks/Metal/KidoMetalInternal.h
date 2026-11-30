@@ -33,6 +33,8 @@ enum {
 
 /* Non-circular ABI prefix matching IOSurface.framework's kido_iosurface_abi_t. */
 typedef struct kmtl_iosurf_abi {
+    uintptr_t _cf_isa;
+    uint64_t _cf_info;
     uint32_t magic;
     uint32_t version;
     uint32_t width;

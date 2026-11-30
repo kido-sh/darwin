@@ -16,6 +16,7 @@ let
     desktopFontsBuild
     expatArm64eBuild
     gameControllerArm64Build
+    serviceManagementArm64Build
     harfbuzzArm64Build
     iconvArm64eBuild
     ioSurfaceArm64Build
@@ -205,6 +206,7 @@ EOF
     coreGraphicsArm64Build
     coreTextArm64Build
     gameControllerArm64Build
+    serviceManagementArm64Build
     appKitArm64Build
     minatoArm64Build
     mioArm64Build

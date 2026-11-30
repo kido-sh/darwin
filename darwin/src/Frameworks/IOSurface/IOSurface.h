@@ -22,8 +22,12 @@ extern "C" {
 #define KIDO_IOSURF_TOK_LEN 16u
 #define KIDO_IOSURF_XPC_MAGIC 0x58494F53u /* "XIOS" */
 
-/* Shared non-circular ABI header placed at offset 0 of clean-room IOSurface objects. */
+/* Shared non-circular ABI header placed at offset 0 of clean-room IOSurface objects.
+ * Begins with the 16-byte CFRuntimeBase layout so IOSurfaceRef is a real CoreFoundation
+ * toll-free object supporting CFRetain/CFRelease/CFGetTypeID and ObjC retain/release. */
 typedef struct kido_iosurface_abi {
+    uintptr_t _cf_isa;
+    uint64_t _cf_info;
     uint32_t magic;
     uint32_t version;
     uint32_t width;
@@ -84,6 +88,7 @@ KIDO_IOSURF_EXPORT extern const CFStringRef kIOSurfaceColorSpace;
 #endif
 #endif
 
+KIDO_IOSURF_EXPORT CFTypeID KidoIOSurfaceGetTypeID(void);
 KIDO_IOSURF_EXPORT KidoIOSurfaceRef KidoIOSurfaceCreate(CFDictionaryRef properties);
 KIDO_IOSURF_EXPORT KidoIOSurfaceRef KidoIOSurfaceCreateWithToken(const uint8_t token[KIDO_IOSURF_TOK_LEN],
                                                                  uint32_t width,

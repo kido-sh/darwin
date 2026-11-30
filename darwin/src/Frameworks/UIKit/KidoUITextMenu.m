@@ -150,9 +150,14 @@ static id kui_copy_or_retain(id obj)
     return KUI_AUTORELEASE([[self alloc] init]);
 }
 
-- (void)moveToPoint:(CGPoint)point withCaretRect:(CGRect)caretRect tracksCaret:(BOOL)tracksCaret
+- (void)moveToPoint:(CGPoint)point withCaretRect:(CGRect)caretRect trackingCaret:(BOOL)tracksCaret
 {
     (void)point; (void)caretRect; (void)tracksCaret;
+}
+
+- (void)moveToPoint:(CGPoint)point withCaretRect:(CGRect)caretRect tracksCaret:(BOOL)tracksCaret
+{
+    [self moveToPoint:point withCaretRect:caretRect trackingCaret:tracksCaret];
 }
 
 - (void)invalidate {}
@@ -160,13 +165,26 @@ static id kui_copy_or_retain(id obj)
 
 @implementation UITextField {
     NSMutableString *_buffer;
+    NSAttributedString *_attributedText;
     NSString *_placeholder;
     id _font;
     UIColor *_textColor;
     __unsafe_unretained id _delegate;
+    __unsafe_unretained id _inputDelegate;
     UITextContentType _textContentType;
     BOOL _secureTextEntry;
     NSInteger _textAlignment;
+    NSInteger _borderStyle;
+    NSInteger _clearButtonMode;
+    NSInteger _autocapitalizationType;
+    NSInteger _autocorrectionType;
+    NSInteger _spellCheckingType;
+    NSInteger _smartQuotesType;
+    NSInteger _smartDashesType;
+    NSInteger _smartInsertDeleteType;
+    NSInteger _inlinePredictionType;
+    NSInteger _returnKeyType;
+    BOOL _enablesReturnKeyAutomatically;
     UITextRange *_selectedTextRange;
     UITextRange *_markedTextRange;
 }
@@ -175,9 +193,21 @@ static id kui_copy_or_retain(id obj)
 @synthesize font = _font;
 @synthesize textColor = _textColor;
 @synthesize delegate = _delegate;
+@synthesize inputDelegate = _inputDelegate;
 @synthesize textContentType = _textContentType;
 @synthesize secureTextEntry = _secureTextEntry;
 @synthesize textAlignment = _textAlignment;
+@synthesize borderStyle = _borderStyle;
+@synthesize clearButtonMode = _clearButtonMode;
+@synthesize autocapitalizationType = _autocapitalizationType;
+@synthesize autocorrectionType = _autocorrectionType;
+@synthesize spellCheckingType = _spellCheckingType;
+@synthesize smartQuotesType = _smartQuotesType;
+@synthesize smartDashesType = _smartDashesType;
+@synthesize smartInsertDeleteType = _smartInsertDeleteType;
+@synthesize inlinePredictionType = _inlinePredictionType;
+@synthesize returnKeyType = _returnKeyType;
+@synthesize enablesReturnKeyAutomatically = _enablesReturnKeyAutomatically;
 @synthesize markedTextRange = _markedTextRange;
 
 - (instancetype)initWithFrame:(CGRect)frame
@@ -195,12 +225,34 @@ static id kui_copy_or_retain(id obj)
 - (void)dealloc
 {
     KUI_RELEASE(_buffer);
+    KUI_RELEASE(_attributedText);
     KUI_RELEASE(_placeholder);
     KUI_RELEASE(_font);
     KUI_RELEASE(_textColor);
     KUI_RELEASE(_selectedTextRange);
     KUI_RELEASE(_markedTextRange);
     KUI_SUPER_DEALLOC();
+}
+
+- (NSAttributedString *)attributedText
+{
+    if (_attributedText) return _attributedText;
+    return KUI_AUTORELEASE([[NSAttributedString alloc] initWithString:_buffer]);
+}
+
+- (void)setAttributedText:(NSAttributedString *)attributedText
+{
+    NSAttributedString *cp = KUI_COPY(attributedText);
+    NSAttributedString *old = _attributedText;
+    _attributedText = cp;
+    KUI_RELEASE(old);
+    [self setText:attributedText ? attributedText.string : @""];
+}
+
+- (UITextPosition *)closestPositionToPoint:(CGPoint)point
+{
+    (void)point;
+    return [UITextPosition kidoPositionWithOffset:(NSInteger)_buffer.length];
 }
 
 - (BOOL)canBecomeFirstResponder { return YES; }

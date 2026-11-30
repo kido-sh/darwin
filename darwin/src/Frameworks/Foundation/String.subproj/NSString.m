@@ -761,6 +761,39 @@ static CFOptionFlags __NSStringCFCompareFlags(NSStringCompareOptions options) {
     return ok ? YES : NO;
 }
 
+- (NSRange)rangeOfComposedCharacterSequenceAtIndex:(NSUInteger)index {
+    NSUInteger len = [self length];
+    if (len == 0 || index >= len) {
+        return NSMakeRange(index, 0);
+    }
+    unichar c = [self characterAtIndex:index];
+    /* Handle UTF-16 surrogate pairs cleanly. */
+    if (c >= 0xDC00u && c <= 0xDFFFu && index > 0) {
+        unichar prev = [self characterAtIndex:index - 1];
+        if (prev >= 0xD800u && prev <= 0xDBFFu) {
+            return NSMakeRange(index - 1, 2);
+        }
+    }
+    NSUInteger start = index;
+    NSUInteger end = index + 1;
+    if (c >= 0xD800u && c <= 0xDBFFu && end < len) {
+        unichar next = [self characterAtIndex:end];
+        if (next >= 0xDC00u && next <= 0xDFFFu) {
+            end++;
+        }
+    }
+    /* Include following combining diacritical marks (U+0300..U+036F) and variation selectors (U+FE00..U+FE0F). */
+    while (end < len) {
+        unichar comb = [self characterAtIndex:end];
+        if ((comb >= 0x0300u && comb <= 0x036Fu) || (comb >= 0xFE00u && comb <= 0xFE0Fu)) {
+            end++;
+        } else {
+            break;
+        }
+    }
+    return NSMakeRange(start, end - start);
+}
+
 @end
 
 /* CFStringCreateMutable takes maxLength, not a capacity hint: a non-zero value

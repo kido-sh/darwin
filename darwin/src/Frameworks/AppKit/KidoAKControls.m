@@ -14,6 +14,7 @@
 #import "KidoAppKitInternal.h"
 
 #include <math.h>
+#include <objc/message.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -194,22 +195,30 @@ static NSView *kak_common_ancestor(NSView *a, NSView *b)
             [host addConstraint:self];
         else
             [host removeConstraint:self];
+        return;
+    }
+    SEL actSel = active ? sel_registerName("kidoLayoutConstraintDidActivate:")
+                        : sel_registerName("kidoLayoutConstraintDidDeactivate:");
+    if (_firstItem && [_firstItem respondsToSelector:actSel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(_firstItem, actSel, self);
+    } else if (_secondItem && [_secondItem respondsToSelector:actSel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(_secondItem, actSel, self);
     }
 }
 
 + (void)activateConstraints:(NSArray *)constraints
 {
-    for (NSLayoutConstraint *c in constraints) {
-        if ([c isKindOfClass:[NSLayoutConstraint class]])
-            c.active = YES;
+    for (id c in constraints) {
+        if ([c respondsToSelector:@selector(setActive:)])
+            [(NSLayoutConstraint *)c setActive:YES];
     }
 }
 
 + (void)deactivateConstraints:(NSArray *)constraints
 {
-    for (NSLayoutConstraint *c in constraints) {
-        if ([c isKindOfClass:[NSLayoutConstraint class]])
-            c.active = NO;
+    for (id c in constraints) {
+        if ([c respondsToSelector:@selector(setActive:)])
+            [(NSLayoutConstraint *)c setActive:NO];
     }
 }
 

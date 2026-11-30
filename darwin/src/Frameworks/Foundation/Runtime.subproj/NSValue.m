@@ -99,6 +99,13 @@ static inline id __NSAutoreleaseCF(CFTypeRef cf) {
     memcpy(buffer, _bytes, _size);
 }
 
+- (void)getValue:(void *)value size:(NSUInteger)size {
+    if (value == NULL || _bytes == NULL || size < _size) {
+        return;
+    }
+    memcpy(value, _bytes, _size);
+}
+
 - (const char *)objCType {
     return _type;
 }

@@ -10,6 +10,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #include <assert.h>
 #include <math.h>
+#include <objc/runtime.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -23,6 +24,8 @@ id MTLCreateSystemDefaultDevice(void) { return nil; }
 
 /* Synthetic KidoIOSurface ABI hooks exported to dlsym(RTLD_DEFAULT, ...) in KidoQuartzCore.m */
 typedef struct __TestKidoIOSurface {
+    uintptr_t _cf_isa;
+    uint64_t _cf_info;
     uint32_t magic;
     uint32_t version;
     uint32_t width;
@@ -98,7 +101,14 @@ test_iosurface_layer_zero_copy(void)
     test_kido_iosurface_t *s2 = create_synthetic_surface(2560, 1440, tok2);
 
     @autoreleasepool {
-        IOSurfaceLayer *layer = [IOSurfaceLayer layer];
+        /* Verify dynamic runtime subclassing of CAIOSurfaceLayer as "IOSurfaceLayer" succeeds. */
+        Class dynCls = objc_getClass("IOSurfaceLayer");
+        if (!dynCls) {
+            dynCls = objc_allocateClassPair([CAIOSurfaceLayer class], "IOSurfaceLayer", 0);
+            assert(dynCls != Nil);
+            objc_registerClassPair(dynCls);
+        }
+        CAIOSurfaceLayer *layer = [dynCls layer];
         assert(layer != nil);
         assert([layer isKindOfClass:[CAIOSurfaceLayer class]]);
         assert([layer isKindOfClass:[CALayer class]]);
@@ -162,7 +172,7 @@ test_iosurface_layer_zero_copy(void)
         assert([c isKindOfClass:[NSObject class]]);
         assert(atomic_load(&s1->refcount) == 3); /* caller + layer + boxed c */
 
-        IOSurfaceLayer *layer2 = [IOSurfaceLayer layer];
+        CAIOSurfaceLayer *layer2 = [CAIOSurfaceLayer layer];
         layer2.contents = c;
         assert(layer2.surface == (void *)s1);
         assert(atomic_load(&s1->refcount) == 4);

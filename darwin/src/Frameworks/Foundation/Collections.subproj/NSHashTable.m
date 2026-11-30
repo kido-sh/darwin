@@ -26,8 +26,107 @@
 
 @implementation NSHashTable
 
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        _callBacks = NSObjectHashCallBacks;
+        _capacity = 8;
+        _elements = calloc(_capacity, sizeof(const void *));
+        _count = 0;
+    }
+    return self;
+}
+
+- (instancetype)initWithOptions:(NSUInteger)options capacity:(NSUInteger)initialCapacity {
+    self = [super init];
+    if (self != nil) {
+        /* 0x05 = weakMemory, 0x02 = opaqueMemory (non-retaining); default strong. */
+        BOOL weakOrOpaque = ((options & 0x05u) == 0x05u) || ((options & 0x02u) != 0u);
+        _callBacks = weakOrOpaque ? NSNonRetainedObjectHashCallBacks : NSObjectHashCallBacks;
+        _capacity = (initialCapacity < 8u) ? 8u : initialCapacity * 2u;
+        _elements = calloc(_capacity, sizeof(const void *));
+        _count = 0;
+    }
+    return self;
+}
+
++ (NSHashTable *)hashTableWithOptions:(NSUInteger)options {
+    return [[[self alloc] initWithOptions:options capacity:8] autorelease];
+}
+
++ (NSHashTable *)weakObjectsHashTable {
+    return [[[self alloc] initWithOptions:0x05u capacity:8] autorelease];
+}
+
++ (NSHashTable *)strongObjectsHashTable {
+    return [[[self alloc] initWithOptions:0x00u capacity:8] autorelease];
+}
+
+- (NSUInteger)count {
+    return _count;
+}
+
+- (id)member:(id)object {
+    return (id)NSHashGet(self, (const void *)object);
+}
+
+- (BOOL)containsObject:(id)anObject {
+    return NSHashGet(self, (const void *)anObject) != NULL;
+}
+
+- (void)addObject:(id)object {
+    if (object == nil)
+        return;
+    NSHashInsert(self, (const void *)object);
+}
+
+- (void)removeObject:(id)object {
+    if (object == nil)
+        return;
+    NSHashRemove(self, (const void *)object);
+}
+
+- (void)removeAllObjects {
+    NSResetHashTable(self);
+}
+
+- (NSArray *)allObjects {
+    return NSAllHashTableObjects(self);
+}
+
+- (id)anyObject {
+    for (NSUInteger i = 0; i < _capacity; i++) {
+        if (_elements[i] != NULL)
+            return (id)_elements[i];
+    }
+    return nil;
+}
+
+- (NSEnumerator *)objectEnumerator {
+    return [[self allObjects] objectEnumerator];
+}
+
+- (NSUInteger)countByEnumeratingWithState:(NSFastEnumerationState *)state
+                                  objects:(id __unsafe_unretained [])buffer
+                                    count:(NSUInteger)len {
+    NSArray *snap;
+    if (state->state == 0) {
+        snap = [self allObjects];
+        state->extra[1] = (unsigned long)snap;
+    } else {
+        snap = (NSArray *)state->extra[1];
+    }
+    if (snap == nil)
+        return 0;
+    return [snap countByEnumeratingWithState:state objects:buffer count:len];
+}
+
 - (void)dealloc {
-    free(_elements);
+    if (_elements != NULL) {
+        NSResetHashTable(self);
+        free(_elements);
+        _elements = NULL;
+    }
     [super dealloc];
 }
 
@@ -91,8 +190,10 @@ static void resizeIfNeeded(NSHashTable *table);
 
 NSHashTable *NSCreateHashTableWithZone(NSHashTableCallBacks callBacks,
                                        NSUInteger capacity, NSZone *zone) {
+    (void)zone;
     NSHashTable *table = [[NSHashTable alloc] init];
 
+    free(table->_elements);
     table->_callBacks = callBacks;
     table->_capacity = (capacity < 8) ? 8 : capacity * 2;
     table->_elements = calloc(table->_capacity, sizeof(const void *));

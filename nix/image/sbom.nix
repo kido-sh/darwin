@@ -456,6 +456,15 @@ let
       where = "/System/Library/Frameworks/GameController.framework";
     }
     {
+      name = "ServiceManagement";
+      version = inTreeVersion;
+      spdx = "Apache-2.0";
+      purpose = "FRAMEWORK";
+      downloadLocation = "https://github.com/kido-sh/darwin";
+      supplier = "Organization: The kido authors";
+      where = "/System/Library/Frameworks/ServiceManagement.framework";
+    }
+    {
       name = "Combine";
       version = inTreeVersion;
       spdx = "Apache-2.0";

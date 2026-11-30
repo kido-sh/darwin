@@ -16,6 +16,7 @@
 #import <Foundation/NSString.h>
 #import <Foundation/NSDictionary.h>
 #import <Foundation/NSOperation.h>
+#import <Foundation/NSProgress.h>
 #import <Foundation/NSFileManager.h>
 #include <dispatch/dispatch.h>
 #include <stdatomic.h>
@@ -162,6 +163,10 @@ NSString *const NSURLErrorFailingURLStringErrorKey = @"NSErrorFailingURLStringKe
     long long length = _response ? [_response expectedContentLength] : -1;
 
     return length >= 0 ? length : NSURLSessionTransferSizeUnknown;
+}
+
+- (NSProgress *)progress {
+    return [NSProgress progressWithTotalUnitCount:100];
 }
 
 - (NSURLSessionTaskState)state {

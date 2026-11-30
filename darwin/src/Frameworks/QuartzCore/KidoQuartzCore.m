@@ -83,6 +83,8 @@ static const CFTimeInterval kDefTxDuration = 0.25;
 
 /* Mirror of kido_iosurface_abi_t at offset 0 of clean-room IOSurface objects. */
 typedef struct {
+    uintptr_t _cf_isa;
+    uint64_t _cf_info;
     uint32_t magic;
     uint32_t version;
     uint32_t width;
@@ -264,8 +266,21 @@ kcaIsKidoIOSurface(const void *ptr)
     });
     if (sIsTagged && sIsTagged(ptr))
         return NO;
-    /* Clean-room KidoIOSurface starts with magic "KIOS" + version 1. */
+    /* Clean-room KidoIOSurface is a real CFRuntime object (16-byte CFRuntimeBase followed by "KIOS").
+     * Never read past offset 16 of an arbitrary ObjC object (which may be only 16 bytes wide). */
     const kca_iosurf_abi_t *abi = (const kca_iosurf_abi_t *)ptr;
+    if (abi->_cf_isa != 0u) {
+        typedef CFTypeID (*kca_iosurf_typeid_fn)(void);
+        static kca_iosurf_typeid_fn sGetTypeID = NULL;
+        static dispatch_once_t sTypeOnce;
+        dispatch_once(&sTypeOnce, ^{
+            sGetTypeID = (kca_iosurf_typeid_fn)dlsym(RTLD_DEFAULT, "KidoIOSurfaceGetTypeID");
+            if (!sGetTypeID)
+                sGetTypeID = (kca_iosurf_typeid_fn)dlsym(RTLD_DEFAULT, "IOSurfaceGetTypeID");
+        });
+        if (!sGetTypeID || CFGetTypeID((CFTypeRef)ptr) != sGetTypeID())
+            return NO;
+    }
     return (abi->magic == kIOSurfAbiMagic && abi->version == kIOSurfAbiVer) ? YES : NO;
 }
 
@@ -1084,19 +1099,27 @@ kcaTxCurrentFrame(BOOL createIfMissing)
 - (CGRect)frame { return _frame; }
 - (void)setFrame:(CGRect)frame
 {
+    CGSize oldSize = _bounds.size;
     _frame = frame;
     _bounds.size = frame.size;
     _position.x = frame.origin.x + frame.size.width * _anchorPoint.x;
     _position.y = frame.origin.y + frame.size.height * _anchorPoint.y;
+    if (_needsDisplayOnBoundsChange &&
+        (oldSize.width != _bounds.size.width || oldSize.height != _bounds.size.height))
+        [self setNeedsDisplay];
 }
 
 - (CGRect)bounds { return _bounds; }
 - (void)setBounds:(CGRect)bounds
 {
+    CGSize oldSize = _bounds.size;
     _bounds = bounds;
     _frame.size = bounds.size;
     _frame.origin.x = _position.x - _bounds.size.width * _anchorPoint.x;
     _frame.origin.y = _position.y - _bounds.size.height * _anchorPoint.y;
+    if (_needsDisplayOnBoundsChange &&
+        (oldSize.width != _bounds.size.width || oldSize.height != _bounds.size.height))
+        [self setNeedsDisplay];
 }
 
 - (CGPoint)position { return _position; }
@@ -1392,13 +1415,19 @@ kcaTxCurrentFrame(BOOL createIfMissing)
     [self release];
 }
 
+- (BOOL)needsDisplayOnBoundsChange { return _needsDisplayOnBoundsChange; }
+- (void)setNeedsDisplayOnBoundsChange:(BOOL)flag { _needsDisplayOnBoundsChange = flag; }
+- (id)actionForKey:(NSString *)event { (void)event; return nil; }
+
 - (void)setNeedsDisplay { _needsDisplay = YES; }
 - (BOOL)needsDisplay { return _needsDisplay; }
 - (void)display { _needsDisplay = NO; }
 - (void)displayIfNeeded
 {
-    if (_needsDisplay)
+    if (_needsDisplay) {
+        _needsDisplay = NO;
         [self display];
+    }
 }
 
 - (void)setNeedsLayout { _needsLayout = YES; }
@@ -1516,7 +1545,6 @@ kcaTxCurrentFrame(BOOL createIfMissing)
     }
     pthread_mutex_unlock(&_surfaceLock);
     kcaReleaseIOSurface(old);
-    [self setNeedsDisplay];
 }
 
 - (id)contents
@@ -1622,9 +1650,6 @@ kcaTxCurrentFrame(BOOL createIfMissing)
     return g;
 }
 
-@end
-
-@implementation IOSurfaceLayer
 @end
 
 /* --- CADisplayLink (Nanosecond-paced dispatch timer -> CFRunLoopSource) --- */
