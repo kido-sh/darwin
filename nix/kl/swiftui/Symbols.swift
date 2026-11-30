@@ -88,6 +88,12 @@ public struct ReplaceSymbolEffect: SymbolEffect, ContentTransitionSymbolEffect {
     return SymbolEffectConfiguration(_bits)
   }
 
+  public static var downUp: ReplaceSymbolEffect { ReplaceSymbolEffect(1) }
+  public static var upUp: ReplaceSymbolEffect { ReplaceSymbolEffect(2) }
+  public static var offUp: ReplaceSymbolEffect { ReplaceSymbolEffect(4) }
+  public static var byLayer: ReplaceSymbolEffect { ReplaceSymbolEffect(8) }
+  public static var wholeSymbol: ReplaceSymbolEffect { ReplaceSymbolEffect(16) }
+
   public var downUp: ReplaceSymbolEffect { ReplaceSymbolEffect(_bits | 1) }
   public var upUp: ReplaceSymbolEffect { ReplaceSymbolEffect(_bits | 2) }
   public var offUp: ReplaceSymbolEffect { ReplaceSymbolEffect(_bits | 4) }

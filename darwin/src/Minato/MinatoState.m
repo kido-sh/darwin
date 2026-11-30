@@ -561,9 +561,21 @@ static uint32_t mn_parse_suisei_action(NSString *name)
         return;
     if (op == YZ_OP_WIN_CREATE || op == YZ_OP_WIN_CONFIG) {
         MinatoWindow *w = [self windowForClientID:peer.clientID clientWinID:ws.windowID];
+        BOOL isSub = (ws.config.flags & YZ_WIN_FLAG_SUBSURFACE) != 0u;
+        BOOL isStatus = (ws.config.role == YZ_WIN_STATUS_ITEM);
+        if (isStatus && isSub)
+            return;
+        if (isSub) {
+            if (ws.config.parent_win_id == 0u || ws.config.parent_win_id == ws.windowID)
+                return;
+            MinatoWindow *parent = [self windowForClientID:peer.clientID clientWinID:ws.config.parent_win_id];
+            if (!parent || [parent isSubsurface] || [parent isStatusItem])
+                return;
+        }
         BOOL created = NO;
-        if (!w) {
-            if (op == YZ_OP_WIN_CONFIG)
+        if (op == YZ_OP_WIN_CREATE) {
+            /* Reject duplicate WIN_CREATE when windowID already exists. */
+            if (w != nil)
                 return;
             NSUInteger peerWinCount = 0u;
             NSUInteger peerSiCount = 0u;
@@ -575,7 +587,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
             }
             if (peerWinCount >= 128u)
                 return;
-            if (ws.config.role == YZ_WIN_STATUS_ITEM && peerSiCount >= 32u)
+            if (isStatus && peerSiCount >= 32u)
                 return;
             w = MN_AUTORELEASE([[MinatoWindow alloc] init]);
             w.globalID = _nextGlobalWinID++;
@@ -587,11 +599,13 @@ static uint32_t mn_parse_suisei_action(NSString *name)
             w.visible = YES;
             [_windows addObject:w];
             created = YES;
-        } else if (op == YZ_OP_WIN_CONFIG) {
-            /* Disallow status-item or subsurface role transitions on existing windows. */
-            if ([w isStatusItem] != (ws.config.role == YZ_WIN_STATUS_ITEM))
+        } else {
+            if (!w)
                 return;
-            if ([w isSubsurface] != ((ws.config.flags & YZ_WIN_FLAG_SUBSURFACE) != 0u))
+            /* Disallow status-item or subsurface role transitions on existing windows. */
+            if ([w isStatusItem] != isStatus)
+                return;
+            if ([w isSubsurface] != isSub)
                 return;
         }
         w.surfaceID = ws.config.surface_id;
@@ -646,6 +660,10 @@ static uint32_t mn_parse_suisei_action(NSString *name)
     if (!w)
         return;
     MinatoWindow *retained = MN_RETAIN(w);
+    if (![_windows containsObject:retained]) {
+        MN_RELEASE(retained);
+        return;
+    }
     if ((_dragging || _bgDragPending) && _dragWinID == retained.globalID) {
         _dragging = NO;
         _bgDragPending = NO;
@@ -770,7 +788,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
 - (BOOL)moveWindowID:(uint32_t)globalID toX:(int32_t)x y:(int32_t)y
 {
     MinatoWindow *w = [self windowForGlobalID:globalID];
-    if (!w)
+    if (!w || [w isSubsurface])
         return NO;
     yz_rect_t b = w.logicalBounds;
     b.x = x;
@@ -956,23 +974,29 @@ static uint32_t mn_parse_suisei_action(NSString *name)
         if (!hit)
             break;
         [self focusWindowID:hit.globalID];
-        if (!inTitle && ev.code == 0u && [hit isFullContent] && (hit.styleMask & YZ_STYLE_CLOSABLE)) {
+        BOOL hasFloatingTrafficLights = [hit isFullContent] && ![hit isBorderless] &&
+                                        ((hit.styleMask & YZ_STYLE_TITLED) != 0u);
+        if (!inTitle && ev.code == 0u && hasFloatingTrafficLights) {
             int32_t closeCx = hit.logicalBounds.x + 24;
             int32_t closeCy = hit.logicalBounds.y + 28;
-            int32_t dx = _pointerX - closeCx;
-            int32_t dy = _pointerY - closeCy;
-            if (dx * dx + dy * dy <= kMnCloseBtnR * kMnCloseBtnR) {
+            int64_t dx = (int64_t)_pointerX - (int64_t)closeCx;
+            int64_t dy = (int64_t)_pointerY - (int64_t)closeCy;
+            if ((hit.styleMask & YZ_STYLE_CLOSABLE) &&
+                (dx * dx + dy * dy <= (int64_t)kMnCloseBtnR * (int64_t)kMnCloseBtnR)) {
                 [self closeWindowID:hit.globalID];
                 break;
             }
         }
+        BOOL inFullContentHeader = !inTitle && hasFloatingTrafficLights &&
+                                   (_pointerY >= hit.logicalBounds.y &&
+                                    _pointerY < hit.logicalBounds.y + 56);
         if (inTitle && ev.code == 0u) {
             int32_t closeCx = hit.logicalBounds.x + kMnCloseBtnX;
             int32_t closeCy = hit.logicalBounds.y + kMnCloseBtnY;
-            int32_t dx = _pointerX - closeCx;
-            int32_t dy = _pointerY - closeCy;
+            int64_t dx = (int64_t)_pointerX - (int64_t)closeCx;
+            int64_t dy = (int64_t)_pointerY - (int64_t)closeCy;
             if ((hit.styleMask & YZ_STYLE_CLOSABLE) &&
-                (dx * dx + dy * dy <= kMnCloseBtnR * kMnCloseBtnR)) {
+                (dx * dx + dy * dy <= (int64_t)kMnCloseBtnR * (int64_t)kMnCloseBtnR)) {
                 [self closeWindowID:hit.globalID];
             } else {
                 _dragging = YES;
@@ -984,7 +1008,7 @@ static uint32_t mn_parse_suisei_action(NSString *name)
                 _dragOrigWinX = hit.logicalBounds.x;
                 _dragOrigWinY = hit.logicalBounds.y;
             }
-        } else if (ev.code == 0u && [hit isMovableByBackground]) {
+        } else if (ev.code == 0u && ([hit isMovableByBackground] || inFullContentHeader)) {
             _dragging = NO;
             _bgDragPending = YES;
             _dragFromBg = YES;
@@ -1563,9 +1587,15 @@ static uint32_t mn_parse_suisei_action(NSString *name)
                              : (route.screenBounds.y + route.screenBounds.h / 2);
             [self synthesizeClickAtX:cx y:cy];
         } else if ([action isEqualToString:@"key"]) {
+            if (![req[@"code"] isKindOfClass:[NSNumber class]]) {
+                return @{@"ok": @NO, @"status": @(SUISEI_ERR_INVAL), @"rev": @(_unifiedDoc.rev), @"error": @"missing or non-numeric key code"};
+            }
+            long long rawCode = [req[@"code"] longLongValue];
+            if (rawCode < 0 || rawCode > 65535) {
+                return @{@"ok": @NO, @"status": @(SUISEI_ERR_INVAL), @"rev": @(_unifiedDoc.rev), @"error": @"key code out of range"};
+            }
             [self focusWindowID:win.globalID];
-            uint16_t kc = [req[@"code"] isKindOfClass:[NSNumber class]]
-                              ? (uint16_t)[req[@"code"] unsignedIntValue] : 0u;
+            uint16_t kc = (uint16_t)rawCode;
             uint32_t fl = [req[@"flags"] isKindOfClass:[NSNumber class]]
                               ? (uint32_t)[req[@"flags"] unsignedIntValue] : 0u;
             [self synthesizeKeyCode:kc flags:fl];

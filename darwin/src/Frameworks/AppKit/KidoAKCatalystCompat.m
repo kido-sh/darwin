@@ -366,6 +366,7 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 @implementation NSToolbar {
     NSMutableArray *_items;
+    BOOL _populating;
 }
 
 - (instancetype)init
@@ -407,8 +408,9 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
 
 - (void)kidoPopulateFromDelegateIfNeeded
 {
-    if (!_delegate || _items.count > 0u)
+    if (_populating || !_delegate || _items.count > 0u)
         return;
+    _populating = YES;
     if ([_delegate respondsToSelector:@selector(toolbarDefaultItemIdentifiers:)]) {
         NSArray *ids = [_delegate toolbarDefaultItemIdentifiers:self];
         if ([ids isKindOfClass:[NSArray class]]) {
@@ -418,6 +420,7 @@ UIFontDescriptorSystemDesign const UIFontDescriptorSystemDesignMonospaced = @"NS
             }
         }
     }
+    _populating = NO;
 }
 
 - (NSArray *)items

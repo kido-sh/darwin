@@ -48,14 +48,24 @@ static double now_us(void)
 
 @interface TestToolbarDelegate : NSObject <NSToolbarDelegate>
 @property (nonatomic) int createdCount;
+@property (nonatomic) BOOL readItemsReentrantly;
 @end
 
 @implementation TestToolbarDelegate
+- (NSArray<NSToolbarItemIdentifier> *)toolbarDefaultItemIdentifiers:(NSToolbar *)toolbar
+{
+    if (_readItemsReentrantly) {
+        (void)toolbar.items;
+        return @[ @"ReentA", @"ReentB" ];
+    }
+    return @[];
+}
 - (NSToolbarItem *)toolbar:(NSToolbar *)toolbar
      itemForItemIdentifier:(NSToolbarItemIdentifier)itemIdentifier
  willBeInsertedIntoToolbar:(BOOL)flag
 {
-    (void)toolbar;
+    if (_readItemsReentrantly)
+        (void)toolbar.items;
     (void)flag;
     _createdCount++;
     NSToolbarItem *it = [[NSToolbarItem alloc] initWithItemIdentifier:itemIdentifier];
@@ -649,6 +659,16 @@ static void test_appkit_catalyst_compat(void)
     CHECK(tb.items.count == 1u && it0.toolbar == nil, "NSToolbarItem detached on remove");
     T_RELEASE(tb);
     T_RELEASE(del);
+
+    /* Re-entrant delegate reading toolbar.items during toolbarDefaultItemIdentifiers: */
+    NSToolbar *rtb = [[NSToolbar alloc] initWithIdentifier:@"ReentToolbar"];
+    TestToolbarDelegate *rdel = [[TestToolbarDelegate alloc] init];
+    rdel.readItemsReentrantly = YES;
+    rtb.delegate = rdel;
+    CHECK(rtb.items.count == 2u && rdel.createdCount == 2,
+          "NSToolbar re-entrant toolbar.items lookup guarded against recursion");
+    T_RELEASE(rtb);
+    T_RELEASE(rdel);
 
     /* 4. UIFont & UIFontDescriptor + toll-free CTFontRef bridge */
     UIFont *sysF = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];

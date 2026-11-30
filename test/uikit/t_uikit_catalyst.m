@@ -1287,6 +1287,10 @@ static void testAssetsCarConstraintsAndTextFieldEdges(void)
 
 @interface KidoSubsurfaceMockClient : NSObject
 @property (nonatomic) uint32_t nextID;
+@property (nonatomic) NSUInteger createSurfCount;
+@property (nonatomic) NSUInteger destroySurfCount;
+@property (nonatomic) uint32_t lastDestroyedSurfID;
+@property (nonatomic) BOOL failNextSubWinCreate;
 @property (nonatomic) NSUInteger createWinCount;
 @property (nonatomic) NSUInteger updateWinCount;
 @property (nonatomic) NSUInteger destroyWinCount;
@@ -1297,6 +1301,7 @@ static void testAssetsCarConstraintsAndTextFieldEdges(void)
 @property (nonatomic) yz_win_config_t lastSubCfg;
 @property (nonatomic) uint32_t lastMainAttachedSurf;
 @property (nonatomic) uint32_t lastSubAttachedSurf;
+@property (nonatomic) BOOL mainHijackedByTokenAB;
 @end
 
 @implementation KidoSubsurfaceMockClient
@@ -1306,10 +1311,23 @@ static void testAssetsCarConstraintsAndTextFieldEdges(void)
     if (self) _nextID = 10u;
     return self;
 }
-- (uint32_t)createSurface { return _nextID++; }
-- (BOOL)destroySurface:(uint32_t)sid { (void)sid; return YES; }
+- (uint32_t)createSurface
+{
+    _createSurfCount++;
+    return _nextID++;
+}
+- (BOOL)destroySurface:(uint32_t)sid
+{
+    _destroySurfCount++;
+    _lastDestroyedSurfID = sid;
+    return YES;
+}
 - (uint32_t)createWindowWithConfig:(yz_win_config_t)cfg
 {
+    if ((cfg.flags & YZ_WIN_FLAG_SUBSURFACE) && _failNextSubWinCreate) {
+        _failNextSubWinCreate = NO;
+        return 0u;
+    }
     uint32_t wid = _nextID++;
     _createWinCount++;
     if (cfg.flags & YZ_WIN_FLAG_SUBSURFACE) {
@@ -1347,10 +1365,13 @@ static void testAssetsCarConstraintsAndTextFieldEdges(void)
     (void)token; (void)width; (void)height; (void)pixelFormat; (void)bytesPerRow;
     (void)scale120; (void)acquireEventID; (void)acquireValue; (void)releaseEventID; (void)releaseValue;
     _attachCount++;
-    if (surfID == _lastSubSurfID && _lastSubSurfID != 0u)
+    if (surfID == _lastSubSurfID && _lastSubSurfID != 0u) {
         _lastSubAttachedSurf = surfID;
-    else
+    } else {
         _lastMainAttachedSurf = surfID;
+        if (token && token[0] == 0xABu)
+            _mainHijackedByTokenAB = YES;
+    }
     return YES;
 }
 - (BOOL)commitSurface:(uint32_t)surfID
@@ -1413,6 +1434,63 @@ static void testAssetsCarConstraintsAndTextFieldEdges(void)
 - (NSInteger)offsetFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)toPosition { (void)from; (void)toPosition; return 0; }
 - (CGRect)firstRectForRange:(UITextRange *)range { (void)range; return KUI_RECT_ZERO; }
 - (CGRect)caretRectForPosition:(UITextPosition *)position { (void)position; return KUI_RECT_ZERO; }
+@end
+
+@interface KidoSelfRemovingKeyView : UIView <UITextInput>
+@property (nonatomic, assign) int *textCallsOut;
+@property (nonatomic, assign) int *deallocOut;
+@property (nonatomic) BOOL removeOnBegan;
+@property (nonatomic) BOOL removeOnEnded;
+@end
+
+@implementation KidoSelfRemovingKeyView
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (void)dealloc
+{
+    if (_deallocOut) (*_deallocOut)++;
+    KUI_SUPER_DEALLOC();
+}
+- (void)pressesBegan:(NSSet *)presses withEvent:(UIEvent *)event
+{
+    if (_removeOnBegan) {
+        [self resignFirstResponder];
+        [self removeFromSuperview];
+    }
+    [super pressesBegan:presses withEvent:event];
+}
+- (void)pressesEnded:(NSSet *)presses withEvent:(UIEvent *)event
+{
+    if (_removeOnEnded) {
+        [self resignFirstResponder];
+        [self removeFromSuperview];
+    }
+    [super pressesEnded:presses withEvent:event];
+}
+- (BOOL)hasText { return YES; }
+- (void)insertText:(NSString *)text { (void)text; if (_textCallsOut) (*_textCallsOut)++; }
+- (void)deleteBackward { if (_textCallsOut) (*_textCallsOut)++; }
+- (NSString *)textInRange:(UITextRange *)range { (void)range; return @""; }
+- (void)replaceRange:(UITextRange *)range withText:(NSString *)text { (void)range; (void)text; }
+- (UITextRange *)selectedTextRange { return nil; }
+- (void)setSelectedTextRange:(UITextRange *)r { (void)r; }
+- (UITextRange *)markedTextRange { return nil; }
+- (NSDictionary *)markedTextStyle { return nil; }
+- (void)setMarkedTextStyle:(NSDictionary *)s { (void)s; }
+- (void)setMarkedText:(NSString *)markedText selectedRange:(NSRange)selectedRange { (void)markedText; (void)selectedRange; }
+- (void)unmarkText {}
+- (UITextPosition *)beginningOfDocument { return nil; }
+- (UITextPosition *)endOfDocument { return nil; }
+- (UITextRange *)textRangeFromPosition:(UITextPosition *)fromPosition toPosition:(UITextPosition *)toPosition { (void)fromPosition; (void)toPosition; return nil; }
+- (UITextPosition *)positionFromPosition:(UITextPosition *)position offset:(NSInteger)offset { (void)position; (void)offset; return nil; }
+- (NSComparisonResult)comparePosition:(UITextPosition *)position toPosition:(UITextPosition *)other { (void)position; (void)other; return NSOrderedSame; }
+- (NSInteger)offsetFromPosition:(UITextPosition *)from toPosition:(UITextPosition *)toPosition { (void)from; (void)toPosition; return 0; }
+- (CGRect)firstRectForRange:(UITextRange *)range { (void)range; return KUI_RECT_ZERO; }
+- (CGRect)caretRectForPosition:(UITextPosition *)position { (void)position; return KUI_RECT_ZERO; }
+@end
+
+@interface UITouch (KidoTestPointer)
+- (NSInteger)type;
+- (CGPoint)preciseLocationInView:(UIView *)view;
 @end
 
 static void testTahoeChromeSubsurfaceAndHIDKeys(void)
@@ -1529,6 +1607,138 @@ static void testTahoeChromeSubsurfaceAndHIDKeys(void)
         UIView *hitRes = [hitHost hitTest:CGPointMake(30, 30) withEvent:nil];
         CHECK(!iconIv.userInteractionEnabled && hitRes == iconBtn,
               "UIImageView initWithFrame defaults userInteractionEnabled=NO so clicks hit underlying UIButton");
+
+        /* 6. MRC+ARC ASan UAF test: pressesBegan: / pressesEnded: removes & deallocates firstResponder */
+        int srTextCalls = 0;
+        int srDeallocs = 0;
+        UIWindow *srWin = KUI_AUTORELEASE([[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 200, 200)]);
+        [srWin makeKeyWindow];
+        @autoreleasepool {
+            KidoSelfRemovingKeyView *sr1 = [[KidoSelfRemovingKeyView alloc] initWithFrame:CGRectMake(0, 0, 100, 100)];
+            sr1.textCallsOut = &srTextCalls;
+            sr1.deallocOut = &srDeallocs;
+            sr1.removeOnBegan = YES;
+            [srWin addSubview:sr1];
+            [sr1 becomeFirstResponder];
+            KUI_RELEASE(sr1); /* Only superview holds it now! */
+            yz_input_ev_t kd;
+            memset(&kd, 0, sizeof(kd));
+            kd.type = KMTL_IN_EV_KEY_DOWN;
+            kd.code = 0u; /* 'a' */
+            [srWin kidoHandleYozoraInputEvent:kd];
+        }
+        CHECK(srDeallocs == 1 && srTextCalls == 0,
+              "pressesBegan self-deallocating firstResponder completes with zero UAF and skips UITextInput");
+
+        @autoreleasepool {
+            KidoSelfRemovingKeyView *sr2 = [[KidoSelfRemovingKeyView alloc] initWithFrame:CGRectMake(0, 0, 100, 100)];
+            sr2.textCallsOut = &srTextCalls;
+            sr2.deallocOut = &srDeallocs;
+            sr2.removeOnEnded = YES;
+            [srWin addSubview:sr2];
+            [sr2 becomeFirstResponder];
+            KUI_RELEASE(sr2);
+            yz_input_ev_t ku;
+            memset(&ku, 0, sizeof(ku));
+            ku.type = KMTL_IN_EV_KEY_UP;
+            ku.code = 0u;
+            [srWin kidoHandleYozoraInputEvent:ku];
+        }
+        CHECK(srDeallocs == 2, "pressesEnded self-deallocating firstResponder completes with zero UAF");
+
+        /* 7. Subsurface intersection clipping, OOB teardown, and failed createWindowWithConfig cleanup */
+        UIWindow *subWin = KUI_AUTORELEASE([[UIWindow alloc] initWithFrame:CGRectMake(0, 0, 800, 600)]);
+        [subWin setValue:@(100u) forKey:@"_yzWinID"];
+        MockTokenSurfaceView *sv = KUI_AUTORELEASE([[MockTokenSurfaceView alloc] initWithFrame:CGRectMake(200, 50, 600, 550)]);
+        ((MockTokenSurfaceLayer *)sv.layer).mockGen = 1ULL;
+        [subWin addSubview:sv];
+        KidoSubsurfaceMockClient *scli = KUI_AUTORELEASE([[KidoSubsurfaceMockClient alloc] init]);
+
+        /* Failed createWindowWithConfig: must destroy leaked sub-surface immediately and not hijack main surf */
+        scli.failNextSubWinCreate = YES;
+        [subWin kidoCompositeWithClient:scli surfaceID:1u];
+        CHECK(scli.createSurfCount == 1u && scli.destroySurfCount == 1u &&
+              !scli.mainHijackedByTokenAB && scli.lastSubWinID == 0u,
+              "failed createWindowWithConfig destroys sub-surface and never hijacks main surface");
+
+        /* Retry succeeds and creates exact intersected subsurface rect */
+        [subWin kidoCompositeWithClient:scli surfaceID:1u];
+        CHECK(scli.createWinCount == 1u && scli.lastSubWinID != 0u &&
+              scli.lastSubCfg.logical_bounds.x == 200 && scli.lastSubCfg.logical_bounds.y == 50 &&
+              scli.lastSubCfg.logical_bounds.w == 600 && scli.lastSubCfg.logical_bounds.h == 550,
+              "retry creates subsurface with exact bounds (200,50,600,550)");
+
+        /* Move layer completely OOB -> empty intersection tears down subsurface cleanly */
+        sv.frame = CGRectMake(2000, 2000, 100, 100);
+        [subWin kidoCompositeWithClient:scli surfaceID:1u];
+        CHECK(scli.destroyWinCount == 1u && scli.destroySurfCount == 2u,
+              "OOB subsurface intersection tears down subsurface cleanly");
+
+        /* 8. NaN rect safety in UIImage / UIImageView / UIButton drawing */
+        UIImage *nanSym = [UIImage systemImageNamed:@"plus"];
+        CGRect nanRect = CGRectMake(NAN, 0.0, NAN, 16.0);
+        [nanSym kidoDrawInRect:nanRect withTintColor:[UIColor whiteColor] inContext:(CGContextRef)(uintptr_t)0x1];
+        UIImageView *nanIv = KUI_AUTORELEASE([[UIImageView alloc] initWithFrame:CGRectMake(0, 0, 20, 20)]);
+        nanIv.image = nanSym;
+        [nanIv drawRect:nanRect];
+        UIButton *nanBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        [nanBtn setImage:nanSym forState:UIControlStateNormal];
+        [nanBtn drawRect:nanRect];
+        CHECK(YES, "NaN rects rejected cleanly in UIImage/UIImageView/UIButton draw paths");
+
+        /* 9. CapsLock (AlphaShift), keypad characters, and kidoTitlebarDidChange shrinking safeAreaInsets.top */
+        [kv becomeFirstResponder];
+        yz_input_ev_t capsEv;
+        memset(&capsEv, 0, sizeof(capsEv));
+        capsEv.type = KMTL_IN_EV_KEY_DOWN;
+        capsEv.code = 0u; /* 'a' */
+        capsEv.flags = KMTL_INPUT_MOD_CAPS;
+        [win kidoHandleYozoraInputEvent:capsEv];
+        CHECK([kv.lastChars isEqualToString:@"A"], "CapsLock + 'a' -> 'A'");
+        capsEv.flags = KMTL_INPUT_MOD_CAPS | KMTL_INPUT_MOD_SHIFT;
+        [win kidoHandleYozoraInputEvent:capsEv];
+        CHECK([kv.lastChars isEqualToString:@"a"], "CapsLock + Shift + 'a' -> 'a'");
+        capsEv.code = 18u; /* '1' */
+        capsEv.flags = KMTL_INPUT_MOD_CAPS;
+        [win kidoHandleYozoraInputEvent:capsEv];
+        CHECK([kv.lastChars isEqualToString:@"1"], "CapsLock + '1' stays '1'");
+        capsEv.code = 89u; /* Keypad 7 */
+        capsEv.flags = 0u;
+        [win kidoHandleYozoraInputEvent:capsEv];
+        CHECK([kv.lastChars isEqualToString:@"7"] && kv.lastHIDCode == 0x5F,
+              "Keypad 7 produces '7' and HID 0x5F");
+        capsEv.code = 69u; /* Keypad + */
+        [win kidoHandleYozoraInputEvent:capsEv];
+        CHECK([kv.lastChars isEqualToString:@"+"] && kv.lastHIDCode == 0x57,
+              "Keypad + produces '+' and HID 0x57");
+
+        UISceneConfiguration *tbScfg = [UISceneConfiguration configurationWithName:@"tb"
+                                                                       sessionRole:@"UIWindowSceneSessionRoleApplication"];
+        UISceneSession *tbSess = KUI_AUTORELEASE([[UISceneSession alloc] initWithKidoRole:tbScfg.role configuration:tbScfg]);
+        UIWindowScene *tbScene = KUI_AUTORELEASE([[UIWindowScene alloc] initWithSession:tbSess connectionOptions:nil]);
+        UIWindow *tbWin = KUI_AUTORELEASE([[UIWindow alloc] initWithWindowScene:tbScene]);
+        UITitlebar *tbObj = (UITitlebar *)tbScene.titlebar;
+        tbObj.toolbar = KUI_AUTORELEASE([[NSObject alloc] init]);
+        [tbWin kidoTitlebarDidChange];
+        CHECK(fabs(tbWin.safeAreaInsets.top - 52.0) < 0.5,
+              "attaching toolbar grows safeAreaInsets.top to 52pt");
+        tbObj.toolbar = nil;
+        [tbWin kidoTitlebarDidChange];
+        CHECK(fabs(tbWin.safeAreaInsets.top - 0.0) < 0.5,
+              "removing toolbar shrinks safeAreaInsets.top cleanly back to 0pt");
+
+        /* 10. UITouch Catalyst pointer properties (type == UITouchTypeIndirectPointer, preciseLocationInView:) */
+        UITouch *ptTouch = KUI_AUTORELEASE([[UITouch alloc] initWithKidoWindow:win
+                                                                          view:kv
+                                                                      location:CGPointMake(350.0, 40.0)
+                                                                  prevLocation:CGPointMake(340.0, 40.0)
+                                                                         phase:UITouchPhaseBegan
+                                                                      tapCount:1u
+                                                                     timestamp:1.0]);
+        NSInteger tType = [ptTouch type];
+        CGPoint precPt = [ptTouch preciseLocationInView:kv];
+        CHECK(tType == 3 && fabs(precPt.x - 50.0) < 0.5 && fabs(precPt.y - 40.0) < 0.5,
+              "UITouch exposes Catalyst type=UITouchTypeIndirectPointer(3) and preciseLocationInView:");
     }
 }
 

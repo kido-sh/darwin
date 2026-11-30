@@ -179,27 +179,28 @@ NSInteger kui_hid_usage_for_vk(uint16_t vk)
 }
 
 /* US QWERTY macOS virtual keycode -> Mac Catalyst UIKey character mapping. */
-static NSString *kui_chars_for_keycode(uint16_t kc, BOOL shift, BOOL ctrl)
+static NSString *kui_chars_for_keycode(uint16_t kc, BOOL shift, BOOL caps, BOOL ctrl)
 {
+    BOOL upper = (shift != caps);
     NSString *base = @"";
     switch (kc) {
-    case 0:  base = shift ? @"A" : @"a"; break;
-    case 1:  base = shift ? @"S" : @"s"; break;
-    case 2:  base = shift ? @"D" : @"d"; break;
-    case 3:  base = shift ? @"F" : @"f"; break;
-    case 4:  base = shift ? @"H" : @"h"; break;
-    case 5:  base = shift ? @"G" : @"g"; break;
-    case 6:  base = shift ? @"Z" : @"z"; break;
-    case 7:  base = shift ? @"X" : @"x"; break;
-    case 8:  base = shift ? @"C" : @"c"; break;
-    case 9:  base = shift ? @"V" : @"v"; break;
-    case 11: base = shift ? @"B" : @"b"; break;
-    case 12: base = shift ? @"Q" : @"q"; break;
-    case 13: base = shift ? @"W" : @"w"; break;
-    case 14: base = shift ? @"E" : @"e"; break;
-    case 15: base = shift ? @"R" : @"r"; break;
-    case 16: base = shift ? @"Y" : @"y"; break;
-    case 17: base = shift ? @"T" : @"t"; break;
+    case 0:  base = upper ? @"A" : @"a"; break;
+    case 1:  base = upper ? @"S" : @"s"; break;
+    case 2:  base = upper ? @"D" : @"d"; break;
+    case 3:  base = upper ? @"F" : @"f"; break;
+    case 4:  base = upper ? @"H" : @"h"; break;
+    case 5:  base = upper ? @"G" : @"g"; break;
+    case 6:  base = upper ? @"Z" : @"z"; break;
+    case 7:  base = upper ? @"X" : @"x"; break;
+    case 8:  base = upper ? @"C" : @"c"; break;
+    case 9:  base = upper ? @"V" : @"v"; break;
+    case 11: base = upper ? @"B" : @"b"; break;
+    case 12: base = upper ? @"Q" : @"q"; break;
+    case 13: base = upper ? @"W" : @"w"; break;
+    case 14: base = upper ? @"E" : @"e"; break;
+    case 15: base = upper ? @"R" : @"r"; break;
+    case 16: base = upper ? @"Y" : @"y"; break;
+    case 17: base = upper ? @"T" : @"t"; break;
     case 18: base = shift ? @"!" : @"1"; break;
     case 19: base = shift ? @"@" : @"2"; break;
     case 20: base = shift ? @"#" : @"3"; break;
@@ -213,29 +214,46 @@ static NSString *kui_chars_for_keycode(uint16_t kc, BOOL shift, BOOL ctrl)
     case 28: base = shift ? @"*" : @"8"; break;
     case 29: base = shift ? @")" : @"0"; break;
     case 30: base = shift ? @"}" : @"]"; break;
-    case 31: base = shift ? @"O" : @"o"; break;
-    case 32: base = shift ? @"U" : @"u"; break;
+    case 31: base = upper ? @"O" : @"o"; break;
+    case 32: base = upper ? @"U" : @"u"; break;
     case 33: base = shift ? @"{" : @"["; break;
-    case 34: base = shift ? @"I" : @"i"; break;
-    case 35: base = shift ? @"P" : @"p"; break;
+    case 34: base = upper ? @"I" : @"i"; break;
+    case 35: base = upper ? @"P" : @"p"; break;
     case 36: return @"\r";
-    case 37: base = shift ? @"L" : @"l"; break;
-    case 38: base = shift ? @"J" : @"j"; break;
+    case 37: base = upper ? @"L" : @"l"; break;
+    case 38: base = upper ? @"J" : @"j"; break;
     case 39: base = shift ? @"\"" : @"'"; break;
-    case 40: base = shift ? @"K" : @"k"; break;
+    case 40: base = upper ? @"K" : @"k"; break;
     case 41: base = shift ? @":" : @";"; break;
     case 42: base = shift ? @"|" : @"\\"; break;
     case 43: base = shift ? @"<" : @","; break;
     case 44: base = shift ? @"?" : @"/"; break;
-    case 45: base = shift ? @"N" : @"n"; break;
-    case 46: base = shift ? @"M" : @"m"; break;
+    case 45: base = upper ? @"N" : @"n"; break;
+    case 46: base = upper ? @"M" : @"m"; break;
     case 47: base = shift ? @">" : @"."; break;
     case 48: return @"\t";
     case 49: return @" ";
     case 50: base = shift ? @"~" : @"`"; break;
     case 51: return UIKeyInputDelete;
     case 53: return UIKeyInputEscape;
+    /* Keypad digits and operators */
+    case 65: return @".";
+    case 67: return @"*";
+    case 69: return @"+";
+    case 75: return @"/";
     case 76: return @"\r";
+    case 78: return @"-";
+    case 81: return @"=";
+    case 82: return @"0";
+    case 83: return @"1";
+    case 84: return @"2";
+    case 85: return @"3";
+    case 86: return @"4";
+    case 87: return @"5";
+    case 88: return @"6";
+    case 89: return @"7";
+    case 91: return @"8";
+    case 92: return @"9";
     case 117: return @""; /* Forward Delete handled via HID keyCode 0x4C */
     case 123: return UIKeyInputLeftArrow;
     case 124: return UIKeyInputRightArrow;
@@ -975,7 +993,7 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
 {
     CGFloat topSa = [self kuiDesiredSafeAreaTop];
     UIEdgeInsets curSa = self.safeAreaInsets;
-    if (curSa.top < topSa) {
+    if (fabs((double)(curSa.top - topSa)) > 0.5) {
         curSa.top = topSa;
         [self kidoSetSafeAreaInsets:curSa];
     }
@@ -1231,58 +1249,89 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
             uint32_t bpr = st.bytesPerRow ? st.bytesPerRow
                                           : (minBpr <= (uint64_t)UINT32_MAX ? (uint32_t)minBpr : 0u);
             uint32_t targetSurfID = surfID;
+            BOOL skipPresent = NO;
 
             if (canSubsurface) {
                 CGRect wb = self.bounds;
                 CGRect sr = [surfLayer convertRect:surfLayer.bounds toLayer:self.layer];
-                double sx = kui_clamp_d((double)sr.origin.x, 0.0, (double)wb.size.width, 0.0);
-                double sy = kui_clamp_d((double)sr.origin.y, 0.0, (double)wb.size.height, 0.0);
-                double sw = kui_clamp_d((double)sr.size.width, 1.0, (double)wb.size.width - sx, 1.0);
-                double sh = kui_clamp_d((double)sr.size.height, 1.0, (double)wb.size.height - sy, 1.0);
-                yz_rect_t subRect = { (int32_t)llround(sx), (int32_t)llround(sy),
-                                      (int32_t)llround(sw), (int32_t)llround(sh) };
-                if (subRect.w < 1) subRect.w = 1;
-                if (subRect.h < 1) subRect.h = 1;
+                BOOL validRects = isfinite((double)wb.origin.x) && isfinite((double)wb.origin.y) &&
+                                  isfinite((double)wb.size.width) && isfinite((double)wb.size.height) &&
+                                  isfinite((double)sr.origin.x) && isfinite((double)sr.origin.y) &&
+                                  isfinite((double)sr.size.width) && isfinite((double)sr.size.height) &&
+                                  (wb.size.width > 0.0) && (wb.size.height > 0.0) &&
+                                  (sr.size.width > 0.0) && (sr.size.height > 0.0);
+                double ix0 = validRects ? fmax((double)sr.origin.x, (double)wb.origin.x) : 0.0;
+                double iy0 = validRects ? fmax((double)sr.origin.y, (double)wb.origin.y) : 0.0;
+                double ix1 = validRects ? fmin((double)(sr.origin.x + sr.size.width),
+                                               (double)(wb.origin.x + wb.size.width)) : 0.0;
+                double iy1 = validRects ? fmin((double)(sr.origin.y + sr.size.height),
+                                               (double)(wb.origin.y + wb.size.height)) : 0.0;
+                double iw = ix1 - ix0;
+                double ih = iy1 - iy0;
+                if (!validRects || !(iw >= 1.0) || !(ih >= 1.0)) {
+                    skipPresent = YES;
+                } else {
+                    yz_rect_t subRect = {
+                        (int32_t)llround(ix0 - (double)wb.origin.x),
+                        (int32_t)llround(iy0 - (double)wb.origin.y),
+                        (int32_t)llround(iw),
+                        (int32_t)llround(ih)
+                    };
+                    if (subRect.w < 1) subRect.w = 1;
+                    if (subRect.h < 1) subRect.h = 1;
 
-                yz_win_config_t scfg;
-                memset(&scfg, 0, sizeof(scfg));
-                scfg.role = YZ_WIN_NORMAL;
-                scfg.style_mask = YZ_STYLE_BORDERLESS;
-                scfg.flags = YZ_WIN_FLAG_NO_SHADOW | YZ_WIN_FLAG_SUBSURFACE;
-                scfg.parent_win_id = _yzWinID;
-                scfg.logical_bounds = subRect;
-                scfg.scale_120 = _scale120;
-                scfg.phys_w = st.width;
-                scfg.phys_h = st.height;
+                    yz_win_config_t scfg;
+                    memset(&scfg, 0, sizeof(scfg));
+                    scfg.role = YZ_WIN_NORMAL;
+                    scfg.style_mask = YZ_STYLE_BORDERLESS;
+                    scfg.flags = YZ_WIN_FLAG_NO_SHADOW | YZ_WIN_FLAG_SUBSURFACE;
+                    scfg.parent_win_id = _yzWinID;
+                    scfg.logical_bounds = subRect;
+                    scfg.scale_120 = _scale120;
+                    scfg.phys_w = st.width;
+                    scfg.phys_h = st.height;
 
-                if (_yzSubSurfID == 0u)
-                    _yzSubSurfID = ((uint32_t (*)(id, SEL))objc_msgSend)(cli, @selector(createSurface));
-                scfg.surface_id = _yzSubSurfID;
-                if (_yzSubSurfID != 0u && _yzSubWinID == 0u) {
-                    _yzSubWinID = ((uint32_t (*)(id, SEL, yz_win_config_t))objc_msgSend)(
-                        cli, @selector(createWindowWithConfig:), scfg);
-                    _lastSubRect = subRect;
-                    _needsComposite = YES;
-                } else if (_yzSubWinID != 0u &&
-                           (subRect.x != _lastSubRect.x || subRect.y != _lastSubRect.y ||
-                            subRect.w != _lastSubRect.w || subRect.h != _lastSubRect.h)) {
-                    ((BOOL (*)(id, SEL, yz_win_config_t, uint32_t))objc_msgSend)(
-                        cli, @selector(updateWindowConfig:forWindow:), scfg, _yzSubWinID);
-                    _lastSubRect = subRect;
-                    _needsComposite = YES;
-                }
-                if (_yzSubWinID != 0u && _yzSubSurfID != 0u) {
-                    targetSurfID = _yzSubSurfID;
-                    subActiveThisPass = YES;
-                    if (!_hasActiveSub) {
-                        _hasActiveSub = YES;
+                    if (_yzSubSurfID == 0u)
+                        _yzSubSurfID = ((uint32_t (*)(id, SEL))objc_msgSend)(cli, @selector(createSurface));
+                    scfg.surface_id = _yzSubSurfID;
+                    if (_yzSubSurfID != 0u && _yzSubWinID == 0u) {
+                        _yzSubWinID = ((uint32_t (*)(id, SEL, yz_win_config_t))objc_msgSend)(
+                            cli, @selector(createWindowWithConfig:), scfg);
+                        if (_yzSubWinID != 0u) {
+                            _lastSubRect = subRect;
+                            _needsComposite = YES;
+                        } else {
+                            SEL destroySurf = @selector(destroySurface:);
+                            if ([cli respondsToSelector:destroySurf])
+                                ((BOOL (*)(id, SEL, uint32_t))objc_msgSend)(cli, destroySurf, _yzSubSurfID);
+                            _yzSubSurfID = 0u;
+                        }
+                    } else if (_yzSubWinID != 0u &&
+                               (subRect.x != _lastSubRect.x || subRect.y != _lastSubRect.y ||
+                                subRect.w != _lastSubRect.w || subRect.h != _lastSubRect.h)) {
+                        ((BOOL (*)(id, SEL, yz_win_config_t, uint32_t))objc_msgSend)(
+                            cli, @selector(updateWindowConfig:forWindow:), scfg, _yzSubWinID);
+                        _lastSubRect = subRect;
                         _needsComposite = YES;
-                        [self kuiSyncMainWindowConfigWithClient:cli];
+                    }
+                    if (_yzSubWinID != 0u && _yzSubSurfID != 0u) {
+                        targetSurfID = _yzSubSurfID;
+                        subActiveThisPass = YES;
+                        if (!_hasActiveSub) {
+                            _hasActiveSub = YES;
+                            _needsComposite = YES;
+                            [self kuiSyncMainWindowConfigWithClient:cli];
+                        }
+                    } else {
+                        skipPresent = YES;
                     }
                 }
             }
 
-            if (st.hasToken) {
+            if (skipPresent) {
+                KidoCAIOSurfaceStateRelease(&st);
+                KUI_DROP_LOCAL(holdLayer);
+            } else if (st.hasToken) {
                 BOOL tokenChanged = (!_lastPresentedWasToken ||
                                      st.surfaceGen != _lastPresentedIOSurfGen ||
                                      memcmp(st.token, _lastPresentedToken, 16u) != 0);
@@ -1585,11 +1634,13 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
     }
     case KMTL_IN_EV_KEY_DOWN: {
         BOOL shift = (mods & UIKeyModifierShift) != 0;
+        BOOL caps = (mods & UIKeyModifierAlphaShift) != 0;
         BOOL ctrl = (mods & UIKeyModifierControl) != 0;
-        NSString *chars = kui_chars_for_keycode(ev.code, shift, ctrl);
-        NSString *ign = kui_chars_for_keycode(ev.code, NO, NO);
+        NSString *chars = kui_chars_for_keycode(ev.code, shift, caps, ctrl);
+        NSString *ign = kui_chars_for_keycode(ev.code, NO, NO, NO);
         NSInteger hidCode = kui_hid_usage_for_vk(ev.code);
         UIResponder *resp = _firstResponder ?: self;
+        KUI_HOLD_LOCAL(holdResp, resp);
         UIKey *key = KUI_AUTORELEASE([[UIKey alloc] initWithKidoCharacters:chars
                                                           ignoringModChars:ign
                                                              modifierFlags:mods
@@ -1606,9 +1657,10 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
                                                                 touches:nil]);
         if (![self kuiDispatchKeyCommandInput:ign mods:mods]) {
             [resp pressesBegan:[NSSet setWithObject:press] withEvent:ue];
-            /* Only deliver UITextInput fallback if pressesBegan: bubbled unhandled to UIWindow,
-             * preventing double-firing when a custom responder handles pressesBegan: directly. */
+            /* Only deliver UITextInput fallback if pressesBegan: bubbled unhandled to UIWindow
+             * and resp is still the active responder, preventing UAF and double-firing. */
             if (press.kidoReachedWindow &&
+                (_firstResponder == resp || resp == self) &&
                 [resp conformsToProtocol:@protocol(UITextInput)] &&
                 (mods & (UIKeyModifierCommand | UIKeyModifierControl)) == 0) {
                 id<UITextInput> ti = (id<UITextInput>)resp;
@@ -1621,15 +1673,18 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
                 }
             }
         }
+        KUI_DROP_LOCAL(holdResp);
         break;
     }
     case KMTL_IN_EV_KEY_UP: {
         BOOL shift = (mods & UIKeyModifierShift) != 0;
+        BOOL caps = (mods & UIKeyModifierAlphaShift) != 0;
         BOOL ctrl = (mods & UIKeyModifierControl) != 0;
-        NSString *chars = kui_chars_for_keycode(ev.code, shift, ctrl);
-        NSString *ign = kui_chars_for_keycode(ev.code, NO, NO);
+        NSString *chars = kui_chars_for_keycode(ev.code, shift, caps, ctrl);
+        NSString *ign = kui_chars_for_keycode(ev.code, NO, NO, NO);
         NSInteger hidCode = kui_hid_usage_for_vk(ev.code);
         UIResponder *resp = _firstResponder ?: self;
+        KUI_HOLD_LOCAL(holdResp, resp);
         UIKey *key = KUI_AUTORELEASE([[UIKey alloc] initWithKidoCharacters:chars
                                                           ignoringModChars:ign
                                                              modifierFlags:mods
@@ -1645,6 +1700,7 @@ static Class kui_resolve_manifest_class(NSString *rawName, NSDictionary *info)
                                                              buttonMask:0
                                                                 touches:nil]);
         [resp pressesEnded:[NSSet setWithObject:press] withEvent:ue];
+        KUI_DROP_LOCAL(holdResp);
         break;
     }
     default:

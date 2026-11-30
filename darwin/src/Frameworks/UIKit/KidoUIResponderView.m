@@ -63,6 +63,18 @@
     return [_window convertPoint:_prevLocationInWindow toView:view];
 }
 
+- (NSInteger)type { return 3; /* UITouchTypeIndirectPointer */ }
+- (CGFloat)majorRadius { return 1.0; }
+- (CGFloat)majorRadiusTolerance { return 0.0; }
+- (CGFloat)force { return 0.0; }
+- (CGFloat)maximumPossibleForce { return 0.0; }
+- (CGFloat)altitudeAngle { return (CGFloat)M_PI_2; }
+- (CGFloat)azimuthAngleInView:(UIView *)view { (void)view; return 0.0; }
+- (CGVector)azimuthUnitVectorInView:(UIView *)view { (void)view; CGVector v = { 1.0, 0.0 }; return v; }
+- (CGPoint)preciseLocationInView:(UIView *)view { return [self locationInView:view]; }
+- (CGPoint)precisePreviousLocationInView:(UIView *)view { return [self previousLocationInView:view]; }
+- (NSArray *)gestureRecognizers { return @[]; }
+
 @end
 
 @implementation UIKey {
@@ -2877,7 +2889,10 @@ static BOOL kui_view_active_iosurface_cutout(UIView *view, CGRect *outRect)
 
 - (void)drawRect:(CGRect)rect
 {
-    if (!_image || rect.size.width <= 0.5 || rect.size.height <= 0.5)
+    if (!_image ||
+        !isfinite((double)rect.origin.x) || !isfinite((double)rect.origin.y) ||
+        !isfinite((double)rect.size.width) || !isfinite((double)rect.size.height) ||
+        !(rect.size.width > 0.5) || !(rect.size.height > 0.5))
         return;
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
@@ -2968,7 +2983,10 @@ static BOOL kui_view_active_iosurface_cutout(UIView *view, CGRect *outRect)
 - (void)drawRect:(CGRect)rect
 {
     UIImage *img = _images[@(UIControlStateNormal)];
-    if (!img || rect.size.width <= 0.5 || rect.size.height <= 0.5)
+    if (!img ||
+        !isfinite((double)rect.origin.x) || !isfinite((double)rect.origin.y) ||
+        !isfinite((double)rect.size.width) || !isfinite((double)rect.size.height) ||
+        !(rect.size.width > 0.5) || !(rect.size.height > 0.5))
         return;
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;

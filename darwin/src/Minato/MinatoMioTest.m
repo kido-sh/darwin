@@ -17,6 +17,10 @@
 #include <string.h>
 #include <unistd.h>
 
+@interface MinatoCompositor (TestPrivate)
+- (void)handleWindowChangeForPeer:(YozoraPeer *)peer windowState:(YozoraWindowState *)ws op:(uint16_t)op;
+@end
+
 static void pumpAll(MinatoCompositor *comp, YozoraClient *c1, YozoraClient *c2, int rounds)
 {
     for (int i = 0; i < rounds; i++) {
@@ -365,14 +369,147 @@ int main(void)
         pumpAll(comp, cliA, cliB, 6);
         assert(rxKeyDowns == 1 && rxKeyCode == 51u);
 
+        /* 4c. Mio key action with missing or non-numeric code returns SUISEI_ERR_INVAL;
+         * moveWindowID: on subsurface returns NO. */
+        NSDictionary *badKey1 = callMCP(mio, @{
+            @"jsonrpc": @"2.0", @"id": @10, @"method": @"tools/call",
+            @"params": @{
+                @"name": @"desktop_act",
+                @"arguments": @{@"tag": winATag, @"action": @"key"}
+            }
+        });
+        assert([badKey1[@"result"][@"isError"] boolValue]);
+        assert([badKey1[@"result"][@"structuredContent"][@"status"] intValue] == SUISEI_ERR_INVAL);
+        NSDictionary *badKey2 = callMCP(mio, @{
+            @"jsonrpc": @"2.0", @"id": @11, @"method": @"tools/call",
+            @"params": @{
+                @"name": @"desktop_act",
+                @"arguments": @{@"tag": winATag, @"action": @"key", @"code": @"oops"}
+            }
+        });
+        assert([badKey2[@"result"][@"isError"] boolValue]);
+        assert([badKey2[@"result"][@"structuredContent"][@"status"] intValue] == SUISEI_ERR_INVAL);
+
+        MinatoWindow *subMw = [comp subsurfacesForParent:mwB].firstObject;
+        assert(subMw != nil);
+        assert(![comp moveWindowID:subMw.globalID toX:10 y:10]);
+
+        /* 4d. Invalid subsurface creation & flag flips rejected by compositor! */
+        /* Cross-peer parent: create a window on cliA with clientWinID absent from cliB. */
+        yz_win_config_t extraACfg = wcfgA;
+        extraACfg.logical_bounds = (yz_rect_t){ 40, 60, 200, 150 };
+        uint32_t winA2 = [cliA createWindowWithConfig:extraACfg];
+        uint32_t winA3 = [cliA createWindowWithConfig:extraACfg];
+        pumpAll(comp, cliA, cliB, 6);
+        yz_win_config_t crossSubCfg = subCfg;
+        crossSubCfg.parent_win_id = winA3; /* Exists on cliA, NOT on cliB! */
+        (void)[cliB createWindowWithConfig:crossSubCfg];
+        /* Subsurface-of-subsurface (parent=subWin) must be rejected. */
+        yz_win_config_t nestedSubCfg = subCfg;
+        nestedSubCfg.parent_win_id = subWin;
+        (void)[cliB createWindowWithConfig:nestedSubCfg];
+        /* Missing parent (99999) and STATUS_ITEM | SUBSURFACE must be rejected. */
+        yz_win_config_t orphanSubCfg = subCfg;
+        orphanSubCfg.parent_win_id = 99999u;
+        (void)[cliB createWindowWithConfig:orphanSubCfg];
+        yz_win_config_t siSubCfg = subCfg;
+        siSubCfg.role = YZ_WIN_STATUS_ITEM;
+        (void)[cliB createWindowWithConfig:siSubCfg];
+        /* Attempting to flip normal winB into subsurface via WIN_CONFIG must be rejected. */
+        yz_win_config_t flipWinB = wcfgB;
+        flipWinB.flags |= YZ_WIN_FLAG_SUBSURFACE;
+        flipWinB.parent_win_id = winA3;
+        assert([cliB updateWindowConfig:flipWinB forWindow:winB]);
+        /* Attempting to clear subsurface flag on subWin via WIN_CONFIG must be rejected. */
+        yz_win_config_t unSubCfg = subCfg;
+        unSubCfg.flags = 0u;
+        assert([cliB updateWindowConfig:unSubCfg forWindow:subWin]);
+        pumpAll(comp, cliA, cliB, 6);
+        assert([comp windowsOrdered].count == 4u);
+        assert([comp subsurfacesOrdered].count == 1u);
+        assert(![mwB isSubsurface] && [subMw isSubsurface]);
+        assert([cliA destroyWindow:winA2]);
+        assert([cliA destroyWindow:winA3]);
+        pumpAll(comp, cliA, cliB, 6);
+        assert([comp windowsOrdered].count == 2u);
+
+        /* Direct duplicate WIN_CREATE guard inside MinatoCompositor. */
+        YozoraPeer *peerB = [comp.server peerForClientID:mwB.clientID];
+        YozoraWindowState *wsDup = [[YozoraWindowState alloc] init];
+        wsDup.windowID = winB;
+        yz_win_config_t dupCfgB = wcfgB;
+        dupCfgB.logical_bounds.w = 1234;
+        wsDup.config = dupCfgB;
+        [comp handleWindowChangeForPeer:peerB windowState:wsDup op:YZ_OP_WIN_CREATE];
+        assert(mwB.logicalBounds.w != 1234);
+#if !__has_feature(objc_arc)
+        [wsDup release];
+#endif
+
+        /* 4e. Full-content titled header 56pt drag vs click, borderless close guard,
+         * and peer-disconnect single-fire onWindowDestroyed! */
+        yz_win_config_t fcCfg;
+        memset(&fcCfg, 0, sizeof(fcCfg));
+        fcCfg.role = YZ_WIN_NORMAL;
+        fcCfg.style_mask = YZ_STYLE_TITLED | YZ_STYLE_CLOSABLE | YZ_STYLE_FULL_CONTENT;
+        fcCfg.logical_bounds = (yz_rect_t){ 200, 100, 500, 400 };
+        uint32_t fcWin = [cliB createWindowWithConfig:fcCfg];
+        assert(fcWin != 0u);
+        yz_win_config_t blFcCfg = fcCfg;
+        blFcCfg.style_mask = YZ_STYLE_BORDERLESS | YZ_STYLE_CLOSABLE | YZ_STYLE_FULL_CONTENT;
+        blFcCfg.logical_bounds = (yz_rect_t){ 220, 120, 300, 200 };
+        uint32_t blFcWin = [cliB createWindowWithConfig:blFcCfg];
+        assert(blFcWin != 0u);
+        pumpAll(comp, cliA, cliB, 6);
+        MinatoWindow *mwFc = [comp windowForClientID:mwB.clientID clientWinID:fcWin];
+        MinatoWindow *mwBlFc = [comp windowForClientID:mwB.clientID clientWinID:blFcWin];
+        assert(mwFc != nil && mwBlFc != nil);
+
+        /* Clicking floating close coordinates on borderless full-content window must NOT close it. */
+        [comp focusWindowID:mwBlFc.globalID];
+        [comp synthesizeClickAtX:(mwBlFc.logicalBounds.x + 24) y:(mwBlFc.logicalBounds.y + 28)];
+        assert([comp windowForGlobalID:mwBlFc.globalID] == mwBlFc);
+        assert([comp closeWindowID:mwBlFc.globalID]);
+
+        /* Dragging full-content titled window from top 56pt unified header band moves it. */
+        [comp focusWindowID:mwFc.globalID];
+        int32_t fcX0 = mwFc.logicalBounds.x;
+        int32_t fcY0 = mwFc.logicalBounds.y;
+        kmtl_input_event_t dEv;
+        memset(&dEv, 0, sizeof(dEv));
+        dEv.type = KMTL_IN_EV_BTN_DOWN;
+        dEv.x_q16 = (fcX0 + 180) << 16;
+        dEv.y_q16 = (fcY0 + 24) << 16;
+        [comp processInputEvent:dEv];
+        dEv.type = KMTL_IN_EV_PTR_MOVE;
+        dEv.x_q16 = (fcX0 + 220) << 16;
+        dEv.y_q16 = (fcY0 + 54) << 16;
+        [comp processInputEvent:dEv];
+        dEv.type = KMTL_IN_EV_BTN_UP;
+        [comp processInputEvent:dEv];
+        assert(mwFc.logicalBounds.x == fcX0 + 40 && mwFc.logicalBounds.y == fcY0 + 30);
+        assert([comp closeWindowID:mwFc.globalID]);
+
         /* 5. Disconnect Client A -> compositor cleans up window cleanly. */
         [cliA disconnect];
         pumpAll(comp, nil, cliB, 6);
         assert([comp windowsOrdered].count == 1u);
 
-        /* Closing parent window B cascades and destroys its child subsurface! */
-        assert([comp closeWindowID:mwB.globalID]);
+        /* Disconnecting Client B (parent + subsurface) fires onWindowDestroyed ONCE per window! */
+        NSMutableDictionary *destroyCounts = [NSMutableDictionary dictionary];
+        comp.onWindowDestroyed = ^(MinatoWindow *dw) {
+            NSNumber *k = @(dw.globalID);
+            NSUInteger c = [destroyCounts[k] unsignedIntegerValue];
+            destroyCounts[k] = @(c + 1u);
+        };
+        uint32_t mwBGid = mwB.globalID;
+        uint32_t subGid = subMw.globalID;
+        [cliB disconnect];
+        pumpAll(comp, nil, nil, 6);
+        assert([comp windowsOrdered].count == 0u);
         assert([comp subsurfacesOrdered].count == 0u);
+        assert([destroyCounts[@(mwBGid)] unsignedIntegerValue] == 1u);
+        assert([destroyCounts[@(subGid)] unsignedIntegerValue] == 1u);
 
         printf("MinatoMioTest: PASS (scale_120=%u drag=(140,125)->(100,90) winA=%s btnB=%s counter=%d rev=%llu->%llu stale=OK)\n",
                comp.scale120, winATag.UTF8String, boostTag.UTF8String, counterVal,

@@ -29,10 +29,18 @@ clang -x objective-c -fno-objc-arc -fblocks -fPIC \
 
 swiftc -O -enable-library-evolution -warnings-as-errors -parse-as-library \
   -whole-module-optimization \
+  -module-name KidoSymbols \
+  -emit-module -emit-object \
+  -emit-module-path "$TMP/mods/KidoSymbols.swiftmodule" \
+  "$SUI/Symbols.swift" \
+  -o "$TMP/KidoSymbols.o"
+
+swiftc -O -enable-library-evolution -warnings-as-errors -parse-as-library \
+  -whole-module-optimization \
   -module-name KidoSwiftUI \
   -DKIDO_SWIFTUI_HOST_TEST \
   -Xcc -DKIDO_SWIFTUI_HOST_TEST=1 \
-  -I "$TMP/shim" -I "$TMP/helpers" \
+  -I "$TMP/mods" -I "$TMP/shim" -I "$TMP/helpers" \
   -emit-module -emit-object \
   -emit-module-path "$TMP/mods/KidoSwiftUI.swiftmodule" \
   "$SUI/SwiftUICoreTypes.swift" \
@@ -50,6 +58,7 @@ swiftc -O -warnings-as-errors -parse-as-library \
   -I "$TMP/mods" -I "$TMP/shim" \
   "$ROOT/test/swift/t_swiftui_real.swift" \
   "$TMP/KidoSwiftUI.o" \
+  "$TMP/KidoSymbols.o" \
   "$TMP/swiftui_helpers.o" \
   "$TMP/uikit_mock.o" \
   -framework AppKit -framework Foundation -framework CoreGraphics -framework Combine \

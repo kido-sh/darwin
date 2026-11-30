@@ -293,21 +293,25 @@ static NSString *const kMinatoShadersMSL =
      "  float clipMask = 1.0;\n"
      "  float r = max(u.cornerRadius, 0.0);\n"
      "  float2 csz = u.clipRect.zw;\n"
-     "  if (r > 0.5 && csz.x > 1.0 && csz.y > 1.0) {\n"
+     "  if (csz.x > 0.0 && csz.y > 0.0) {\n"
      "    float2 lp = in.screenPx - u.clipRect.xy;\n"
-     "    if (u.clipFlags.x > 0.5) {\n"
-     "      /* Clip all 4 corners to parent Tahoe rounded window card. */\n"
-     "      float d = sdRoundedBox(lp - csz * 0.5, csz * 0.5, r);\n"
-     "      clipMask = smoothstep(0.5, -0.5, d);\n"
-     "    } else {\n"
-     "      /* Standard titled window: clip bottom two corners only. */\n"
-     "      if (lp.y > csz.y - r) {\n"
-     "        float2 cL = float2(r, csz.y - r);\n"
-     "        float2 cR = float2(csz.x - r, csz.y - r);\n"
-     "        if (lp.x < r) {\n"
-     "          clipMask = smoothstep(r + 0.5, r - 0.5, length(lp - cL));\n"
-     "        } else if (lp.x > csz.x - r) {\n"
-     "          clipMask = smoothstep(r + 0.5, r - 0.5, length(lp - cR));\n"
+     "    if (lp.x < 0.0 || lp.y < 0.0 || lp.x > csz.x || lp.y > csz.y) {\n"
+     "      clipMask = 0.0;\n"
+     "    } else if (r > 0.5 && csz.x > 1.0 && csz.y > 1.0) {\n"
+     "      if (u.clipFlags.x > 0.5) {\n"
+     "        /* Clip all 4 corners to parent Tahoe rounded window card. */\n"
+     "        float d = sdRoundedBox(lp - csz * 0.5, csz * 0.5, r);\n"
+     "        clipMask = smoothstep(0.5, -0.5, d);\n"
+     "      } else {\n"
+     "        /* Standard titled window: clip bottom two corners only. */\n"
+     "        if (lp.y > csz.y - r) {\n"
+     "          float2 cL = float2(r, csz.y - r);\n"
+     "          float2 cR = float2(csz.x - r, csz.y - r);\n"
+     "          if (lp.x < r) {\n"
+     "            clipMask = smoothstep(r + 0.5, r - 0.5, length(lp - cL));\n"
+     "          } else if (lp.x > csz.x - r) {\n"
+     "            clipMask = smoothstep(r + 0.5, r - 0.5, length(lp - cR));\n"
+     "          }\n"
      "        }\n"
      "      }\n"
      "    }\n"
@@ -1044,37 +1048,64 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
 
             yz_rect_t cbRect = [w contentBounds];
             NSArray *subs = [compositor subsurfacesForParent:w];
+            yz_rect_t clipBounds = (isFullContent || [w isBorderless]) ? wb : cbRect;
+            int32_t clipY0 = clipBounds.y < kMnMenubarH ? kMnMenubarH : clipBounds.y;
+            int32_t clipY1 = clipBounds.y + clipBounds.h;
+            int32_t clipH = clipY1 > clipY0 ? (clipY1 - clipY0) : 0;
 
             /* 2a. Composite attached zero-copy child subsurfaces behind parent UI surface. */
-            for (MinatoWindow *sub in subs) {
-                if (!sub.importedTexture)
-                    continue;
-                yz_rect_t sb = sub.logicalBounds;
-                if (sb.w <= 0 || sb.h <= 0)
-                    continue;
-                MinatoQuadUniforms sU;
-                memset(&sU, 0, sizeof(sU));
-                sU.screenSize[0] = logW;
-                sU.screenSize[1] = logH;
-                sU.cornerRadius = borderlessAlpha ? 0.0f : cornerRad;
-                sU.hasTexture = 1.0f;
-                sU.contentRect[0] = (float)(cbRect.x + sb.x);
-                sU.contentRect[1] = (float)(cbRect.y + sb.y);
-                sU.contentRect[2] = (float)sb.w;
-                sU.contentRect[3] = (float)sb.h;
-                sU.clipRect[0] = (float)wb.x;
-                sU.clipRect[1] = (float)wb.y;
-                sU.clipRect[2] = (float)wb.w;
-                sU.clipRect[3] = (float)wb.h;
-                sU.clipFlags[0] = isFullContent ? 1.0f : 0.0f;
-                sU.clipFlags[1] = [sub isTransparent] ? 1.0f : 0.0f;
+            if (subs.count > 0u && clipBounds.w > 0 && clipH > 0) {
+                double sx = (logW > 0.0f) ? ((double)tw / (double)logW) : 1.0;
+                double sy = (logH > 0.0f) ? ((double)th / (double)logH) : 1.0;
+                int64_t px0 = (int64_t)floor((double)clipBounds.x * sx);
+                int64_t py0 = (int64_t)floor((double)clipY0 * sy);
+                int64_t px1 = (int64_t)ceil((double)(clipBounds.x + clipBounds.w) * sx);
+                int64_t py1 = (int64_t)ceil((double)(clipY0 + clipH) * sy);
+                if (px0 < 0) px0 = 0;
+                if (py0 < 0) py0 = 0;
+                if (px1 > (int64_t)tw) px1 = (int64_t)tw;
+                if (py1 > (int64_t)th) py1 = (int64_t)th;
+                if (px1 > px0 && py1 > py0) {
+                    MTLScissorRect sc = {
+                        (NSUInteger)px0,
+                        (NSUInteger)py0,
+                        (NSUInteger)(px1 - px0),
+                        (NSUInteger)(py1 - py0)
+                    };
+                    [enc setScissorRect:sc];
+                    for (MinatoWindow *sub in subs) {
+                        if (!sub.importedTexture)
+                            continue;
+                        yz_rect_t sb = sub.logicalBounds;
+                        if (sb.w <= 0 || sb.h <= 0)
+                            continue;
+                        MinatoQuadUniforms sU;
+                        memset(&sU, 0, sizeof(sU));
+                        sU.screenSize[0] = logW;
+                        sU.screenSize[1] = logH;
+                        sU.cornerRadius = borderlessAlpha ? 0.0f : cornerRad;
+                        sU.hasTexture = 1.0f;
+                        sU.contentRect[0] = (float)(cbRect.x + sb.x);
+                        sU.contentRect[1] = (float)(cbRect.y + sb.y);
+                        sU.contentRect[2] = (float)sb.w;
+                        sU.contentRect[3] = (float)sb.h;
+                        sU.clipRect[0] = (float)clipBounds.x;
+                        sU.clipRect[1] = (float)clipY0;
+                        sU.clipRect[2] = (float)clipBounds.w;
+                        sU.clipRect[3] = (float)clipH;
+                        sU.clipFlags[0] = isFullContent ? 1.0f : 0.0f;
+                        sU.clipFlags[1] = [sub isTransparent] ? 1.0f : 0.0f;
 
-                [enc setRenderPipelineState:([sub isTransparent] ? _premulQuadPSO : _quadPSO)];
-                [enc setVertexBytes:&sU length:sizeof(sU) atIndex:0];
-                [enc setFragmentBytes:&sU length:sizeof(sU) atIndex:0];
-                [enc setFragmentTexture:sub.importedTexture atIndex:0];
-                [enc setFragmentSamplerState:_sampler atIndex:0];
-                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                        [enc setRenderPipelineState:([sub isTransparent] ? _premulQuadPSO : _quadPSO)];
+                        [enc setVertexBytes:&sU length:sizeof(sU) atIndex:0];
+                        [enc setFragmentBytes:&sU length:sizeof(sU) atIndex:0];
+                        [enc setFragmentTexture:sub.importedTexture atIndex:0];
+                        [enc setFragmentSamplerState:_sampler atIndex:0];
+                        [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    }
+                    MTLScissorRect fullSc = { 0u, 0u, tw, th };
+                    [enc setScissorRect:fullSc];
+                }
             }
 
             /* 2b. Composite parent window UI surface on top (premul alpha reveals subsurfaces). */
@@ -1097,10 +1128,10 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
                     qU.contentRect[2] = (float)(cbRect.w > 2 * kMnBorderPx ? cbRect.w - 2 * kMnBorderPx : cbRect.w);
                     qU.contentRect[3] = (float)(cbRect.h > kMnBorderPx ? cbRect.h - kMnBorderPx : cbRect.h);
                 }
-                qU.clipRect[0] = (float)wb.x;
-                qU.clipRect[1] = (float)wb.y;
-                qU.clipRect[2] = (float)wb.w;
-                qU.clipRect[3] = (float)wb.h;
+                qU.clipRect[0] = (float)clipBounds.x;
+                qU.clipRect[1] = (float)clipBounds.y;
+                qU.clipRect[2] = (float)clipBounds.w;
+                qU.clipRect[3] = (float)clipBounds.h;
                 qU.clipFlags[0] = isFullContent ? 1.0f : 0.0f;
                 qU.clipFlags[1] = usePremul ? 1.0f : 0.0f;
 
@@ -1127,7 +1158,7 @@ static BOOL mnr_write_bgra_png(const char *path, const uint8_t *bgra, uint32_t w
                 ovU.params[0] = (float)titleH;
                 ovU.params[1] = w.focused ? 1.0f : 0.0f;
                 ovU.params[2] = (w.styleMask & YZ_STYLE_CLOSABLE) ? 1.0f : 0.0f;
-                ovU.params[3] = (isFullContent && (w.styleMask & YZ_STYLE_TITLED)) ? 1.0f : 0.0f;
+                ovU.params[3] = (isFullContent && ![w isBorderless] && (w.styleMask & YZ_STYLE_TITLED)) ? 1.0f : 0.0f;
                 [enc setRenderPipelineState:_overlayPSO];
                 [enc setVertexBytes:&ovU length:sizeof(ovU) atIndex:0];
                 [enc setFragmentBytes:&ovU length:sizeof(ovU) atIndex:0];

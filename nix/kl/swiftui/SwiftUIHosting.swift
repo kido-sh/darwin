@@ -355,12 +355,16 @@ extension _ConditionalContent: _SuiViewEvaluator where TrueContent: View, FalseC
 
 extension _SuiArrayView: _SuiViewEvaluator {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
+    var combined: [ObjectIdentifier: _SuiPrefEntry] = [:]
     var nodes: [_SuiNode] = []
     for (idx, v) in items.enumerated() {
       ctx.push("arr_\(idx)")
-      nodes.append(_suiEvaluateView(v, in: ctx))
+      let (node, produced) = ctx._evalScoped { _suiEvaluateView(v, in: ctx) }
+      _SuiEvalContext._mergePreferences(produced, into: &combined)
+      nodes.append(node)
       ctx.pop()
     }
+    _SuiEvalContext._mergePreferences(combined, into: &ctx.preferences)
     return .group(nodes)
   }
 }
@@ -374,27 +378,35 @@ extension TupleView: _SuiViewEvaluator {
       }
       return .empty
     }
+    var combined: [ObjectIdentifier: _SuiPrefEntry] = [:]
     var nodes: [_SuiNode] = []
     for (idx, child) in mirror.children.enumerated() {
       ctx.push("tup_\(idx)")
       if let v = child.value as? any View {
-        nodes.append(_suiEvalExistential(v, in: ctx))
+        let (node, produced) = ctx._evalScoped { _suiEvalExistential(v, in: ctx) }
+        _SuiEvalContext._mergePreferences(produced, into: &combined)
+        nodes.append(node)
       }
       ctx.pop()
     }
+    _SuiEvalContext._mergePreferences(combined, into: &ctx.preferences)
     return .group(nodes)
   }
 }
 
 extension ForEach: _SuiViewEvaluator where Content: View {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
+    var combined: [ObjectIdentifier: _SuiPrefEntry] = [:]
     var nodes: [_SuiNode] = []
     for el in data {
       let idVal = _idProvider(el)
       ctx.pushStable("fe.\(type(of: idVal)):\(String(describing: idVal))")
-      nodes.append(_suiEvaluateView(content(el), in: ctx))
+      let (node, produced) = ctx._evalScoped { _suiEvaluateView(content(el), in: ctx) }
+      _SuiEvalContext._mergePreferences(produced, into: &combined)
+      nodes.append(node)
       ctx.pop()
     }
+    _SuiEvalContext._mergePreferences(combined, into: &ctx.preferences)
     return .group(nodes)
   }
 }
@@ -564,12 +576,18 @@ extension Form: _SuiViewEvaluator {
 
 extension Section: _SuiViewEvaluator where Parent: View, Content: View, Footer: View {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
+    var combined: [ObjectIdentifier: _SuiPrefEntry] = [:]
     var items: [_SuiNode] = []
-    let h = _suiEvaluateView(header, in: ctx)
+    let (h, hp) = ctx._evalScoped { _suiEvaluateView(header, in: ctx) }
+    _SuiEvalContext._mergePreferences(hp, into: &combined)
     if case .empty = h {} else { items.append(h) }
-    items.append(contentsOf: _suiFlatten(_suiEvaluateView(content, in: ctx)))
-    let f = _suiEvaluateView(footer, in: ctx)
+    let (c, cp) = ctx._evalScoped { _suiEvaluateView(content, in: ctx) }
+    _SuiEvalContext._mergePreferences(cp, into: &combined)
+    items.append(contentsOf: _suiFlatten(c))
+    let (f, fp) = ctx._evalScoped { _suiEvaluateView(footer, in: ctx) }
+    _SuiEvalContext._mergePreferences(fp, into: &combined)
     if case .empty = f {} else { items.append(f) }
+    _SuiEvalContext._mergePreferences(combined, into: &ctx.preferences)
     return .vstack(.leading, 4, items)
   }
 }
@@ -588,9 +606,14 @@ extension NavigationStack: _SuiViewEvaluator {
 
 extension NavigationSplitView: _SuiViewEvaluator {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
-    let s = _suiEvaluateView(sidebar, in: ctx)
-    let c = _suiEvaluateView(content, in: ctx)
-    let d = _suiEvaluateView(detail, in: ctx)
+    var combined: [ObjectIdentifier: _SuiPrefEntry] = [:]
+    let (s, sp) = ctx._evalScoped { _suiEvaluateView(sidebar, in: ctx) }
+    _SuiEvalContext._mergePreferences(sp, into: &combined)
+    let (c, cp) = ctx._evalScoped { _suiEvaluateView(content, in: ctx) }
+    _SuiEvalContext._mergePreferences(cp, into: &combined)
+    let (d, dp) = ctx._evalScoped { _suiEvaluateView(detail, in: ctx) }
+    _SuiEvalContext._mergePreferences(dp, into: &combined)
+    _SuiEvalContext._mergePreferences(combined, into: &ctx.preferences)
     var cols = [s]
     if case .empty = c {} else { cols.append(c) }
     cols.append(d)
@@ -910,8 +933,12 @@ internal func _suiNodeIsEmpty(_ node: _SuiNode, depth: Int = 0) -> Bool {
 
 extension _InsetViewModifier: _SuiModifierEvaluator {
   internal func _suiApply(to contentEval: (_SuiEvalContext) -> _SuiNode, in ctx: _SuiEvalContext) -> _SuiNode {
-    let base = contentEval(ctx)
-    let inset = _suiEvaluateView(content, in: ctx)
+    var combined: [ObjectIdentifier: _SuiPrefEntry] = [:]
+    let (base, bp) = ctx._evalScoped { contentEval(ctx) }
+    _SuiEvalContext._mergePreferences(bp, into: &combined)
+    let (inset, ip) = ctx._evalScoped { _suiEvaluateView(content, in: ctx) }
+    _SuiEvalContext._mergePreferences(ip, into: &combined)
+    _SuiEvalContext._mergePreferences(combined, into: &ctx.preferences)
     if _suiNodeIsEmpty(inset) {
       return base
     }
@@ -961,17 +988,27 @@ extension _ForegroundStyleModifier: _SuiModifierEvaluator {
 
 extension _BackgroundModifier: _SuiModifierEvaluator {
   internal func _suiApply(to contentEval: (_SuiEvalContext) -> _SuiNode, in ctx: _SuiEvalContext) -> _SuiNode {
-    /* Evaluate base first so preference-reading backgrounds observe child preferences. */
-    let base = contentEval(ctx)
+    /* Evaluate base in an isolated scope so background sees only base's preferences. */
+    let (base, basePrefs) = ctx._evalScoped { contentEval(ctx) }
+    let saved = ctx.preferences
+    ctx.preferences = basePrefs
     let bg = _suiEvaluateView(background, in: ctx)
+    let merged = ctx.preferences
+    ctx.preferences = saved
+    _SuiEvalContext._mergePreferences(merged, into: &ctx.preferences)
     return .overlay(base: base, overlay: bg, alignment: alignment, isBackground: true)
   }
 }
 
 extension _OverlayModifier: _SuiModifierEvaluator {
   internal func _suiApply(to contentEval: (_SuiEvalContext) -> _SuiNode, in ctx: _SuiEvalContext) -> _SuiNode {
-    let base = contentEval(ctx)
+    let (base, basePrefs) = ctx._evalScoped { contentEval(ctx) }
+    let saved = ctx.preferences
+    ctx.preferences = basePrefs
     let ov = _suiEvaluateView(overlay, in: ctx)
+    let merged = ctx.preferences
+    ctx.preferences = saved
+    _SuiEvalContext._mergePreferences(merged, into: &ctx.preferences)
     return .overlay(base: base, overlay: ov, alignment: alignment, isBackground: false)
   }
 }
@@ -979,10 +1016,7 @@ extension _OverlayModifier: _SuiModifierEvaluator {
 extension _PreferenceWritingModifier: _SuiModifierEvaluator {
   internal func _suiApply(to contentEval: (_SuiEvalContext) -> _SuiNode, in ctx: _SuiEvalContext) -> _SuiNode {
     let child = contentEval(ctx)
-    let keyID = ObjectIdentifier(Key.self)
-    var cur = (ctx.preferences[keyID] as? Key.Value) ?? Key.defaultValue
-    Key.reduce(value: &cur, nextValue: { value })
-    ctx.preferences[keyID] = cur
+    ctx._writePreference(Key.self, value: value)
     return child
   }
 }
@@ -992,18 +1026,14 @@ extension _AnchorWritingModifier: _SuiModifierEvaluator {
     let child = contentEval(ctx)
     let (liveAnchor, box) = anchor._makeLiveAnchor()
     let produced = transform(liveAnchor)
-    let keyID = ObjectIdentifier(Key.self)
-    var cur = (ctx.preferences[keyID] as? Key.Value) ?? Key.defaultValue
-    Key.reduce(value: &cur, nextValue: { produced })
-    ctx.preferences[keyID] = cur
+    ctx._writePreference(Key.self, value: produced)
     return .anchorCapture(onRect: { rect in box.rect = rect }, child: child)
   }
 }
 
 extension _DelayedPreferenceView: _SuiViewEvaluator {
   internal func _suiEval(in ctx: _SuiEvalContext) -> _SuiNode {
-    let keyID = ObjectIdentifier(Key.self)
-    let val = (ctx.preferences[keyID] as? Key.Value) ?? Key.defaultValue
+    let val = ctx._readPreference(Key.self)
     let pref = _PreferenceValue<Key>(val)
     return _suiEvaluateView(transform(pref), in: ctx)
   }
@@ -1218,11 +1248,32 @@ internal func _suiEvalUIVCRep<R: UIViewControllerRepresentable>(_ rep: R, in ctx
 
 /* --- Swift 5 ABI StructMetadata Field-Offset DynamicProperty Injector --- */
 
+internal struct _SuiStructFieldMeta {
+  internal let offset: Int
+  internal let staticType: Any.Type?
+}
+
 internal enum _SuiFieldOffsetCache {
   private static let _lock = _SuiLock()
-  private static var _cache: [ObjectIdentifier: [Int]] = [:]
+  private static var _cache: [ObjectIdentifier: [_SuiStructFieldMeta]] = [:]
 
-  internal static func offsets(for type: Any.Type) -> [Int]? {
+  private static func _symbolicMangledNameLength(_ ptr: UnsafePointer<UInt8>) -> Int {
+    var len = 0
+    while len < 4096 {
+      let b = ptr[len]
+      if b == 0 { break }
+      if b >= 0x01 && b <= 0x17 {
+        len += 5
+      } else if b >= 0x18 && b <= 0x1F {
+        len += 1 + MemoryLayout<UnsafeRawPointer>.size
+      } else {
+        len += 1
+      }
+    }
+    return len
+  }
+
+  internal static func fields(for type: Any.Type) -> [_SuiStructFieldMeta]? {
     let tid = ObjectIdentifier(type)
     if let hit = _lock.withLock({ _cache[tid] }) {
       return hit
@@ -1232,19 +1283,65 @@ internal enum _SuiFieldOffsetCache {
     // Swift 5 ABI MetadataKind::Struct == 0x200
     guard kind == 0x200 else { return nil }
     let desc = meta.load(fromByteOffset: MemoryLayout<UInt>.stride, as: UnsafeRawPointer.self)
+    let descFlags = desc.load(as: UInt32.self)
+    let isGeneric = (descFlags & 0x80) != 0
+    let genericArgs: UnsafeRawPointer? = isGeneric
+      ? meta.advanced(by: 2 * MemoryLayout<UInt>.stride)
+      : nil
     let numFields = Int(desc.load(fromByteOffset: 20, as: UInt32.self))
     let vecWordOff = Int(desc.load(fromByteOffset: 24, as: UInt32.self))
-    var res: [Int] = []
+
+    // Resolve Swift 5 FieldDescriptor (relative direct pointer at StructDescriptor + 16).
+    let fdRelPtr = desc.advanced(by: 16)
+    let fdRel = fdRelPtr.load(as: Int32.self)
+    var fieldDesc: UnsafeRawPointer? = nil
+    var fdRecordSize = 0
+    if fdRel != 0 {
+      let cand = fdRelPtr.advanced(by: Int(fdRel))
+      let fdKind = cand.load(fromByteOffset: 8, as: UInt16.self)
+      let recSize = Int(cand.load(fromByteOffset: 10, as: UInt16.self))
+      let fdNum = Int(cand.load(fromByteOffset: 12, as: UInt32.self))
+      if fdKind == 0 && recSize >= 12 && fdNum == numFields {
+        fieldDesc = cand
+        fdRecordSize = recSize
+      }
+    }
+
+    var res: [_SuiStructFieldMeta] = []
     if numFields > 0 && vecWordOff > 0 {
       res.reserveCapacity(numFields)
       let vecBase = meta.advanced(by: vecWordOff * MemoryLayout<UInt>.stride)
       for i in 0..<numFields {
-        res.append(Int(vecBase.load(fromByteOffset: i * 4, as: UInt32.self)))
+        let off = Int(vecBase.load(fromByteOffset: i * 4, as: UInt32.self))
+        var resolvedType: Any.Type? = nil
+        if let fd = fieldDesc {
+          let rec = fd.advanced(by: 16 + i * fdRecordSize)
+          let mangledField = rec.advanced(by: 4)
+          let mRel = mangledField.load(as: Int32.self)
+          if mRel != 0 {
+            let mPtr = mangledField.advanced(by: Int(mRel)).assumingMemoryBound(to: UInt8.self)
+            let mLen = _symbolicMangledNameLength(mPtr)
+            if mLen > 0 && mLen < 4096 {
+              if let rawMeta = kido_sui_lookup_mangled_type(mPtr, mLen, desc, genericArgs) {
+                resolvedType = unsafeBitCast(rawMeta, to: Any.Type.self)
+              }
+            }
+          }
+        }
+        res.append(_SuiStructFieldMeta(offset: off, staticType: resolvedType))
       }
     }
     _lock.withLock { _cache[tid] = res }
     return res
   }
+}
+
+internal func _suiInjectorLayout<T: _SuiFieldInjector>(_ type: T.Type) -> (size: Int, alignment: Int) {
+  return (MemoryLayout<T>.size, MemoryLayout<T>.alignment)
+}
+
+internal func _suiDynamicPropertyLayout<P: DynamicProperty>(_ type: P.Type) -> (size: Int, alignment: Int) {
+  return (MemoryLayout<P>.size, MemoryLayout<P>.alignment)
 }
 
 internal func _suiUpdateDynamicPropertyAt<P: DynamicProperty>(_ type: P.Type, ptr: UnsafeMutableRawPointer) {
@@ -1260,9 +1357,10 @@ internal func _suiInjectStructFields(
   depth: Int
 ) {
   guard depth < 16 else { return }
+  guard !(value is CustomReflectable) else { return }
   let mirror = Mirror(reflecting: value)
   guard mirror.displayStyle == .struct else { return }
-  guard let offsets = _SuiFieldOffsetCache.offsets(for: type) else {
+  guard let fields = _SuiFieldOffsetCache.fields(for: type) else {
     if let host = ctx.host {
       for child in mirror.children {
         if let binder = child.value as? any _SuiDynamicPropertyBinder {
@@ -1272,23 +1370,40 @@ internal func _suiInjectStructFields(
     }
     return
   }
-  var idx = 0
-  for child in mirror.children {
-    guard idx < offsets.count else { break }
-    let off = offsets[idx]
-    idx += 1
-    guard off >= 0 && off <= byteCount else { continue }
-    let fieldPtr = basePtr.advanced(by: off)
-    let fieldType: Any.Type = Swift.type(of: child.value)
+  let children = Array(mirror.children)
+  guard children.count == fields.count else { return }
+
+  for idx in 0..<children.count {
+    let field = fields[idx]
+    let off = field.offset
+    let childVal = children[idx].value
+    let fieldType: Any.Type = Swift.type(of: childVal)
+
+    // Verify static stored field metadata matches runtime dynamic type and is not an existential.
+    guard let staticType = field.staticType else { continue }
+    let staticMeta = unsafeBitCast(staticType, to: UnsafeRawPointer.self)
+    let staticKind = staticMeta.load(as: UInt.self)
+    // Swift 5 ABI MetadataKind::Existential == 0x303
+    guard staticKind != 0x303 else { continue }
+    guard ObjectIdentifier(staticType) == ObjectIdentifier(fieldType) else { continue }
+
     if let injType = fieldType as? any _SuiFieldInjector.Type {
-      let propKey = ctx.nextPropKey("dp\(idx - 1)_")
+      let (size, alignment) = _suiInjectorLayout(injType)
+      guard off >= 0, size > 0, alignment > 0, off <= byteCount, size <= byteCount - off else { continue }
+      let fieldPtr = basePtr.advanced(by: off)
+      guard (Int(bitPattern: fieldPtr) % alignment) == 0 else { continue }
+      let propKey = ctx.nextPropKey("dp\(idx)_")
       injType._suiBindAt(fieldPtr, ctx: ctx, key: propKey)
     } else if let dpType = fieldType as? any DynamicProperty.Type {
-      ctx.push("dp\(idx - 1)")
+      let (size, alignment) = _suiDynamicPropertyLayout(dpType)
+      guard off >= 0, size > 0, alignment > 0, off <= byteCount, size <= byteCount - off else { continue }
+      let fieldPtr = basePtr.advanced(by: off)
+      guard (Int(bitPattern: fieldPtr) % alignment) == 0 else { continue }
+      ctx.push("dp\(idx)")
       _suiInjectStructFields(
         basePtr: fieldPtr,
-        byteCount: byteCount - off,
-        value: child.value,
+        byteCount: size,
+        value: childVal,
         type: fieldType,
         in: ctx,
         depth: depth + 1
@@ -2441,10 +2556,12 @@ internal final class _SuiHostCore: _SuiInvalidationHost {
 
       case .image(let img, let tint, let pt):
         if isUIKit {
-          let rgba = tint._resolvedRGBA(in: env.colorScheme)
           var drawFrame = item.frame
+          guard drawFrame.size.width > 0 && drawFrame.size.height > 0 else { continue }
+          let rgba = tint._resolvedRGBA(in: env.colorScheme)
           if !img.provider.resizable {
-            let side = max(8, min(pt, min(drawFrame.size.width, drawFrame.size.height)))
+            let side = min(pt, min(drawFrame.size.width, drawFrame.size.height))
+            guard side > 0 else { continue }
             drawFrame = _suiSafeRect(
               drawFrame.origin.x + (drawFrame.size.width - side) * 0.5,
               drawFrame.origin.y + (drawFrame.size.height - side) * 0.5,

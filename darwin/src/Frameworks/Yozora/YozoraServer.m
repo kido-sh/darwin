@@ -507,11 +507,26 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
     case YZ_DOM_WINDOW: {
         NSNumber *wk = @(hdr.obj_id);
         if (hdr.op == YZ_OP_WIN_CREATE && hdr.obj_id != 0 && hdr.payload_len == sizeof(yz_win_config_t)) {
-            if (!peer->_windows[wk] && peer->_windows.count >= 128u)
+            /* Reject duplicate WIN_CREATE for an already-live windowID. */
+            if (peer->_windows[wk] != nil)
+                break;
+            if (peer->_windows.count >= 128u)
                 break;
             yz_win_config_t cfg;
             memcpy(&cfg, pay, sizeof(cfg));
-            if (cfg.role == YZ_WIN_STATUS_ITEM && !peer->_windows[wk]) {
+            BOOL isSub = (cfg.flags & YZ_WIN_FLAG_SUBSURFACE) != 0u;
+            /* Reject invalid role/subsurface combination. */
+            if (cfg.role == YZ_WIN_STATUS_ITEM && isSub)
+                break;
+            if (isSub) {
+                if (cfg.parent_win_id == 0u || cfg.parent_win_id == hdr.obj_id)
+                    break;
+                YozoraWindowState *pws = peer->_windows[@(cfg.parent_win_id)];
+                if (!pws || (pws.config.flags & YZ_WIN_FLAG_SUBSURFACE) != 0u ||
+                    pws.config.role == YZ_WIN_STATUS_ITEM)
+                    break;
+            }
+            if (cfg.role == YZ_WIN_STATUS_ITEM) {
                 NSUInteger siCount = 0u;
                 for (YozoraWindowState *ew in [peer->_windows allValues]) {
                     if (ew.config.role == YZ_WIN_STATUS_ITEM)
@@ -539,9 +554,23 @@ static BOOL yz_read_peer_audit_token(int fd, audit_token_t *outTok, pid_t *outPi
             if (ws) {
                 yz_win_config_t cfg;
                 memcpy(&cfg, pay, sizeof(cfg));
-                /* Disallow toggling status-item role on an existing window. */
+                BOOL oldSub = (ws.config.flags & YZ_WIN_FLAG_SUBSURFACE) != 0u;
+                BOOL newSub = (cfg.flags & YZ_WIN_FLAG_SUBSURFACE) != 0u;
+                /* Disallow toggling status-item role or subsurface flag on an existing window. */
                 if ((ws.config.role == YZ_WIN_STATUS_ITEM) != (cfg.role == YZ_WIN_STATUS_ITEM))
                     break;
+                if (oldSub != newSub)
+                    break;
+                if (cfg.role == YZ_WIN_STATUS_ITEM && newSub)
+                    break;
+                if (newSub) {
+                    if (cfg.parent_win_id == 0u || cfg.parent_win_id == hdr.obj_id)
+                        break;
+                    YozoraWindowState *pws = peer->_windows[@(cfg.parent_win_id)];
+                    if (!pws || (pws.config.flags & YZ_WIN_FLAG_SUBSURFACE) != 0u ||
+                        pws.config.role == YZ_WIN_STATUS_ITEM)
+                        break;
+                }
                 if (cfg.logical_bounds.w > 16384) cfg.logical_bounds.w = 16384;
                 if (cfg.logical_bounds.h > 16384) cfg.logical_bounds.h = 16384;
                 ws.config = cfg;

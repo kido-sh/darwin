@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 The kido authors
 #
-# Clean-room kl package recipe for SwiftUI.framework:
+# Clean-room kl package recipe for SwiftUI.framework and Symbols.framework:
 #   /System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI
 #   /System/iOSSupport/System/Library/Frameworks/SwiftUI.framework (Mac Catalyst)
+#   /System/Library/Frameworks/Symbols.framework/Versions/A/Symbols
+#   /System/iOSSupport/System/Library/Frameworks/Symbols.framework (Mac Catalyst)
 #
 # Dual-platform (macOS AppKit + Mac Catalyst UIKit) declarative UI framework
 # with reactive state graph, geometry layout solver, and native hosting
@@ -55,7 +57,7 @@ let
     name = "swiftui";
     inherit version arch;
     license = "Apache-2.0";
-    summary = "Clean-room Swift 5/6 ABI-compatible SwiftUI.framework (macOS and Mac Catalyst)";
+    summary = "Clean-room Swift 5/6 ABI-compatible SwiftUI.framework and Symbols.framework (macOS and Mac Catalyst)";
     depends = [ "swift-runtime" "combine" "swift-overlays" ];
     paths = [
       "System/Library/Frameworks/SwiftUI.framework"

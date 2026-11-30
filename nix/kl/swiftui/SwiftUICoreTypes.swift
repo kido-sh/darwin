@@ -12,7 +12,9 @@ import Foundation
 import ObjectiveC
 import UniformTypeIdentifiers
 import os
-#if !KIDO_SWIFTUI_HOST_TEST
+#if KIDO_SWIFTUI_HOST_TEST
+import KidoSymbols
+#else
 import Symbols
 #endif
 @_exported import KidoSwiftUIShim
@@ -70,6 +72,11 @@ internal final class _SuiWeakHostBox {
   }
 }
 
+internal struct _SuiPrefEntry {
+  internal var value: Any
+  internal var reduce: (inout Any, Any) -> Void
+}
+
 internal final class _SuiEvalContext {
   internal weak var host: (any _SuiInvalidationHost)?
   internal var env: EnvironmentValues
@@ -77,11 +84,57 @@ internal final class _SuiEvalContext {
   internal var nextChildIdx: [Int] = [0]
   internal var propCounters: [Int] = [0]
   internal var seenStableTags: [[String: Int]] = [[:]]
-  internal var preferences: [ObjectIdentifier: Any] = [:]
+  internal var preferences: [ObjectIdentifier: _SuiPrefEntry] = [:]
 
   internal init(host: (any _SuiInvalidationHost)?, env: EnvironmentValues) {
     self.host = host
     self.env = env
+  }
+
+  internal func _writePreference<Key: PreferenceKey>(_ key: Key.Type, value: Key.Value) {
+    let keyID = ObjectIdentifier(Key.self)
+    if var entry = preferences[keyID], var cur = entry.value as? Key.Value {
+      Key.reduce(value: &cur, nextValue: { value })
+      entry.value = cur
+      preferences[keyID] = entry
+    } else {
+      var cur = Key.defaultValue
+      Key.reduce(value: &cur, nextValue: { value })
+      preferences[keyID] = _SuiPrefEntry(value: cur) { dst, src in
+        if var d = dst as? Key.Value, let s = src as? Key.Value {
+          Key.reduce(value: &d, nextValue: { s })
+          dst = d
+        }
+      }
+    }
+  }
+
+  internal func _readPreference<Key: PreferenceKey>(_ key: Key.Type) -> Key.Value {
+    let keyID = ObjectIdentifier(Key.self)
+    return (preferences[keyID]?.value as? Key.Value) ?? Key.defaultValue
+  }
+
+  internal static func _mergePreferences(
+    _ src: [ObjectIdentifier: _SuiPrefEntry],
+    into dst: inout [ObjectIdentifier: _SuiPrefEntry]
+  ) {
+    for (k, entry) in src {
+      if var cur = dst[k] {
+        cur.reduce(&cur.value, entry.value)
+        dst[k] = cur
+      } else {
+        dst[k] = entry
+      }
+    }
+  }
+
+  internal func _evalScoped<T>(_ body: () -> T) -> (result: T, produced: [ObjectIdentifier: _SuiPrefEntry]) {
+    let saved = preferences
+    preferences = [:]
+    let res = body()
+    let produced = preferences
+    preferences = saved
+    return (res, produced)
   }
 
   internal func push(_ tag: String) {
@@ -1166,11 +1219,21 @@ public struct ContentTransition: Equatable, Sendable {
   }
 }
 
-#if !KIDO_SWIFTUI_HOST_TEST
+#if KIDO_SWIFTUI_HOST_TEST
 extension ContentTransition {
-  public static func symbolEffect<T: ContentTransitionSymbolEffect & SymbolEffect>(
+  public static func symbolEffect<T: KidoSymbols.ContentTransitionSymbolEffect & KidoSymbols.SymbolEffect>(
     _ effect: T,
-    options: SymbolEffectOptions = .default
+    options: KidoSymbols.SymbolEffectOptions = .default
+  ) -> ContentTransition {
+    _ = (effect, options)
+    return ContentTransition(5)
+  }
+}
+#else
+extension ContentTransition {
+  public static func symbolEffect<T: Symbols.ContentTransitionSymbolEffect & Symbols.SymbolEffect>(
+    _ effect: T,
+    options: Symbols.SymbolEffectOptions = .default
   ) -> ContentTransition {
     _ = (effect, options)
     return ContentTransition(5)

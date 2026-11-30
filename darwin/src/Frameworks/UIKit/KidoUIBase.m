@@ -1901,16 +1901,31 @@ static void kui_draw_sf_symbol_vector(NSString *name, CGContextRef ctx, CGRect r
 {
     const kido_ui_cg_vtable_t *cg = kui_cg();
     if (!ctx || !name || !cg->pathCreateMutable || !cg->pathRelease ||
-        !cg->ctxAddPath || !cg->ctxStrokePath || !cg->ctxFillPath ||
-        !cg->ctxSetRGBStroke || !cg->ctxSetRGBFill || !cg->ctxSetLineWidth)
+        !cg->pathMoveTo || !cg->pathAddLineTo || !cg->pathAddRect ||
+        !cg->pathAddEllipse || !cg->pathAddArc || !cg->pathCloseSubpath ||
+        !cg->pathIsEmpty || !cg->ctxAddPath || !cg->ctxStrokePath ||
+        !cg->ctxFillPath || !cg->ctxSetRGBStroke || !cg->ctxSetRGBFill ||
+        !cg->ctxSetLineWidth)
         return;
 
+    if (!isfinite((double)rect.origin.x) || !isfinite((double)rect.origin.y) ||
+        !isfinite((double)rect.size.width) || !isfinite((double)rect.size.height) ||
+        !(rect.size.width > 0.0) || !(rect.size.height > 0.0))
+        return;
     CGFloat side = fmin(rect.size.width, rect.size.height);
-    if (!isfinite((double)side) || side < 2.0) return;
+    if (!isfinite((double)side) || !(side >= 2.0)) return;
     CGFloat ox = rect.origin.x + (rect.size.width - side) * 0.5;
     CGFloat oy = rect.origin.y + (rect.size.height - side) * 0.5;
     CGFloat sc = side / 24.0;
     CGFloat lw = fmax(1.15, 1.45 * sc);
+
+    CGMutablePathRef strokeP = cg->pathCreateMutable();
+    CGMutablePathRef fillP = cg->pathCreateMutable();
+    if (!strokeP || !fillP) {
+        if (strokeP) cg->pathRelease(strokeP);
+        if (fillP) cg->pathRelease(fillP);
+        return;
+    }
 
     if (cg->ctxSaveGState) cg->ctxSaveGState(ctx);
     if (cg->ctxTranslateCTM) cg->ctxTranslateCTM(ctx, ox, oy);
@@ -1920,9 +1935,6 @@ static void kui_draw_sf_symbol_vector(NSString *name, CGContextRef ctx, CGRect r
     cg->ctxSetLineWidth(ctx, lw / sc);
     if (cg->ctxSetLineCap) cg->ctxSetLineCap(ctx, 1 /* kCGLineCapRound */);
     if (cg->ctxSetLineJoin) cg->ctxSetLineJoin(ctx, 1 /* kCGLineJoinRound */);
-
-    CGMutablePathRef strokeP = cg->pathCreateMutable();
-    CGMutablePathRef fillP = cg->pathCreateMutable();
 
     if ([name hasPrefix:@"sidebar.left"] || [name hasPrefix:@"sidebar.leading"]) {
         /* macOS sidebar toggle icon: rounded frame + vertical split + 3 left shelf lines */
@@ -2192,7 +2204,10 @@ static void kui_draw_sf_symbol_vector(NSString *name, CGContextRef ctx, CGRect r
 
 - (void)kidoDrawInRect:(CGRect)rect withTintColor:(UIColor *)tint inContext:(CGContextRef)ctx
 {
-    if (!ctx || rect.size.width <= 0.0 || rect.size.height <= 0.0)
+    if (!ctx ||
+        !isfinite((double)rect.origin.x) || !isfinite((double)rect.origin.y) ||
+        !isfinite((double)rect.size.width) || !isfinite((double)rect.size.height) ||
+        !(rect.size.width > 0.0) || !(rect.size.height > 0.0))
         return;
     if (_symbolName.length > 0u) {
         CGFloat r = 0.85, g = 0.86, b = 0.90, a = 1.0;

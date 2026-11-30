@@ -213,7 +213,7 @@ and is enforced against a strictly permissive SPDX allowlist at build time.
 | libswiftUIKit | 5.10.1 | `Apache-2.0` | /System/iOSSupport/usr/lib/swift/libswiftUIKit.dylib |
 | swift-crypto-network | 5.10.1 | `Apache-2.0` | /System/Library/Frameworks/CryptoKit.framework/Versions/A/CryptoKit, /usr/lib/swift/libswiftNetwork.dylib |
 | libswiftAppKit | 5.10.1 | `Apache-2.0` | /usr/lib/swift/libswiftAppKit.dylib |
-| swiftui | 5.10.1 | `Apache-2.0` | /System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI, /System/iOSSupport/System/Library/Frameworks/SwiftUI.framework |
+| swiftui | 5.10.1 | `Apache-2.0` | /System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI, /System/iOSSupport/System/Library/Frameworks/SwiftUI.framework, /System/Library/Frameworks/Symbols.framework/Versions/A/Symbols, /System/iOSSupport/System/Library/Frameworks/Symbols.framework |
 | accelerate | 0.3.33 | `BSD-3-Clause` (OpenBLAS, Netlib CLAPACK 3.2.1), `Apache-2.0` (BNNS, vDSP, vForce, f2c runtime) | /System/Library/Frameworks/Accelerate.framework/Versions/A/Accelerate |
 | darwin-sdk | 26.5 | `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `Apache-2.0 WITH Swift-exception`, `APSL-2.0`, `BSD-2-Clause`, `BSD-3-Clause`, `MIT`, `MPL-2.0`, `Zlib` | /usr/share/darwin-sdk/MacOSX.sdk, /usr/bin/xcrun, /usr/bin/xcode-select |
 | standard | 1.0.0 | `Apache-2.0` | /usr/share/kl/packages/standard.json (meta-package depending on libffi, libxml2, python3) |

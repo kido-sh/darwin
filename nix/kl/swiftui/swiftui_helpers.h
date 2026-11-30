@@ -35,6 +35,10 @@ void kido_sui_mutex_lock(void * _Nonnull m);
 void kido_sui_mutex_unlock(void * _Nonnull m);
 uint64_t kido_sui_next_id(void);
 uint64_t kido_sui_thread_id(void);
+const void * _Nullable kido_sui_lookup_mangled_type(const uint8_t * _Nonnull nameStart,
+                                                    size_t nameLength,
+                                                    const void * _Nullable context,
+                                                    const void * _Nullable genericArgs);
 
 /* Coalesced main-queue async trampoline */
 void kido_sui_main_async(void (* _Nonnull fn)(void * _Nullable ctx), void * _Nullable ctx);

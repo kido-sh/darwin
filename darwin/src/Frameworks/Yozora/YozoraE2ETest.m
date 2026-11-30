@@ -22,6 +22,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 _Static_assert(sizeof(yz_frame_hdr_t) == 24, "yz_frame_hdr_t ABI");
@@ -38,6 +40,26 @@ _Static_assert(sizeof(yz_sem_action_t) == 32, "yz_sem_action_t ABI");
 _Static_assert(sizeof(yz_sem_result_t) == 24, "yz_sem_result_t ABI");
 _Static_assert(sizeof(suisei_diff_hdr_t) == 32, "suisei_diff_hdr_t ABI");
 _Static_assert(sizeof(suisei_op_rec_t) == 56, "suisei_op_rec_t ABI");
+
+static BOOL sendRawFrame(int fd, uint16_t domain, uint16_t op, uint32_t objID,
+                         const void *payload, uint32_t payLen)
+{
+    yz_frame_hdr_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    hdr.magic = YZ_MAGIC;
+    hdr.version = YZ_PROTO_VER;
+    hdr.domain = domain;
+    hdr.op = op;
+    hdr.obj_id = objID;
+    hdr.payload_len = payLen;
+    if (write(fd, &hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr))
+        return NO;
+    if (payLen > 0u && payload) {
+        if (write(fd, payload, payLen) != (ssize_t)payLen)
+            return NO;
+    }
+    return YES;
+}
 
 static void pumpBoth(YozoraServer *srv, YozoraClient *c1, YozoraClient *c2, int rounds)
 {
@@ -430,6 +452,101 @@ int main(void)
         assert(peer1.hasSemanticResult);
         assert(peer1.lastSemanticResult.status == SUISEI_ERR_STALE_TARGET);
         assert(peer1.lastSemanticResult.current_rev == 2ULL);
+
+        /* 7. Subsurface, duplicate WIN_CREATE, and role-transition validation! */
+        {
+            int rfd = socket(AF_UNIX, SOCK_STREAM, 0);
+            assert(rfd >= 0);
+            struct sockaddr_un raddr;
+            memset(&raddr, 0, sizeof(raddr));
+            raddr.sun_family = AF_UNIX;
+            strlcpy(raddr.sun_path, sockPath, sizeof(raddr.sun_path));
+            assert(connect(rfd, (struct sockaddr *)&raddr, sizeof(raddr)) == 0);
+            yz_hello_t rhello;
+            memset(&rhello, 0, sizeof(rhello));
+            rhello.proto_ver = YZ_PROTO_VER;
+            strlcpy(rhello.app_id, "sh.kido.rawsec", sizeof(rhello.app_id));
+            assert(sendRawFrame(rfd, YZ_DOM_CORE, YZ_OP_HELLO, 0u, &rhello, sizeof(rhello)));
+            pumpBoth(server, client, client2, 4);
+
+            YozoraPeer *rawPeer = nil;
+            for (YozoraPeer *p in [server connectedPeers]) {
+                if ([p.appID isEqualToString:@"sh.kido.rawsec"])
+                    rawPeer = p;
+            }
+            assert(rawPeer != nil);
+
+            /* Create valid parent window id=100 and status item id=101. */
+            yz_win_config_t pCfg;
+            memset(&pCfg, 0, sizeof(pCfg));
+            pCfg.role = YZ_WIN_NORMAL;
+            pCfg.style_mask = YZ_STYLE_TITLED | YZ_STYLE_CLOSABLE;
+            pCfg.logical_bounds = (yz_rect_t){ 20, 40, 640, 480 };
+            assert(sendRawFrame(rfd, YZ_DOM_WINDOW, YZ_OP_WIN_CREATE, 100u, &pCfg, sizeof(pCfg)));
+            yz_win_config_t siCfg;
+            memset(&siCfg, 0, sizeof(siCfg));
+            siCfg.role = YZ_WIN_STATUS_ITEM;
+            siCfg.logical_bounds = (yz_rect_t){ 0, 0, 28, 28 };
+            assert(sendRawFrame(rfd, YZ_DOM_WINDOW, YZ_OP_WIN_CREATE, 101u, &siCfg, sizeof(siCfg)));
+            pumpBoth(server, client, client2, 4);
+            assert(rawPeer.windows[@100] != nil && rawPeer.windows[@101] != nil);
+
+            /* Duplicate WIN_CREATE on id=100 must be rejected (bounds unchanged). */
+            yz_win_config_t dupCfg = pCfg;
+            dupCfg.logical_bounds.w = 999;
+            assert(sendRawFrame(rfd, YZ_DOM_WINDOW, YZ_OP_WIN_CREATE, 100u, &dupCfg, sizeof(dupCfg)));
+            /* Subsurface flag flip via WIN_CONFIG on normal window id=100 must be rejected. */
+            yz_win_config_t flipCfg = pCfg;
+            flipCfg.flags = YZ_WIN_FLAG_SUBSURFACE;
+            flipCfg.parent_win_id = 100u;
+            assert(sendRawFrame(rfd, YZ_DOM_WINDOW, YZ_OP_WIN_CONFIG, 100u, &flipCfg, sizeof(flipCfg)));
+            /* STATUS_ITEM | SUBSURFACE must be rejected (id=102). */
+            yz_win_config_t badCombo = siCfg;
+            badCombo.flags = YZ_WIN_FLAG_SUBSURFACE;
+            badCombo.parent_win_id = 100u;
+            assert(sendRawFrame(rfd, YZ_DOM_WINDOW, YZ_OP_WIN_CREATE, 102u, &badCombo, sizeof(badCombo)));
+            /* Subsurface with parent=0 (id=103), self-parent (id=104), missing parent (id=105),
+             * status-item parent (id=106) must all be rejected. */
+            yz_win_config_t subBad;
+            memset(&subBad, 0, sizeof(subBad));
+            subBad.role = YZ_WIN_NORMAL;
+            subBad.flags = YZ_WIN_FLAG_SUBSURFACE;
+            subBad.parent_win_id = 0u;
+            assert(sendRawFrame(rfd, YZ_DOM_WINDOW, YZ_OP_WIN_CREATE, 103u, &subBad, sizeof(subBad)));
+            subBad.parent_win_id = 104u;
+            assert(sendRawFrame(rfd, YZ_DOM_WINDOW, YZ_OP_WIN_CREATE, 104u, &subBad, sizeof(subBad)));
+            subBad.parent_win_id = 9999u;
+            assert(sendRawFrame(rfd, YZ_DOM_WINDOW, YZ_OP_WIN_CREATE, 105u, &subBad, sizeof(subBad)));
+            subBad.parent_win_id = 101u;
+            assert(sendRawFrame(rfd, YZ_DOM_WINDOW, YZ_OP_WIN_CREATE, 106u, &subBad, sizeof(subBad)));
+            /* Valid subsurface (id=107, parent=100) must succeed; subsurface-of-subsurface (id=108) rejected. */
+            yz_win_config_t subGood = subBad;
+            subGood.parent_win_id = 100u;
+            subGood.logical_bounds = (yz_rect_t){ 10, 10, 200, 150 };
+            assert(sendRawFrame(rfd, YZ_DOM_WINDOW, YZ_OP_WIN_CREATE, 107u, &subGood, sizeof(subGood)));
+            pumpBoth(server, client, client2, 4);
+            yz_win_config_t subNested = subBad;
+            subNested.parent_win_id = 107u;
+            assert(sendRawFrame(rfd, YZ_DOM_WINDOW, YZ_OP_WIN_CREATE, 108u, &subNested, sizeof(subNested)));
+            /* Attempt clearing subsurface flag on id=107 via WIN_CONFIG must be rejected. */
+            yz_win_config_t unSub = subGood;
+            unSub.flags = 0u;
+            assert(sendRawFrame(rfd, YZ_DOM_WINDOW, YZ_OP_WIN_CONFIG, 107u, &unSub, sizeof(unSub)));
+            pumpBoth(server, client, client2, 4);
+
+            assert(((YozoraWindowState *)rawPeer.windows[@100]).config.logical_bounds.w == 640);
+            assert((((YozoraWindowState *)rawPeer.windows[@100]).config.flags & YZ_WIN_FLAG_SUBSURFACE) == 0u);
+            assert(rawPeer.windows[@102] == nil);
+            assert(rawPeer.windows[@103] == nil);
+            assert(rawPeer.windows[@104] == nil);
+            assert(rawPeer.windows[@105] == nil);
+            assert(rawPeer.windows[@106] == nil);
+            assert(rawPeer.windows[@107] != nil);
+            assert((((YozoraWindowState *)rawPeer.windows[@107]).config.flags & YZ_WIN_FLAG_SUBSURFACE) != 0u);
+            assert(rawPeer.windows[@108] == nil);
+            close(rfd);
+            pumpBoth(server, client, client2, 4);
+        }
 
         [client2 disconnect];
         [client disconnect];

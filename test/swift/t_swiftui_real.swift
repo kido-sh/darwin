@@ -12,6 +12,7 @@ import AppKit
 import Combine
 import CoreGraphics
 import Foundation
+import KidoSymbols
 import KidoSwiftUI
 import os.log
 
@@ -1235,6 +1236,112 @@ func testTahoeChromeAndLayoutPolish() {
   svrHC.viewWillLayoutSubviews()
   let hasChipLbl = svrHC.view.subviews.contains { String(describing: type(of: $0)).contains("UILabel") }
   check(hasChipLbl, "Tahoe: @frozen ScrollViewReader evaluates content inside GeometryReader")
+
+  // 6. Existential stored properties (Any / any DynamicProperty) and CustomReflectable safety
+  struct ExistentialView: View {
+    let box: Any = State(initialValue: 1)
+    let dpBox: any DynamicProperty = State(initialValue: 2)
+    @State var realCount: Int = 7
+    var body: some View {
+      let _ = (box, dpBox)
+      Text("ex=\(realCount)")
+    }
+  }
+  struct ExistentialModifier: ViewModifier {
+    let box: Any = State(initialValue: 3)
+    let dpBox: any DynamicProperty = State(initialValue: 4)
+    @Environment(\.colorScheme) var scheme
+    func body(content: Content) -> some View {
+      let _ = (box, dpBox, scheme)
+      content
+    }
+  }
+  struct CustomMirrorView: View, CustomReflectable {
+    var payload: Int = 99
+    var customMirror: Mirror {
+      let kids: [(label: String?, value: Any)] = [
+        (label: "fake1", value: State(initialValue: 10)),
+        (label: "fake2", value: State(initialValue: 20)),
+      ]
+      return Mirror(self, children: kids, displayStyle: .struct)
+    }
+    var body: some View { Text("cm=\(payload)") }
+  }
+  struct CustomMirrorMod: ViewModifier, CustomReflectable {
+    var tag: Int = 5
+    var customMirror: Mirror {
+      let kids: [(label: String?, value: Any)] = [(label: "fake", value: State(initialValue: 1))]
+      return Mirror(self, children: kids, displayStyle: .struct)
+    }
+    func body(content: Content) -> some View { content }
+  }
+
+  let exHC = UIHostingController(rootView: ExistentialView().modifier(ExistentialModifier()))
+  exHC.view.frame = CGRect(x: 0, y: 0, width: 200, height: 60)
+  exHC.viewWillLayoutSubviews()
+  check(!exHC.view.subviews.isEmpty, "Existential Any / any DynamicProperty fields do not crash or corrupt memory")
+
+  let cmHC = UIHostingController(rootView: CustomMirrorView().modifier(CustomMirrorMod()))
+  cmHC.view.frame = CGRect(x: 0, y: 0, width: 200, height: 60)
+  cmHC.viewWillLayoutSubviews()
+  check(!cmHC.view.subviews.isEmpty, "CustomReflectable View & ViewModifier rejected safely without OOB")
+
+  // 7. Sibling preference isolation (no lateral leakage, parent sees merged values)
+  struct _SiblingPrefKey: PreferenceKey {
+    static var defaultValue: String { "" }
+    static func reduce(value: inout String, nextValue: () -> String) {
+      let n = nextValue()
+      if !n.isEmpty { value = value.isEmpty ? n : (value + "+" + n) }
+    }
+  }
+  var siblingBSaw = "unset"
+  var parentSaw = "unset"
+  let prefScopeView = ModifiedContent(
+    content: HStack {
+      Text("A").modifier(_PreferenceWritingModifier<_SiblingPrefKey>(value: "A"))
+      ModifiedContent(
+        content: Text("B").modifier(_PreferenceWritingModifier<_SiblingPrefKey>(value: "B")),
+        modifier: _OverlayModifier(
+          overlay: _DelayedPreferenceView<_SiblingPrefKey, AnyView> { pv in
+            AnyView(_PreferenceReadingView(value: pv) { val in
+              siblingBSaw = val
+              return Color.clear
+            })
+          },
+          alignment: .center
+        )
+      )
+    },
+    modifier: _OverlayModifier(
+      overlay: _DelayedPreferenceView<_SiblingPrefKey, AnyView> { pv in
+        AnyView(_PreferenceReadingView(value: pv) { val in
+          parentSaw = val
+          return Color.clear
+        })
+      },
+      alignment: .center
+    )
+  )
+  let prefScopeHC = UIHostingController(rootView: prefScopeView)
+  prefScopeHC.view.frame = CGRect(x: 0, y: 0, width: 300, height: 60)
+  prefScopeHC.viewWillLayoutSubviews()
+  check(siblingBSaw == "B", "Sibling B overlayPreferenceValue sees only B, not A (got '\(siblingBSaw)')")
+  check(parentSaw == "A+B", "Parent overlayPreferenceValue merges both A and B (got '\(parentSaw)')")
+
+  // 8. Zero-sized Image skips drawing instead of forcing 8x8 icon
+  let zeroImgHC = UIHostingController(rootView: Image(systemName: "plus").frame(width: 0, height: 0))
+  zeroImgHC.view.frame = CGRect(x: 0, y: 0, width: 100, height: 100)
+  zeroImgHC.viewWillLayoutSubviews()
+  let zeroImgViews = zeroImgHC.view.subviews.filter { String(describing: type(of: $0)).contains("UIImageView") }
+  check(zeroImgViews.isEmpty, "0x0 Image frame skips creating UIImageView (count=\(zeroImgViews.count))")
+
+  // 9. Clean-room Symbols.swift static ReplaceSymbolEffect + ContentTransition.symbolEffect
+  let ct1: ContentTransition = .symbolEffect(.replace, options: .default)
+  let ct2: ContentTransition = .symbolEffect(ReplaceSymbolEffect.downUp.byLayer, options: .nonRepeating.speed(1.5))
+  let ct3: ContentTransition = .symbolEffect(ReplaceSymbolEffect.upUp.wholeSymbol)
+  let ct4: ContentTransition = .symbolEffect(ReplaceSymbolEffect.offUp)
+  check(ct1 == ct2 && ct2 == ct3 && ct3 == ct4 && ct1 != .identity,
+        "ContentTransition.symbolEffect and static ReplaceSymbolEffect properties work on host")
 }
 
 @main

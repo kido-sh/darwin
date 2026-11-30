@@ -34,6 +34,30 @@ static void ksui_ensure_appkit(void) {
 #endif
 }
 
+typedef const void *(__attribute__((swiftcall)) *ksui_get_type_mangled_fn)(
+    const char *nameStart,
+    size_t nameLength,
+    const void *context,
+    const void * const *genericArgs);
+
+const void * _Nullable kido_sui_lookup_mangled_type(const uint8_t * _Nonnull nameStart,
+                                                    size_t nameLength,
+                                                    const void * _Nullable context,
+                                                    const void * _Nullable genericArgs) {
+    static ksui_get_type_mangled_fn fn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *sym = dlsym(RTLD_DEFAULT, "swift_getTypeByMangledNameInContext");
+        if (sym) {
+            memcpy(&fn, &sym, sizeof(fn));
+        }
+    });
+    if (!fn || !nameStart || nameLength == 0) {
+        return NULL;
+    }
+    return fn((const char *)nameStart, nameLength, context, (const void * const *)genericArgs);
+}
+
 static const char kSuiActionAssocKey = 0;
 
 /* --- Action trampoline attached to native buttons/controls via associated object --- */
