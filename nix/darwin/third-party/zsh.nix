@@ -52,6 +52,8 @@ stdenv.mkDerivation {
     export zsh_cv_path_utmp_file=/var/run/utmp
     export zsh_cv_path_wtmp_file=/var/log/wtmp
     export zsh_cv_sys_dynamic_clash_ok=no
+    export zsh_cv_sys_path_dev_fd=/dev/fd
+    export zsh_cv_cs_path=/usr/bin:/bin:/usr/sbin:/sbin
 
     ./configure \
       --host=${targetTriple} \
