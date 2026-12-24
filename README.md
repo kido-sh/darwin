@@ -13,6 +13,18 @@ $ kido run --rm ghcr.io/kido-sh/darwin uname -a
 Darwin kido 25.5.0 Darwin Kernel Version 25.5.0: Mon Nov 23 13:26:52 UTC 2026; nixbld1:xnu-12377.121.6~1/RELEASE_ARM64_VIRT arm64
 ```
 
+## Why open-source Darwin?
+
+KidoDarwin is built from source out of Apple's published open-source Darwin code (XNU, dyld,
+libSystem, launchd, and standard libraries) plus our own open-source drivers and userland. It does
+not ship or patch proprietary macOS binaries or IPSW images. Every component's license (APSL-2.0,
+BSD, Apache-2.0, MPL-2.0) is listed in [LICENSING.md](LICENSING.md).
+
+Booting proprietary macOS on non-Apple ARM boards can be fun for personal experiments, but Apple's
+macOS license only permits running it on Apple-branded hardware, which makes that approach too risky
+for commercial or production use. Building strictly from open-source Darwin avoids proprietary macOS
+licensing issues when running Darwin workloads on ARM64 Linux, Apple Silicon, or the browser.
+
 ## What's in it
 
 - XNU from Apple's open-source release for macOS 26.5, with the drivers a virtual machine needs.
