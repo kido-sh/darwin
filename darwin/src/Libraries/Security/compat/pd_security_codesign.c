@@ -1426,21 +1426,27 @@ SecCodeCopySigningInformation(SecStaticCodeRef code, SecCSFlags flags, CFDiction
                             CFMutableArrayRef certs = CFArrayCreateMutable(
                                 kCFAllocatorDefault, (CFIndex)chain.count, &kCFTypeArrayCallBacks);
                             if (certs) {
+                                bool leafOk = true;
                                 for (size_t i = 0; i < chain.count; i++) {
                                     CFDataRef der = CFDataCreate(
                                         kCFAllocatorDefault, chain.certs[i].der,
                                         (CFIndex)chain.certs[i].der_len);
-                                    if (der) {
-                                        SecCertificateRef cert = SecCertificateCreateWithData(
-                                            kCFAllocatorDefault, der);
-                                        if (cert) {
-                                            CFArrayAppendValue(certs, cert);
-                                            CFRelease(cert);
-                                        }
+                                    SecCertificateRef cert = der ? SecCertificateCreateWithData(
+                                        kCFAllocatorDefault, der) : NULL;
+                                    if (der)
                                         CFRelease(der);
+                                    if (cert == NULL) {
+                                        if (i == 0) {
+                                            // Do not shift an intermediate into index 0 if the leaf fails to parse.
+                                            leafOk = false;
+                                            break;
+                                        }
+                                        continue;
                                     }
+                                    CFArrayAppendValue(certs, cert);
+                                    CFRelease(cert);
                                 }
-                                if (CFArrayGetCount(certs) > 0)
+                                if (leafOk && CFArrayGetCount(certs) > 0)
                                     CFDictionarySetValue(info, kSecCodeInfoCertificates, certs);
                                 CFRelease(certs);
                             }

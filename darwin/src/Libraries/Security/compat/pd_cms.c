@@ -240,25 +240,45 @@ OSStatus CMSDecoderCopySignerStatus(CMSDecoderRef cmsDecoder, size_t signerIndex
 
     if (policyOrArray || secTrustOut) {
         SecCertificateRef leaf = createCertificate(signerX509);
-        CFMutableArrayRef chain = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
-
-        if (leaf) {
-            CFArrayAppendValue(chain, leaf);
-            CFRelease(leaf);
+        if (leaf == NULL) {
+            // Fail closed if the signer leaf certificate cannot be parsed into a SecCertificate:
+            // omitting it would shift an auxiliary bag certificate into leaf position (index 0).
+            certResult = errSecNotTrusted;
+            if (status == kCMSSignerValid)
+                status = kCMSSignerInvalidCert;
+            goto out;
         }
-        CFArrayAppendArray(chain, cmsDecoder->certificates, CFRangeMake(0, CFArrayGetCount(cmsDecoder->certificates)));
+        CFMutableArrayRef chain = CFArrayCreateMutable(kCFAllocatorDefault, 0, &kCFTypeArrayCallBacks);
+        if (chain == NULL) {
+            CFRelease(leaf);
+            certResult = errSecAllocate;
+            if (status == kCMSSignerValid)
+                status = kCMSSignerInvalidCert;
+            goto out;
+        }
+        CFArrayAppendValue(chain, leaf);
+        CFRelease(leaf);
+        if (cmsDecoder->certificates != NULL) {
+            CFArrayAppendArray(chain, cmsDecoder->certificates, CFRangeMake(0, CFArrayGetCount(cmsDecoder->certificates)));
+        }
         SecTrustCreateWithCertificates(chain, policyOrArray, &trust);
         CFRelease(chain);
-        if (trust && evaluateSecTrust) {
-            CFErrorRef error = NULL;
-
-            if (!SecTrustEvaluateWithError(trust, &error)) {
-                certResult = cssmResult(error ? (OSStatus)CFErrorGetCode(error) : errSecNotTrusted);
+        if (evaluateSecTrust) {
+            if (trust == NULL) {
+                certResult = errSecNotTrusted;
                 if (status == kCMSSignerValid)
                     status = kCMSSignerInvalidCert;
+            } else {
+                CFErrorRef error = NULL;
+
+                if (!SecTrustEvaluateWithError(trust, &error)) {
+                    certResult = cssmResult(error ? (OSStatus)CFErrorGetCode(error) : errSecNotTrusted);
+                    if (status == kCMSSignerValid)
+                        status = kCMSSignerInvalidCert;
+                }
+                if (error)
+                    CFRelease(error);
             }
-            if (error)
-                CFRelease(error);
         }
     }
 out:
