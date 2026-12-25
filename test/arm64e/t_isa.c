@@ -714,6 +714,232 @@ check_flagm_and_sb(void)
     }
 }
 
+static void
+check_frintts_guest(void)
+{
+    uint32_t out_s = 0;
+    uint64_t out_d = 0;
+    uint32_t in_s = 0x3FC00000U; /* 1.5f */
+    uint64_t in_d = 0x41DFFFFFFFE00000ULL; /* 2147483647.5 */
+    uint64_t old_fpcr = 0;
+
+    /* frint32z s0, s1 -> 1.0f; frint32x s0, s1 (RN) -> 2.0f */
+    __asm__ volatile(
+        "mrs %[old], fpcr\n"
+        "msr fpcr, xzr\n"
+        "fmov s1, %w[in]\n"
+        ".inst 0x1E284020\n" /* frint32z s0, s1 */
+        "fmov %w[out], s0\n"
+        "msr fpcr, %[old]\n"
+        : [out] "=r"(out_s), [old] "=&r"(old_fpcr)
+        : [in] "r"(in_s)
+        : "v0", "v1"
+    );
+    CHECK(out_s == 0x3F800000U);
+
+    __asm__ volatile(
+        "mrs %[old], fpcr\n"
+        "msr fpcr, xzr\n"
+        "fmov s1, %w[in]\n"
+        ".inst 0x1E28C020\n" /* frint32x s0, s1 */
+        "fmov %w[out], s0\n"
+        "msr fpcr, %[old]\n"
+        : [out] "=r"(out_s), [old] "=&r"(old_fpcr)
+        : [in] "r"(in_s)
+        : "v0", "v1"
+    );
+    CHECK(out_s == 0x40000000U);
+
+    /* frint32x d0, d1 on 2147483647.5 (RN -> +2^31 overflow -> -2^31) */
+    __asm__ volatile(
+        "mrs %[old], fpcr\n"
+        "msr fpcr, xzr\n"
+        "fmov d1, %[in]\n"
+        ".inst 0x1E68C020\n" /* frint32x d0, d1 */
+        "fmov %[out], d0\n"
+        "msr fpcr, %[old]\n"
+        : [out] "=r"(out_d), [old] "=&r"(old_fpcr)
+        : [in] "r"(in_d)
+        : "v0", "v1"
+    );
+    CHECK(out_d == 0xC1E0000000000000ULL);
+
+    /* frint64z v0.2d, v1.2d on { -0.0, NaN } -> { -0.0, -2^63 } */
+    uint64_t v_in[2] = { 0x8000000000000000ULL, 0x7FF8000000000001ULL };
+    uint64_t v_out[2] = { 0, 0 };
+    __asm__ volatile(
+        "ldr q1, [%[in]]\n"
+        ".inst 0x4E61F820\n" /* frint64z v0.2d, v1.2d */
+        "str q0, [%[out]]\n"
+        :: [in] "r"(v_in), [out] "r"(v_out)
+        : "v0", "v1", "memory"
+    );
+    CHECK(v_out[0] == 0x8000000000000000ULL);
+    CHECK(v_out[1] == 0xC3E0000000000000ULL);
+}
+
+static void
+check_fhm_guest(void)
+{
+    uint32_t vd[4] = { 0x3F800000U, 0x40000000U, 0x40400000U, 0x40800000U }; /* 1, 2, 3, 4 */
+    uint16_t vn[8] = { 0x3C00, 0x4000, 0x4200, 0x4400, 0x3800, 0x3C00, 0x4000, 0x4200 }; /* 1,2,3,4, 0.5,1,2,3 */
+    uint16_t vm[8] = { 0x4000, 0x4000, 0x4000, 0x4000, 0x4000, 0x4000, 0x4000, 0x4000 }; /* all 2.0 */
+    uint32_t out[4] = { 0, 0, 0, 0 };
+
+    /* fmlal v0.4s, v1.4h, v2.4h -> {1+2, 2+4, 3+6, 4+8} = {3, 6, 9, 12} */
+    __asm__ volatile(
+        "ldr q0, [%[vd]]\n"
+        "ldr q1, [%[vn]]\n"
+        "ldr q2, [%[vm]]\n"
+        ".inst 0x4E22EC20\n"
+        "str q0, [%[out]]\n"
+        :: [vd] "r"(vd), [vn] "r"(vn), [vm] "r"(vm), [out] "r"(out)
+        : "v0", "v1", "v2", "memory"
+    );
+    CHECK(out[0] == 0x40400000U); /* 3.0 */
+    CHECK(out[1] == 0x40C00000U); /* 6.0 */
+    CHECK(out[2] == 0x41100000U); /* 9.0 */
+    CHECK(out[3] == 0x41400000U); /* 12.0 */
+
+    /* fmlsl2 v0.4s, v1.4h, v2.4h -> {1-1, 2-2, 3-4, 4-6} = {0, 0, -1, -2} */
+    __asm__ volatile(
+        "ldr q0, [%[vd]]\n"
+        "ldr q1, [%[vn]]\n"
+        "ldr q2, [%[vm]]\n"
+        ".inst 0x6EA2CC20\n"
+        "str q0, [%[out]]\n"
+        :: [vd] "r"(vd), [vn] "r"(vn), [vm] "r"(vm), [out] "r"(out)
+        : "v0", "v1", "v2", "memory"
+    );
+    CHECK(out[0] == 0x00000000U); /* 0.0 */
+    CHECK(out[1] == 0x00000000U); /* 0.0 */
+    CHECK(out[2] == 0xBF800000U); /* -1.0 */
+    CHECK(out[3] == 0xC0000000U); /* -2.0 */
+
+    /* fmlal v0.2s, v1.2h, v2.h[0] (2.0) -> {1+2, 2+4, 0, 0} */
+    __asm__ volatile(
+        "ldr q0, [%[vd]]\n"
+        "ldr q1, [%[vn]]\n"
+        "ldr q2, [%[vm]]\n"
+        ".inst 0x0F820020\n"
+        "str q0, [%[out]]\n"
+        :: [vd] "r"(vd), [vn] "r"(vn), [vm] "r"(vm), [out] "r"(out)
+        : "v0", "v1", "v2", "memory"
+    );
+    CHECK(out[0] == 0x40400000U);
+    CHECK(out[1] == 0x40C00000U);
+    CHECK(out[2] == 0x00000000U);
+    CHECK(out[3] == 0x00000000U);
+}
+
+static void
+check_sha512_sha3_dotprod_guest(void)
+{
+    uint64_t d[2] = { 0x01010101ULL, 0x02020202ULL };
+    uint64_t n[2] = { 0x11111111ULL, 0x22222222ULL };
+    uint64_t m[2] = { 0x44444444ULL, 0x88888888ULL };
+    uint64_t o[2] = { 0, 0 };
+
+    __asm__ volatile(
+        "ldr q0, [%[d]]\n"
+        "ldr q1, [%[n]]\n"
+        "ldr q2, [%[m]]\n"
+        ".inst 0xCE628020\n" /* sha512h q0, q1, v2.2d */
+        "str q0, [%[o]]\n"
+        :: [d] "r"(d), [n] "r"(n), [m] "r"(m), [o] "r"(o)
+        : "v0", "v1", "v2", "memory"
+    );
+    CHECK(o[0] == 0x19EC343D4E1DD3ABULL);
+    CHECK(o[1] == 0x0046444468262424ULL);
+
+    uint64_t su_d[2] = { 0x1000ULL, 0x2000ULL };
+    uint64_t su_n[2] = { 0x4000ULL, 0x8000ULL };
+    uint64_t su_m[2] = { 0x10000ULL, 0x20000ULL };
+    __asm__ volatile(
+        "ldr q0, [%[d]]\n"
+        "ldr q1, [%[n]]\n"
+        ".inst 0xCEC08020\n" /* sha512su0 v0.2d, v1.2d */
+        "str q0, [%[o]]\n"
+        :: [d] "r"(su_d), [n] "r"(su_n), [o] "r"(o)
+        : "v0", "v1", "memory"
+    );
+    CHECK(o[0] == 0x2060ULL);
+    CHECK(o[1] == 0x40C0ULL);
+
+    __asm__ volatile(
+        "ldr q0, [%[d]]\n"
+        "ldr q1, [%[n]]\n"
+        "ldr q2, [%[m]]\n"
+        ".inst 0xCE628820\n" /* sha512su1 v0.2d, v1.2d, v2.2d */
+        "str q0, [%[o]]\n"
+        :: [d] "r"(su_d), [n] "r"(su_n), [m] "r"(su_m), [o] "r"(o)
+        : "v0", "v1", "v2", "memory"
+    );
+    CHECK(o[0] == 0x0800000000031100ULL);
+    CHECK(o[1] == 0x1000000000062200ULL);
+
+    /* SHA3 EOR3 */
+    __asm__ volatile(
+        "ldr q1, [%[d]]\n"
+        "ldr q2, [%[n]]\n"
+        "ldr q3, [%[m]]\n"
+        ".inst 0xCE020C20\n" /* eor3 v0.16b, v1.16b, v2.16b, v3.16b */
+        "str q0, [%[o]]\n"
+        :: [d] "r"(d), [n] "r"(n), [m] "r"(m), [o] "r"(o)
+        : "v0", "v1", "v2", "v3", "memory"
+    );
+    CHECK(o[0] == (d[0] ^ n[0] ^ m[0]));
+    CHECK(o[1] == (d[1] ^ n[1] ^ m[1]));
+
+    /* DotProd SDOT.4s */
+    uint32_t dp_d[4] = { 10, 20, 30, 40 };
+    uint8_t dp_n[16] = { 1, 2, 3, 4,  0xFF, 2, 3, 4,  5, 6, 7, 8,  1, 1, 1, 1 };
+    uint8_t dp_m[16] = { 2, 3, 4, 5,  2, 3, 4, 5,     1, 1, 1, 1,  10, 20, 30, 40 };
+    uint32_t dp_o[4] = { 0, 0, 0, 0 };
+    __asm__ volatile(
+        "ldr q0, [%[d]]\n"
+        "ldr q1, [%[n]]\n"
+        "ldr q2, [%[m]]\n"
+        ".inst 0x4E829420\n" /* sdot v0.4s, v1.16b, v2.16b */
+        "str q0, [%[o]]\n"
+        :: [d] "r"(dp_d), [n] "r"(dp_n), [m] "r"(dp_m), [o] "r"(dp_o)
+        : "v0", "v1", "v2", "memory"
+    );
+    CHECK(dp_o[0] == 10U + 40U);
+    CHECK(dp_o[1] == 20U + 36U);
+    CHECK(dp_o[2] == 30U + 26U);
+    CHECK(dp_o[3] == 40U + 100U);
+}
+
+static void
+check_dit_and_ecv_guest(void)
+{
+    register uint64_t r5 __asm__("x5") = 0xDEADBEEFULL;
+    __asm__ volatile(
+        ".inst 0xD503415F\n" /* msr dit, #1 */
+        ".inst 0xD53B42A5\n" /* mrs x5, dit */
+        : "+r"(r5)
+    );
+    CHECK(r5 == (1ULL << 24));
+
+    __asm__ volatile(
+        ".inst 0xD503405F\n" /* msr dit, #0 */
+        ".inst 0xD53B42A5\n" /* mrs x5, dit */
+        : "+r"(r5)
+    );
+    CHECK(r5 == 0ULL);
+
+    register uint64_t t0 __asm__("x5") = 0;
+    register uint64_t t1 __asm__("x6") = 0;
+    __asm__ volatile(
+        ".inst 0xD53BE0C5\n" /* mrs x5, cntvctss_el0 */
+        "isb\n"
+        ".inst 0xD53BE0C6\n" /* mrs x6, cntvctss_el0 */
+        : "=r"(t0), "=r"(t1)
+    );
+    CHECK(t1 >= t0);
+}
+
 int
 main(void)
 {
@@ -721,6 +947,10 @@ main(void)
     check_lrcpc2_sp_fp_lr();
     check_lrcpc2_faults();
     check_flagm_and_sb();
+    check_frintts_guest();
+    check_fhm_guest();
+    check_sha512_sha3_dotprod_guest();
+    check_dit_and_ecv_guest();
 #if __arm64e__
     return checks_done("isa arm64e");
 #else

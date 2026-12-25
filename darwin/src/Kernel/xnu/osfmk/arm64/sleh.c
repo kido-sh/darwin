@@ -40,6 +40,7 @@
 #include <kern/turnstile.h>
 #include <kern/cpc.h>
 #include <arm64/instructions.h>
+#include "arm64_el0_emu.h"
 
 #include <kern/debug.h>
 #include <kern/locks.h>
@@ -1368,136 +1369,6 @@ pd_emulate_lse(arm_saved_state_t *state, uint32_t instr, uint64_t *bad)
 	return 0;
 }
 
-static uint64_t
-pd_lrcpc2_fault_addr(uint64_t orig_addr, uint64_t recover_far)
-{
-	if (recover_far != 0 && (orig_addr & (1ULL << 55)) == 0) {
-		return (orig_addr & ARM_TBI_USER_MASK) | (recover_far & ~ARM_TBI_USER_MASK);
-	}
-	return orig_addr;
-}
-
-static int
-pd_emulate_lrcpc2(arm_saved_state_t *state, uint32_t instr, uint64_t *bad)
-{
-	if ((instr & 0x3F200C00U) != 0x19000000U) {
-		return -1;
-	}
-
-	uint32_t size = (instr >> 30) & 3U;
-	uint32_t opc = (instr >> 22) & 3U;
-	if ((size == 3U && opc >= 2U) || (size == 2U && opc == 3U)) {
-		return -1;
-	}
-
-	const arm_saved_state64_t *ss = const_saved_state64(state);
-	uint32_t rn = (instr >> 5) & 0x1FU;
-	if (rn == 31U && (ss->sp & 0xFULL) != 0) {
-		return 2;
-	}
-
-	uint32_t raw9 = (instr >> 12) & 0x1FFU;
-	int64_t imm9 = (raw9 & 0x100U) ? (int64_t)(raw9 | ~0x1FFULL) : (int64_t)raw9;
-	uint32_t rt = instr & 0x1FU;
-	uint32_t bytes = 1U << size;
-	uint64_t orig_addr = pd_base_reg(ss, rn) + (uint64_t)imm9;
-	uint64_t uaddr = orig_addr;
-	thread_t thread = current_thread();
-
-	if ((orig_addr & (1ULL << 55)) == 0) {
-		uaddr &= ~ARM_TBI_USER_MASK;
-	}
-
-	if (opc == 0U) {
-		uint64_t val = pd_xreg(ss, rt);
-
-		thread->machine.recover_far = 0;
-		os_atomic_thread_fence(release);
-		if (copyout_user_unpriv(val, uaddr, bytes) != 0) {
-			*bad = pd_lrcpc2_fault_addr(orig_addr, thread->machine.recover_far);
-			return 1;
-		}
-		os_atomic_thread_fence(seq_cst);
-		return 0;
-	}
-
-	uint64_t val = 0;
-	thread->machine.recover_far = 0;
-	if (copyin_user_unpriv(uaddr, &val, bytes) != 0) {
-		*bad = pd_lrcpc2_fault_addr(orig_addr, thread->machine.recover_far);
-		return 1;
-	}
-	os_atomic_thread_fence(acquire);
-
-	if (opc == 2U) {
-		val = (uint64_t)pd_sext(val, bytes);
-	} else if (opc == 3U) {
-		val = (uint64_t)(uint32_t)pd_sext(val, bytes);
-	}
-	pd_set_xreg(state, rt, val);
-	return 0;
-}
-
-static int
-pd_emulate_flagm_sb(arm_saved_state_t *state, uint32_t instr)
-{
-	const arm_saved_state64_t *ss = const_saved_state64(state);
-	uint32_t cpsr = get_saved_state_cpsr(state);
-
-	if (instr == 0xD50330FFU) {
-		__asm__ volatile("dsb sy; isb" ::: "memory");
-		return 0;
-	}
-	if (instr == 0xD500401FU) {
-		set_user_saved_state_cpsr(state, cpsr ^ (1U << 29));
-		return 0;
-	}
-	if ((instr & 0xFFE07C10U) == 0xBA000400U) {
-		uint32_t rn = (instr >> 5) & 0x1FU;
-		uint32_t lsh = (instr >> 15) & 0x3FU;
-		uint32_t mask = (instr & 0xFU) << 28;
-		uint64_t val = pd_xreg(ss, rn);
-		uint32_t res = (uint32_t)((lsh ? ((val >> lsh) | (val << (64U - lsh))) : val) & 0xFU);
-
-		set_user_saved_state_cpsr(state, (cpsr & ~mask) | ((res << 28) & mask));
-		return 0;
-	}
-	if ((instr & 0xFFFFBC1FU) == 0x3A00080DU) {
-		uint32_t rn = (instr >> 5) & 0x1FU;
-		uint32_t val = (uint32_t)pd_xreg(ss, rn);
-		uint32_t msb = ((instr >> 14) & 1U) ? 15U : 7U;
-		uint32_t width_mask = (msb == 15U) ? 0xFFFFU : 0xFFU;
-		uint32_t n = (val >> msb) & 1U;
-		uint32_t z = (val & width_mask) == 0U ? 1U : 0U;
-		uint32_t v = ((val >> (msb + 1U)) ^ (val >> msb)) & 1U;
-
-		set_user_saved_state_cpsr(state, (cpsr & ~0xD0000000U) | (n << 31) | (z << 30) | (v << 28));
-		return 0;
-	}
-	if (instr == 0xD500405FU) {
-		uint32_t z = (cpsr >> 30) & 1U;
-		uint32_t c = (cpsr >> 29) & 1U;
-		uint32_t v = (cpsr >> 28) & 1U;
-		uint32_t nz = z | v;
-		uint32_t nc = c & (v ^ 1U);
-
-		set_user_saved_state_cpsr(state, (cpsr & ~0xF0000000U) | (nz << 30) | (nc << 29));
-		return 0;
-	}
-	if (instr == 0xD500403FU) {
-		uint32_t z = (cpsr >> 30) & 1U;
-		uint32_t c = (cpsr >> 29) & 1U;
-		uint32_t nn = (c ^ 1U) & (z ^ 1U);
-		uint32_t nz = z & c;
-		uint32_t nc = c | z;
-		uint32_t nv = (c ^ 1U) & z;
-
-		set_user_saved_state_cpsr(state, (cpsr & ~0xF0000000U) | (nn << 31) | (nz << 30) | (nc << 29) | (nv << 28));
-		return 0;
-	}
-	return -1;
-}
-
 /*
  * Uncategorized exceptions are a catch-all for general execution errors.
  * ARM64_TODO: For now, we assume this is for undefined instruction exceptions.
@@ -1633,39 +1504,6 @@ handle_uncategorized(arm_saved_state_t *state)
 		__builtin_unreachable();
 	}
 
-	// FEAT_SHA3 (EOR3, BCAX, RAX1, XAR): Apple-built libraries use it unconditionally
-	// and the Cortex-A76 lacks it. The user's NEON registers were spilled at entry
-	if (!PSR64_IS_KERNEL(get_saved_state_cpsr(state)) && (instr & 0xFF000000U) == 0xCE000000U) {
-		arm_neon_saved_state64_t *ns = neon_state64(current_thread()->machine.uNeon);
-		uint32_t rd = instr & 0x1F, rn = (instr >> 5) & 0x1F, ra = (instr >> 10) & 0x1F;
-		uint32_t rm = (instr >> 16) & 0x1F, sh = (instr >> 10) & 0x3F;
-		uint64_t n[2], m[2], a[2], d[2];
-		bool ok = true;
-
-		memcpy(n, &ns->v.q[rn], sizeof(n));
-		memcpy(m, &ns->v.q[rm], sizeof(m));
-		memcpy(a, &ns->v.q[ra], sizeof(a));
-		for (int i = 0; i < 2; i++) {
-			if ((instr & 0xFFE08000U) == 0xCE000000U) {         /* EOR3 */
-				d[i] = n[i] ^ m[i] ^ a[i];
-			} else if ((instr & 0xFFE08000U) == 0xCE200000U) {  /* BCAX */
-				d[i] = n[i] ^ (m[i] & ~a[i]);
-			} else if ((instr & 0xFFE0FC00U) == 0xCE608C00U) {  /* RAX1 */
-				d[i] = n[i] ^ ((m[i] << 1) | (m[i] >> 63));
-			} else if ((instr & 0xFFE00000U) == 0xCE800000U) {  /* XAR */
-				uint64_t x = n[i] ^ m[i];
-				d[i] = sh ? ((x >> sh) | (x << (64 - sh))) : x;
-			} else {
-				ok = false;
-			}
-		}
-		if (ok) {
-			memcpy(&ns->v.q[rd], d, sizeof(d));
-			saved_state64(state)->pc += 4;
-			return;
-		}
-	}
-
 	// FEAT_FP16 FCMP/FCMPE Hn, Hm|#0.0: compared as integers (no FP in the kernel)
 	if (!PSR64_IS_KERNEL(get_saved_state_cpsr(state)) && (instr & 0xFFE0FC07U) == 0x1EE02000U) {
 		arm_neon_saved_state64_t *ns = neon_state64(current_thread()->machine.uNeon);
@@ -1692,46 +1530,17 @@ handle_uncategorized(arm_saved_state_t *state)
 		return;
 	}
 
-	// FEAT_DotProd (SDOT/UDOT) and FEAT_FP16's FMOV Hd,#imm: ARMv8.2, absent on Cortex-A53
-	if (!PSR64_IS_KERNEL(get_saved_state_cpsr(state)) &&
-	    ((instr & 0x9FE0FC00U) == 0x0E809400U || (instr & 0x9FC0F400U) == 0x0F80E000U ||
-	    (instr & 0xFFE01FE0U) == 0x1EE01000U)) {
+	// FEAT_FP16 FMOV Hd, #imm: ARMv8.2, absent on Cortex-A53
+	if (!PSR64_IS_KERNEL(get_saved_state_cpsr(state)) && (instr & 0xFFE01FE0U) == 0x1EE01000U) {
 		arm_neon_saved_state64_t *ns = neon_state64(current_thread()->machine.uNeon);
-		uint32_t rd = instr & 0x1F, rn = (instr >> 5) & 0x1F;
+		uint32_t rd = instr & 0x1F;
+		// VFPExpandImm for half precision: sign, NOT(b6):b6:b6:b5:b4, b3:0 then zeros
+		uint32_t imm8 = (instr >> 13) & 0xFF, b6 = (imm8 >> 6) & 1;
+		uint16_t h = (uint16_t)(((imm8 >> 7) << 15) | ((b6 ^ 1) << 14) | (b6 << 13) | (b6 << 12) |
+		    (((imm8 >> 4) & 3) << 10) | ((imm8 & 0xF) << 6));
+		uint64_t v[2] = { h, 0 };
 
-		if ((instr & 0xFFE01FE0U) == 0x1EE01000U) {
-			// VFPExpandImm for half precision: sign, NOT(b6):b6:b6:b5:b4, b3:0 then zeros
-			uint32_t imm8 = (instr >> 13) & 0xFF, b6 = (imm8 >> 6) & 1;
-			uint16_t h = (uint16_t)(((imm8 >> 7) << 15) | ((b6 ^ 1) << 14) | (b6 << 13) | (b6 << 12) |
-			    (((imm8 >> 4) & 3) << 10) | ((imm8 & 0xF) << 6));
-			uint64_t v[2] = { h, 0 };
-
-			memcpy(&ns->v.q[rd], v, sizeof(v));
-		} else {
-			bool q = (instr >> 30) & 1, u = (instr >> 29) & 1, elem = (instr & 0x9FC0F400U) == 0x0F80E000U;
-			uint32_t rm = (instr >> 16) & 0x1F;
-			uint32_t idx = elem ? ((((instr >> 11) & 1) << 1) | ((instr >> 21) & 1)) : 0;
-			uint8_t n[16], m[16];
-			uint32_t d[4];
-
-			memcpy(n, &ns->v.q[rn], 16);
-			memcpy(m, &ns->v.q[rm], 16);
-			memcpy(d, &ns->v.q[rd], 16);
-			for (uint32_t lane = 0; lane < (q ? 4u : 2u); lane++) {
-				uint32_t mb = elem ? idx * 4 : lane * 4;
-				int32_t acc = 0;
-
-				for (uint32_t k = 0; k < 4; k++) {
-					acc += u ? (int32_t)n[lane * 4 + k] * (int32_t)m[mb + k] :
-					    (int32_t)(int8_t)n[lane * 4 + k] * (int32_t)(int8_t)m[mb + k];
-				}
-				d[lane] += (uint32_t)acc;
-			}
-			if (!q) {
-				d[2] = d[3] = 0;
-			}
-			memcpy(&ns->v.q[rd], d, 16);
-		}
+		memcpy(&ns->v.q[rd], v, sizeof(v));
 		saved_state64(state)->pc += 4;
 		return;
 	}
@@ -1757,28 +1566,23 @@ handle_uncategorized(arm_saved_state_t *state)
 
 	if (PSR64_IS_USER64(get_saved_state_cpsr(state))) {
 		uint64_t bad = 0;
-		int rc = pd_emulate_lrcpc2(state, instr, &bad);
+		arm64_el0_emu_result_t rc = arm64_el0_emulate_instruction(state, instr, &bad);
 
-		if (rc == 0) {
+		if (rc == ARM64_EL0_EMU_HANDLED) {
 			add_user_saved_state_pc(state, 4);
 			mask_user_saved_state_cpsr(state, 0, PSR64_SS | PSR_BTYPE_MASK);
 			return;
 		}
-		if (rc == 2) {
+		if (rc == ARM64_EL0_EMU_SP_ALIGN) {
 			handle_sp_align(state);
 		}
-		if (rc > 0) {
+		if (rc == ARM64_EL0_EMU_FAULT) {
 			set_saved_state_far(state, (register_t)bad);
 			exception = EXC_BAD_ACCESS;
 			codes[0] = KERN_INVALID_ADDRESS;
 			codes[1] = (mach_exception_data_type_t)bad;
 			exception_triage(exception, codes, numcodes);
 			__builtin_unreachable();
-		}
-		if (pd_emulate_flagm_sb(state, instr) == 0) {
-			add_user_saved_state_pc(state, 4);
-			mask_user_saved_state_cpsr(state, 0, PSR64_SS | PSR_BTYPE_MASK);
-			return;
 		}
 	}
 
@@ -2695,6 +2499,11 @@ handle_fp_trap(arm_saved_state_t *state, uint64_t esr)
 	}
 
 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+	if (arm64_el0_emulate_msr(state, instr)) {
+		add_user_saved_state_pc(state, 4);
+		mask_user_saved_state_cpsr(state, 0, PSR64_SS | PSR_BTYPE_MASK);
+		return;
+	}
 	codes[1] = instr;
 
 	/* The floating point trap flags are only valid if TFV is set. */
@@ -2791,6 +2600,11 @@ handle_sme_trap(arm_saved_state_t *state, uint64_t esr)
 
 	uint32_t instr;
 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+	if (arm64_el0_emulate_msr(state, instr)) {
+		add_user_saved_state_pc(state, 4);
+		mask_user_saved_state_cpsr(state, 0, PSR64_SS | PSR_BTYPE_MASK);
+		return;
+	}
 	codes[1] = instr;
 
 	exception_triage(exc, codes, numcodes);
@@ -3779,6 +3593,11 @@ handle_msr_trap(arm_saved_state_t *state, uint64_t esr)
 	}
 
 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+	if (arm64_el0_emulate_msr(state, instr)) {
+		add_user_saved_state_pc(state, 4);
+		mask_user_saved_state_cpsr(state, 0, PSR64_SS | PSR_BTYPE_MASK);
+		return;
+	}
 	codes[1] = instr;
 
 	exception_triage(exception, codes, numcodes);
@@ -3936,6 +3755,11 @@ handle_user_pac_fail(arm_saved_state_t *state, uint64_t esr)
 	}
 
 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+	if (arm64_el0_emulate_msr(state, instr)) {
+		add_user_saved_state_pc(state, 4);
+		mask_user_saved_state_cpsr(state, 0, PSR64_SS | PSR_BTYPE_MASK);
+		return;
+	}
 	codes[1] = instr;
 	IOLog("PAC failure in user pid %d (%s) at pc=0x%llx lr=0x%llx esr=0x%llx instr=0x%08x\n",
 	    proc_pid(current_proc()), proc_best_name(current_proc()), get_saved_state_pc(state),
@@ -3965,6 +3789,11 @@ handle_user_trapped_instruction32(arm_saved_state_t *state, uint64_t esr)
 	}
 
 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+	if (arm64_el0_emulate_msr(state, instr)) {
+		add_user_saved_state_pc(state, 4);
+		mask_user_saved_state_cpsr(state, 0, PSR64_SS | PSR_BTYPE_MASK);
+		return;
+	}
 	codes[1] = instr;
 
 	exception_triage(exception, codes, numcodes);
@@ -3984,6 +3813,11 @@ handle_simd_trap(arm_saved_state_t *state, uint64_t esr)
 	}
 
 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+	if (arm64_el0_emulate_msr(state, instr)) {
+		add_user_saved_state_pc(state, 4);
+		mask_user_saved_state_cpsr(state, 0, PSR64_SS | PSR_BTYPE_MASK);
+		return;
+	}
 	codes[1] = instr;
 
 	exception_triage(exception, codes, numcodes);

@@ -462,6 +462,13 @@ while IFS= read -r rel; do
         print mnem " [sve/sme-reg]";
         next;
       }
+      # On arm64 (ARMv8.0-A), reject ARMv8.4+ DIT and ARMv8.6+ ECV sysreg accesses.
+      if (ENVIRON["ARCH"] == "arm64" &&
+          (mnem == "mrs" || mnem == "msr") &&
+          ops ~ /(^|[^a-z0-9_])(dit|cntvctss_el0|cntpctss_el0)([^a-z0-9_]|$)/) {
+        print mnem " [dit/ecv]";
+        next;
+      }
       # On arm64 (ARMv8.0-A), also reject FEAT_FP16 half-precision arithmetic operands.
       if (ENVIRON["ARCH"] == "arm64" &&
           mnem ~ /^(fadd|fsub|fmul|fdiv|fmla|fmls|fmadd|fmsub|fnmadd|fnmsub|fnmul|fcmp|fcmpe|fcsel|fmax|fmin|fmaxnm|fminnm|fsqrt|frint|fabs|fneg|frecpe|frecps|frecpx|frsqrte|frsqrts|fcmgt|fcmge|fcmeq|fcmle|fcmlt|facge|facgt)/ &&
