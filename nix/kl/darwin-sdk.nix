@@ -151,8 +151,8 @@ stdenvNoCC.mkDerivation {
 
     #    - Metal.framework (clean-room Apache-2.0 headers)
     mkdir -p "$SDK_ROOT/System/Library/Frameworks/Metal.framework/Headers"
-    for h in Metal.h MTLDrawable.h; do
-      cp "${./darwin-sdk}/Metal/$h" "$SDK_ROOT/System/Library/Frameworks/Metal.framework/Headers/$h"
+    for h in "${./darwin-sdk}"/Metal/*.h; do
+      cp "$h" "$SDK_ROOT/System/Library/Frameworks/Metal.framework/Headers/$(basename "$h")"
     done
 
     #    - Accelerate.framework (clean-room Apache-2.0 headers + vecLib subframework layout)

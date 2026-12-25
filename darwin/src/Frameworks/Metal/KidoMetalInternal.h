@@ -15,6 +15,12 @@
 
 #define KMTL_EXPORT __attribute__((visibility("default")))
 
+#if __has_feature(objc_arc)
+#define KMTL_UNSAFE __unsafe_unretained
+#else
+#define KMTL_UNSAFE
+#endif
+
 /* --- Internal KidoMetal layout & default constants --- */
 
 enum {
@@ -334,8 +340,23 @@ typedef NS_OPTIONS(NSUInteger, MTLBarrierScope) {
 };
 
 typedef NS_OPTIONS(NSUInteger, MTLStages) {
-    MTLStageVertex = 1 << 0,
-    MTLStageAll    = NSIntegerMax,
+    MTLStageVertex                = 1UL << 0,
+    MTLStageFragment              = 1UL << 1,
+    MTLStageTile                  = 1UL << 2,
+    MTLStageObject                = 1UL << 3,
+    MTLStageMesh                  = 1UL << 4,
+    MTLStageResourceState         = 1UL << 26,
+    MTLStageDispatch              = 1UL << 27,
+    MTLStageBlit                  = 1UL << 28,
+    MTLStageAccelerationStructure = 1UL << 29,
+    MTLStageMachineLearning       = 1UL << 30,
+    MTLStageAll                   = NSIntegerMax,
+};
+
+typedef NS_ENUM(NSInteger, MTLShaderValidation) {
+    MTLShaderValidationDefault  = 0,
+    MTLShaderValidationEnabled  = 1,
+    MTLShaderValidationDisabled = 2,
 };
 
 typedef NS_ENUM(NSUInteger, MTLDataType) {
@@ -1085,6 +1106,7 @@ KMTL_EXPORT
 /* --- Apple Metal Protocol Declarations (for conformsToProtocol:) --- */
 
 @protocol MTLAllocation <NSObject>
+@property (readonly) NSUInteger allocatedSize;
 @end
 
 @protocol MTLHeap <MTLAllocation>
@@ -1094,18 +1116,25 @@ KMTL_EXPORT
 @end
 
 @protocol MTLBuffer <MTLResource>
+@property (readonly) NSUInteger length;
+- (void *)contents;
+- (MTLGPUAddress)gpuAddress;
 @end
 
 @protocol MTLTexture <MTLResource>
+- (MTLResourceID)gpuResourceID;
 @end
 
 @protocol MTLSamplerState <NSObject>
+- (MTLResourceID)gpuResourceID;
 @end
 
 @protocol MTLDepthStencilState <NSObject>
 @end
 
 @protocol MTLLibrary <NSObject>
+- (id)newFunctionWithName:(NSString *)functionName;
+- (id)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)constantValues error:(NSError **)error;
 @end
 
 @protocol MTLFunction <NSObject>
@@ -1469,6 +1498,23 @@ KMTL_EXPORT
 @protocol MTLFence <NSObject>
 @end
 
+@protocol MTLResidencySet <NSObject>
+@property (readonly) id device;
+@property (readonly) NSString *label;
+@property (readonly) uint64_t allocatedSize;
+@property (readonly, copy) NSArray *allAllocations;
+@property (readonly) NSUInteger allocationCount;
+- (void)requestResidency;
+- (void)endResidency;
+- (void)addAllocation:(id<MTLAllocation>)allocation;
+- (void)addAllocations:(const id<MTLAllocation> *)allocations count:(NSUInteger)count;
+- (void)removeAllocation:(id<MTLAllocation>)allocation;
+- (void)removeAllocations:(const id<MTLAllocation> *)allocations count:(NSUInteger)count;
+- (void)removeAllAllocations;
+- (BOOL)containsAllocation:(id<MTLAllocation>)anAllocation;
+- (void)commit;
+@end
+
 @protocol MTLDevice <NSObject>
 @end
 
@@ -1486,6 +1532,13 @@ KMTL_EXPORT
 @class KidoMTLCommandQueue;
 @class KidoMTLCommandBuffer;
 @class KidoMTLRenderCommandEncoder;
+
+typedef struct KidoMTLBufferRangeEntry {
+    uint64_t baseAddr;
+    uint64_t endAddr;
+    uint64_t handle;
+    KMTL_UNSAFE KidoMTLBuffer *buffer;
+} KidoMTLBufferRangeEntry;
 
 typedef struct KidoMetalTransportOps {
     io_connect_t (*openControl)(void *ctx);
@@ -1513,6 +1566,8 @@ __attribute__((visibility("hidden")))
 void KidoMetalResetRegistryForTesting(void);
 __attribute__((visibility("hidden")))
 NSString *KidoMTLArchitectureNameForDeviceInfo(const struct kmtl_device_info *info);
+__attribute__((visibility("hidden")))
+BOOL KidoMTLDeviceIsTranslatedBackend(const struct kmtl_device_info *info);
 
 @interface KidoMTLDevice : NSObject <MTLDevice> {
     io_connect_t _connect;
@@ -1533,6 +1588,12 @@ NSString *KidoMTLArchitectureNameForDeviceInfo(const struct kmtl_device_info *in
     const struct kmtl_queue_completion *_completionSlots;
     mach_vm_size_t _completionMapSize;
     uint32_t _completionSlotCount;
+    pthread_mutex_t _bufAddrLock;
+    KidoMTLBufferRangeEntry *_bufRanges;
+    size_t _bufRangeCount;
+    size_t _bufRangeCap;
+    uint64_t _nextGpuVA;
+    uint64_t _bufAddrGen;
 }
 - (instancetype)initWithConnect:(io_connect_t)connect info:(const struct kmtl_device_info *)info;
 - (instancetype)initWithConnect:(io_connect_t)connect slotInfo:(const struct kmtl_device_slot_info *)slotInfo;
@@ -1556,9 +1617,30 @@ NSString *KidoMTLArchitectureNameForDeviceInfo(const struct kmtl_device_info *in
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options;
 - (BOOL)supportsBFloat16;
 - (BOOL)kidoSupportsGraphics;
+- (BOOL)kidoSupportsMetal4;
 - (BOOL)kidoSupportsDisplay;
 - (BOOL)kidoSupportsIOSurface;
 - (BOOL)kidoSupportsInput;
+- (MTLGPUAddress)kidoRegisterBuffer:(KidoMTLBuffer *)buf
+                          shmOffset:(uint64_t)shmOffset
+                             length:(NSUInteger)length
+                         alignedLen:(uint64_t)alignedLen;
+- (void)kidoUnregisterBuffer:(KidoMTLBuffer *)buf;
+- (uint64_t)kidoBufAddrGen;
+- (BOOL)kidoResolveGPUAddress:(MTLGPUAddress)addr
+                    outHandle:(uint64_t *)outHandle
+                    outOffset:(uint64_t *)outOffset
+                  outBaseAddr:(uint64_t *)outBaseAddr
+                   outEndAddr:(uint64_t *)outEndAddr
+                  outAddrGen:(uint64_t *)outAddrGen
+                 outNoCopyBuf:(KidoMTLBuffer * __autoreleasing *)outNoCopyBuf;
+- (BOOL)kidoResolveGPUAddress:(MTLGPUAddress)addr
+                    outHandle:(uint64_t *)outHandle
+                    outOffset:(uint64_t *)outOffset
+                 outNoCopyBuf:(KidoMTLBuffer * __autoreleasing *)outNoCopyBuf;
+- (id)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error;
+- (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor error:(NSError **)error;
+- (id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount;
 - (uint64_t)kidoCreateSurfaceWithWidth:(uint32_t)width
                                 height:(uint32_t)height
                            pixelFormat:(MTLPixelFormat)pixelFormat
@@ -1596,6 +1678,10 @@ NSString *KidoMTLArchitectureNameForDeviceInfo(const struct kmtl_device_info *in
                     outResp:(kmtl_input_poll_resp_t *)outResp;
 @end
 
+@interface KidoMTLDevice (GraphicsRender)
+- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor error:(NSError **)error;
+@end
+
 KMTL_EXPORT
 @interface MTLResidencySetDescriptor : NSObject <NSCopying> {
     NSString *_label;
@@ -1629,13 +1715,18 @@ KMTL_EXPORT
 @property (nonatomic, readonly) BOOL isCapturing;
 @end
 
-@interface KidoMTLResidencySet : NSObject {
+@interface KidoMTLResidencySet : NSObject <MTLResidencySet> {
     KidoMTLDevice *_device;
     NSString *_label;
-    NSMutableArray *_allocations;
+    NSMutableArray *_pendingAllocations;
+    NSMutableArray *_committedAllocations;
+    uint64_t _committedAllocatedSize;
+    BOOL _resident;
     pthread_mutex_t _lock;
 }
 - (instancetype)initWithDevice:(KidoMTLDevice *)device descriptor:(MTLResidencySetDescriptor *)desc;
+- (BOOL)kidoIsResident;
+- (NSArray *)kidoCopyCommittedAllocations;
 @end
 
 @interface KidoMTLHeap : NSObject <MTLHeap> {
@@ -1664,6 +1755,7 @@ KMTL_EXPORT
     uint64_t _shmOffset;
     uint64_t _alignedLen;
     NSUInteger _length;
+    MTLGPUAddress _gpuAddress;
     mach_vm_address_t _mappedAddr;
     mach_vm_size_t _mappedSize;
     MTLResourceOptions _options;
@@ -1688,6 +1780,7 @@ KMTL_EXPORT
 - (void)syncFromNoCopy;
 - (void)syncToNoCopyOffset:(NSUInteger)offset length:(NSUInteger)len;
 - (uint64_t)kidoHandle;
+- (MTLGPUAddress)gpuAddress;
 - (void *)contents;
 - (NSUInteger)length;
 @end
@@ -1816,7 +1909,7 @@ KMTL_EXPORT
 @end
 
 typedef struct {
-    KidoMTLCommandBuffer *cb;
+    KMTL_UNSAFE KidoMTLCommandBuffer *cb;
     BOOL ready;
     BOOL waitingOnEvent;
 } KidoPendingCommandBuffer;
@@ -1896,10 +1989,10 @@ typedef struct {
     NSMutableArray *_signalEvents;
     NSMutableArray *_presentOps;
     BOOL _hasPresentedHandlers;
-    MTLCommandBufferHandler *_scheduledHandlers;
+    KMTL_UNSAFE MTLCommandBufferHandler *_scheduledHandlers;
     size_t _scheduledCount;
     size_t _scheduledCap;
-    MTLCommandBufferHandler *_completedHandlers;
+    KMTL_UNSAFE MTLCommandBufferHandler *_completedHandlers;
     size_t _completedCount;
     size_t _completedCap;
 
@@ -2033,8 +2126,8 @@ typedef struct {
 
 typedef struct {
     uint64_t value;
-    dispatch_queue_t queue;
-    MTLSharedEventNotificationBlock block;
+    KMTL_UNSAFE dispatch_queue_t queue;
+    KMTL_UNSAFE MTLSharedEventNotificationBlock block;
 } KidoSharedEventWaiter;
 
 @interface KidoMTLSharedEvent : KidoMTLEvent <MTLSharedEvent> {

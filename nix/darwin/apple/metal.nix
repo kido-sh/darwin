@@ -22,6 +22,15 @@ let
     "KidoMetalTexture"
     "KidoMetalRender"
     "KidoMetalCommand"
+    "mtl4/KidoMTL4Descriptors"
+    "mtl4/KidoMTL4ResidencySet"
+    "mtl4/KidoMTL4CommandAllocator"
+    "mtl4/KidoMTL4ArgumentTable"
+    "mtl4/KidoMTL4Compiler"
+    "mtl4/KidoMTL4ComputeEncoder"
+    "mtl4/KidoMTL4RenderEncoder"
+    "mtl4/KidoMTL4CommandBuffer"
+    "mtl4/KidoMTL4CommandQueue"
   ];
 in
 stdenv.mkDerivation {
@@ -43,6 +52,7 @@ stdenv.mkDerivation {
       -Wall -Wextra -Wno-unused-parameter \
       -isysroot $DARWIN_SDK_ROOT \
       -Isrc/Frameworks/Metal \
+      -Isrc/Frameworks/Metal/mtl4 \
       -I${foundation}/usr/include \
       -Icf-headers \
       -Iiokit-headers \
@@ -52,8 +62,9 @@ stdenv.mkDerivation {
 
     objs=""
     for s in ${lib.concatStringsSep " " mSrcs}; do
-      ${cc} $CFLAGS -c "src/Frameworks/Metal/$s.m" -o "$s.o"
-      objs="$objs $s.o"
+      obj="$(basename "$s").o"
+      ${cc} $CFLAGS -c "src/Frameworks/Metal/$s.m" -o "$obj"
+      objs="$objs $obj"
     done
 
     ${cc} -isysroot "$DARWIN_SDK_ROOT" -dynamiclib \

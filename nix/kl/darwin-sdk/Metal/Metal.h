@@ -208,6 +208,26 @@ typedef NS_OPTIONS(NSUInteger, MTLBarrierScope) {
     MTLBarrierScopeRenderTargets = 1 << 2,
 };
 
+typedef NS_OPTIONS(NSUInteger, MTLStages) {
+    MTLStageVertex                = 1UL << 0,
+    MTLStageFragment              = 1UL << 1,
+    MTLStageTile                  = 1UL << 2,
+    MTLStageObject                = 1UL << 3,
+    MTLStageMesh                  = 1UL << 4,
+    MTLStageResourceState         = 1UL << 26,
+    MTLStageDispatch              = 1UL << 27,
+    MTLStageBlit                  = 1UL << 28,
+    MTLStageAccelerationStructure = 1UL << 29,
+    MTLStageMachineLearning       = 1UL << 30,
+    MTLStageAll                   = NSIntegerMax,
+};
+
+typedef NS_ENUM(NSInteger, MTLShaderValidation) {
+    MTLShaderValidationDefault  = 0,
+    MTLShaderValidationEnabled  = 1,
+    MTLShaderValidationDisabled = 2,
+};
+
 typedef NS_ENUM(NSUInteger, MTLDataType) {
     MTLDataTypeNone   = 0,
     MTLDataTypeStruct = 1,
@@ -907,6 +927,7 @@ extern void MTLRemoveDeviceObserver(id observer);
 @property (readonly) BOOL allowGPUOptimizedContents;
 @property (readonly, getter=isFramebufferOnly) BOOL framebufferOnly;
 @property (readonly) MTLTextureSwizzleChannels swizzle;
+@property (readonly) MTLResourceID gpuResourceID;
 @property (readonly) id<MTLTexture> parentTexture;
 @property (readonly) NSUInteger parentRelativeLevel;
 @property (readonly) NSUInteger parentRelativeSlice;
@@ -922,6 +943,7 @@ extern void MTLRemoveDeviceObserver(id observer);
 @protocol MTLSamplerState <NSObject>
 @property (readonly) NSString *label;
 @property (readonly) id<MTLDevice> device;
+@property (readonly) MTLResourceID gpuResourceID;
 @end
 
 @protocol MTLDepthStencilState <NSObject>
@@ -1078,6 +1100,18 @@ extern void MTLRemoveDeviceObserver(id observer);
 - (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences;
 @end
 
+@protocol MTLResidencySet;
+@class MTLResidencySetDescriptor;
+@protocol MTL4CommandAllocator;
+@class MTL4CommandAllocatorDescriptor;
+@protocol MTL4CommandQueue;
+@class MTL4CommandQueueDescriptor;
+@protocol MTL4CommandBuffer;
+@protocol MTL4ArgumentTable;
+@class MTL4ArgumentTableDescriptor;
+@protocol MTL4Compiler;
+@class MTL4CompilerDescriptor;
+
 @protocol MTLDevice <NSObject>
 @property (readonly) NSString *name;
 @property (readonly) uint64_t registryID;
@@ -1113,7 +1147,18 @@ extern void MTLRemoveDeviceObserver(id observer);
 - (id<MTLEvent>)newEvent;
 - (id<MTLSharedEvent>)newSharedEvent;
 - (id<MTLFence>)newFence;
+- (id<MTLResidencySet>)newResidencySetWithDescriptor:(MTLResidencySetDescriptor *)desc error:(NSError **)error;
+- (id<MTL4CommandAllocator>)newCommandAllocator;
+- (id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(MTL4CommandAllocatorDescriptor *)descriptor error:(NSError **)error;
+- (id<MTL4CommandQueue>)newMTL4CommandQueue;
+- (id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor *)descriptor error:(NSError **)error;
+- (id<MTL4CommandBuffer>)newCommandBuffer;
+- (id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(MTL4ArgumentTableDescriptor *)descriptor error:(NSError **)error;
+- (id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor error:(NSError **)error;
 @end
+
+#import <Metal/MTLResidencySet.h>
+#import <Metal/MTL4.h>
 
 #endif /* __OBJC__ */
 

@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #import "KidoMetalInternal.h"
+#import "mtl4/KidoMTL4Internal.h"
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <malloc/malloc.h>
@@ -980,6 +981,10 @@ MTLRemoveDeviceObserver(id observer)
         _mappedAddr = mappedAddr;
         _mappedSize = mappedSize;
         _options = options;
+        _gpuAddress = [_device kidoRegisterBuffer:self
+                                        shmOffset:shmOffset
+                                           length:length
+                                       alignedLen:alignedLen];
         [_device adjustAllocatedSize:(int64_t)alignedLen];
     }
     return self;
@@ -1038,6 +1043,10 @@ MTLRemoveDeviceObserver(id observer)
 
 - (void)dealloc
 {
+    if (_device && _gpuAddress != 0) {
+        [_device kidoUnregisterBuffer:self];
+        _gpuAddress = 0;
+    }
     if (_device && _handle != 0) {
         if (_noCopyInPlace && _noCopyPtr != NULL && _noCopyLen > 0) {
             /*
@@ -1104,6 +1113,8 @@ MTLRemoveDeviceObserver(id observer)
 - (NSUInteger)allocatedSize { return (NSUInteger)_alignedLen; }
 - (MTLGPUAddress)gpuAddress
 {
+    if (_gpuAddress != 0)
+        return _gpuAddress;
     if (_shmOffset == KMTL_SHM_OFFSET_NONE)
         return (MTLGPUAddress)(KMTL_PRIV_GPU_BASE + (_handle << KMTL_PRIV_GPU_SHIFT));
     return (MTLGPUAddress)(KMTL_SHM_GPU_BASE + _shmOffset);
@@ -1616,6 +1627,17 @@ KidoIsAppleASeriesName(const char *name)
     return NO;
 }
 
+BOOL
+KidoMTLDeviceIsTranslatedBackend(const struct kmtl_device_info *info)
+{
+    if (!info)
+        return YES;
+    char nameBuf[sizeof(info->name)];
+    memcpy(nameBuf, info->name, sizeof(nameBuf));
+    nameBuf[sizeof(nameBuf) - 1] = '\0';
+    return KidoIsTranslatedBackendName(nameBuf);
+}
+
 NSString *
 KidoMTLArchitectureNameForDeviceInfo(const struct kmtl_device_info *info)
 {
@@ -1692,6 +1714,8 @@ KidoMTLArchitectureNameForDeviceInfo(const struct kmtl_device_info *info)
         _name = [[NSString alloc] initWithUTF8String:_info.name[0] ? _info.name : "VirtioMetal GPU"];
         NSString *archName = KidoMTLArchitectureNameForDeviceInfo(&_info);
         _architecture = [[MTLArchitecture alloc] initWithName:archName];
+        pthread_mutex_init(&_bufAddrLock, NULL);
+        _nextGpuVA = KMTL_PRIV_GPU_BASE;
         [self kidoInitCompletionPage];
     }
     return self;
@@ -1753,6 +1777,13 @@ KidoMTLArchitectureNameForDeviceInfo(const struct kmtl_device_info *info)
 
 - (void)dealloc
 {
+    pthread_mutex_lock(&_bufAddrLock);
+    free(_bufRanges);
+    _bufRanges = NULL;
+    _bufRangeCount = 0;
+    _bufRangeCap = 0;
+    pthread_mutex_unlock(&_bufAddrLock);
+    pthread_mutex_destroy(&_bufAddrLock);
     if (_connect != MACH_PORT_NULL) {
         KidoCloseConnection(_connect);
         _connect = MACH_PORT_NULL;
@@ -1856,9 +1887,238 @@ KidoMTLArchitectureNameForDeviceInfo(const struct kmtl_device_info *info)
 - (BOOL)hasUnifiedMemory { return (_info.flags & KMTL_FEAT_UNIFIED_MEMORY) != 0; }
 - (BOOL)supportsBFloat16 { return (_info.flags & KMTL_FEAT_BFLOAT16) != 0; }
 - (BOOL)kidoSupportsGraphics { return (_info.flags & KMTL_FEAT_GRAPHICS) != 0; }
+- (BOOL)kidoSupportsMetal4
+{
+    if ((_info.flags & KMTL_FEAT_GRAPHICS) == 0)
+        return NO;
+    return (_info.gpu_family_mask & (KMTL_FAM_METAL3 | KMTL_FAM_METAL4)) != 0;
+}
 - (BOOL)kidoSupportsDisplay { return (_info.flags & KMTL_FEAT_DISPLAY) != 0; }
 - (BOOL)kidoSupportsIOSurface { return (_info.flags & KMTL_FEAT_IOSURFACE) != 0; }
 - (BOOL)kidoSupportsInput { return (_info.flags & KMTL_FEAT_INPUT) != 0; }
+
+/* --- Thread-Safe GPU Virtual Address Range Registry (for Metal 4 MTLGPUAddress) --- */
+
+static size_t
+KidoLowerBoundRange(const KidoMTLBufferRangeEntry *entries, size_t count, uint64_t addr)
+{
+    size_t lo = 0;
+    size_t hi = count;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        if (entries[mid].baseAddr < addr)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+static BOOL
+KidoRangeOverlapsLocked(const KidoMTLBufferRangeEntry *entries, size_t count,
+                        uint64_t base, uint64_t end, size_t *outInsertIdx)
+{
+    size_t idx = KidoLowerBoundRange(entries, count, base);
+    if (outInsertIdx)
+        *outInsertIdx = idx;
+    if (idx < count && entries[idx].baseAddr < end)
+        return YES;
+    if (idx > 0 && entries[idx - 1].endAddr > base)
+        return YES;
+    return NO;
+}
+
+- (MTLGPUAddress)kidoRegisterBuffer:(KidoMTLBuffer *)buf
+                          shmOffset:(uint64_t)shmOffset
+                             length:(NSUInteger)length
+                         alignedLen:(uint64_t)alignedLen
+{
+    static const uint64_t kGpuVAAlign = 4096ULL;
+    if (!buf)
+        return 0;
+
+    uint64_t span = alignedLen >= (uint64_t)length ? alignedLen : (uint64_t)length;
+    if (span == 0)
+        span = kGpuVAAlign;
+    if (span > UINT64_MAX - (kGpuVAAlign - 1ULL))
+        return 0;
+    span = (span + (kGpuVAAlign - 1ULL)) & ~(kGpuVAAlign - 1ULL);
+
+    pthread_mutex_lock(&_bufAddrLock);
+    uint64_t base = 0;
+    size_t insertIdx = 0;
+    BOOL chosen = NO;
+
+    if (shmOffset != KMTL_SHM_OFFSET_NONE &&
+        shmOffset <= UINT64_MAX - KMTL_SHM_GPU_BASE) {
+        uint64_t cand = KMTL_SHM_GPU_BASE + shmOffset;
+        if (cand <= UINT64_MAX - span &&
+            !KidoRangeOverlapsLocked(_bufRanges, _bufRangeCount, cand, cand + span, &insertIdx)) {
+            base = cand;
+            chosen = YES;
+        }
+    }
+
+    if (!chosen) {
+        uint64_t cand = _nextGpuVA;
+        if (cand == 0)
+            cand = KMTL_PRIV_GPU_BASE;
+        if (cand > UINT64_MAX - span) {
+            pthread_mutex_unlock(&_bufAddrLock);
+            return 0;
+        }
+        while (KidoRangeOverlapsLocked(_bufRanges, _bufRangeCount, cand, cand + span, &insertIdx)) {
+            if (insertIdx < _bufRangeCount && _bufRanges[insertIdx].endAddr > cand)
+                cand = _bufRanges[insertIdx].endAddr;
+            else if (insertIdx > 0 && _bufRanges[insertIdx - 1].endAddr > cand)
+                cand = _bufRanges[insertIdx - 1].endAddr;
+            else
+                cand += span;
+            if (cand > UINT64_MAX - (kGpuVAAlign - 1ULL)) {
+                pthread_mutex_unlock(&_bufAddrLock);
+                return 0;
+            }
+            cand = (cand + (kGpuVAAlign - 1ULL)) & ~(kGpuVAAlign - 1ULL);
+            if (cand > UINT64_MAX - span) {
+                pthread_mutex_unlock(&_bufAddrLock);
+                return 0;
+            }
+        }
+        base = cand;
+        _nextGpuVA = cand + span;
+    }
+
+    if (_bufRangeCount == _bufRangeCap) {
+        size_t nc = _bufRangeCap ? (_bufRangeCap * 2u) : 64u;
+        if (nc < _bufRangeCap || nc > (SIZE_MAX / sizeof(KidoMTLBufferRangeEntry))) {
+            pthread_mutex_unlock(&_bufAddrLock);
+            return 0;
+        }
+        KidoMTLBufferRangeEntry *nr = (KidoMTLBufferRangeEntry *)realloc(
+            _bufRanges, nc * sizeof(KidoMTLBufferRangeEntry));
+        if (!nr) {
+            pthread_mutex_unlock(&_bufAddrLock);
+            return 0;
+        }
+        _bufRanges = nr;
+        _bufRangeCap = nc;
+    }
+
+    if (insertIdx < _bufRangeCount) {
+        memmove(&_bufRanges[insertIdx + 1], &_bufRanges[insertIdx],
+                (_bufRangeCount - insertIdx) * sizeof(KidoMTLBufferRangeEntry));
+    }
+    _bufRanges[insertIdx].baseAddr = base;
+    _bufRanges[insertIdx].endAddr = base + (uint64_t)length;
+    if (_bufRanges[insertIdx].endAddr <= base)
+        _bufRanges[insertIdx].endAddr = base + span;
+    _bufRanges[insertIdx].handle = [buf kidoHandle];
+    _bufRanges[insertIdx].buffer = buf;
+    _bufRangeCount++;
+    __atomic_add_fetch(&_bufAddrGen, 1ULL, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&_bufAddrLock);
+    return (MTLGPUAddress)base;
+}
+
+- (void)kidoUnregisterBuffer:(KidoMTLBuffer *)buf
+{
+    if (!buf)
+        return;
+    MTLGPUAddress addr = [buf gpuAddress];
+    pthread_mutex_lock(&_bufAddrLock);
+    size_t idx = KidoLowerBoundRange(_bufRanges, _bufRangeCount, (uint64_t)addr);
+    BOOL found = (idx < _bufRangeCount && _bufRanges[idx].buffer == buf);
+    if (!found) {
+        for (size_t i = 0; i < _bufRangeCount; i++) {
+            if (_bufRanges[i].buffer == buf) {
+                idx = i;
+                found = YES;
+                break;
+            }
+        }
+    }
+    if (found) {
+        _bufRangeCount--;
+        if (idx < _bufRangeCount) {
+            memmove(&_bufRanges[idx], &_bufRanges[idx + 1],
+                    (_bufRangeCount - idx) * sizeof(KidoMTLBufferRangeEntry));
+        }
+        __atomic_add_fetch(&_bufAddrGen, 1ULL, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&_bufAddrLock);
+}
+
+- (uint64_t)kidoBufAddrGen
+{
+    return __atomic_load_n(&_bufAddrGen, __ATOMIC_ACQUIRE);
+}
+
+- (BOOL)kidoResolveGPUAddress:(MTLGPUAddress)addr
+                    outHandle:(uint64_t *)outHandle
+                    outOffset:(uint64_t *)outOffset
+                  outBaseAddr:(uint64_t *)outBaseAddr
+                   outEndAddr:(uint64_t *)outEndAddr
+                  outAddrGen:(uint64_t *)outAddrGen
+                 outNoCopyBuf:(KidoMTLBuffer * __autoreleasing *)outNoCopyBuf
+{
+    if (addr == 0)
+        return NO;
+    pthread_mutex_lock(&_bufAddrLock);
+    if (_bufRangeCount == 0) {
+        pthread_mutex_unlock(&_bufAddrLock);
+        return NO;
+    }
+    size_t idx = KidoLowerBoundRange(_bufRanges, _bufRangeCount, (uint64_t)addr);
+    size_t cand = SIZE_MAX;
+    if (idx < _bufRangeCount && _bufRanges[idx].baseAddr == (uint64_t)addr) {
+        cand = idx;
+    } else if (idx > 0) {
+        cand = idx - 1;
+    }
+    if (cand == SIZE_MAX ||
+        (uint64_t)addr < _bufRanges[cand].baseAddr ||
+        (uint64_t)addr >= _bufRanges[cand].endAddr) {
+        pthread_mutex_unlock(&_bufAddrLock);
+        return NO;
+    }
+    uint64_t base = _bufRanges[cand].baseAddr;
+    uint64_t end = _bufRanges[cand].endAddr;
+    uint64_t h = _bufRanges[cand].handle;
+    uint64_t off = (uint64_t)addr - base;
+    uint64_t gen = __atomic_load_n(&_bufAddrGen, __ATOMIC_RELAXED);
+    KidoMTLBuffer *ncBuf = nil;
+    if (outNoCopyBuf && _bufRanges[cand].buffer && [_bufRanges[cand].buffer hasNoCopyPointer])
+        ncBuf = [_bufRanges[cand].buffer retain];
+    pthread_mutex_unlock(&_bufAddrLock);
+
+    if (outHandle)
+        *outHandle = h;
+    if (outOffset)
+        *outOffset = off;
+    if (outBaseAddr)
+        *outBaseAddr = base;
+    if (outEndAddr)
+        *outEndAddr = end;
+    if (outAddrGen)
+        *outAddrGen = gen;
+    if (outNoCopyBuf)
+        *outNoCopyBuf = [ncBuf autorelease];
+    return YES;
+}
+
+- (BOOL)kidoResolveGPUAddress:(MTLGPUAddress)addr
+                    outHandle:(uint64_t *)outHandle
+                    outOffset:(uint64_t *)outOffset
+                 outNoCopyBuf:(KidoMTLBuffer * __autoreleasing *)outNoCopyBuf
+{
+    return [self kidoResolveGPUAddress:addr
+                             outHandle:outHandle
+                             outOffset:outOffset
+                           outBaseAddr:NULL
+                            outEndAddr:NULL
+                           outAddrGen:NULL
+                          outNoCopyBuf:outNoCopyBuf];
+}
 - (BOOL)isLowPower { return NO; }
 - (BOOL)isHeadless { return (_info.flags & KMTL_FEAT_DISPLAY) == 0; }
 - (BOOL)isRemovable { return (_slotFlags & KMTL_SLOT_FLAG_REMOVABLE) != 0; }
@@ -1912,7 +2172,7 @@ KidoMTLArchitectureNameForDeviceInfo(const struct kmtl_device_info *info)
     case MTLGPUFamilyMacCatalyst2:
         return (m & KMTL_FAM_MAC2) != 0;
     case MTLGPUFamilyMetal3:  return (m & KMTL_FAM_METAL3) != 0;
-    case MTLGPUFamilyMetal4:  return (m & KMTL_FAM_METAL4) != 0;
+    case MTLGPUFamilyMetal4:  return [self kidoSupportsMetal4];
     default: return NO;
     }
 }
@@ -1934,8 +2194,13 @@ KidoMTLArchitectureNameForDeviceInfo(const struct kmtl_device_info *info)
 - (BOOL)supportsFunctionPointersFromRender { return (_info.gpu_family_mask & KMTL_FAM_APPLE7) != 0; }
 - (BOOL)supportsDynamicLibraries { return (_info.gpu_family_mask & KMTL_FAM_APPLE6) != 0; }
 - (BOOL)supportsRenderDynamicLibraries { return (_info.gpu_family_mask & KMTL_FAM_APPLE7) != 0; }
-- (BOOL)supportsRaytracing { return (_info.gpu_family_mask & KMTL_FAM_APPLE7) != 0; }
-- (BOOL)supportsRaytracingFromRender { return (_info.gpu_family_mask & KMTL_FAM_APPLE7) != 0; }
+- (BOOL)supportsRaytracing
+{
+    if ((_info.flags & KMTL_FEAT_NATIVE_METALLIB) == 0 || KidoMTLDeviceIsTranslatedBackend(&_info))
+        return NO;
+    return (_info.gpu_family_mask & KMTL_FAM_APPLE7) != 0;
+}
+- (BOOL)supportsRaytracingFromRender { return [self supportsRaytracing]; }
 - (BOOL)supportsShaderBarycentricCoordinates { return (_info.gpu_family_mask & KMTL_FAM_APPLE6) != 0; }
 - (BOOL)areBarycentricCoordsSupported { return [self supportsShaderBarycentricCoordinates]; }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
@@ -2683,6 +2948,113 @@ KidoInspectNoCopyRegion(void *pointer, NSUInteger length, BOOL *outWritable, BOO
     if (error)
         *error = nil;
     return [[KidoMTLResidencySet alloc] initWithDevice:self descriptor:desc];
+}
+
+/* --- Metal 4 Core Factory Methods --- */
+
+- (id<MTL4CommandAllocator>)newCommandAllocatorWithDescriptor:(MTL4CommandAllocatorDescriptor *)descriptor
+                                                        error:(NSError **)error
+{
+    if ([self kidoIsRemoved] || ![self kidoSupportsMetal4]) {
+        if (error)
+            *error = KidoMakeError(MTLDeviceErrorDomain, KMTL_ERR_UNSUPP, NULL, 0,
+                                   @"Metal 4 is not supported on this device");
+        return nil;
+    }
+    if (error)
+        *error = nil;
+    return [[KidoMTL4CommandAllocator alloc] initWithDevice:self descriptor:descriptor];
+}
+
+- (id<MTL4CommandAllocator>)newCommandAllocator
+{
+    return [self newCommandAllocatorWithDescriptor:nil error:NULL];
+}
+
+- (id<MTL4CommandQueue>)newMTL4CommandQueueWithDescriptor:(MTL4CommandQueueDescriptor *)descriptor
+                                                    error:(NSError **)error
+{
+    if ([self kidoIsRemoved] || ![self kidoSupportsMetal4]) {
+        if (error)
+            *error = KidoMakeError(MTL4CommandQueueErrorDomain, MTL4CommandQueueErrorNotPermitted,
+                                   NULL, 0, @"Metal 4 command queues are not supported on this device");
+        return nil;
+    }
+
+    struct kmtl_req_hdr req;
+    struct kmtl_resp_hdr resp;
+    memset(&req, 0, sizeof(req));
+    memset(&resp, 0, sizeof(resp));
+    req.opcode = KMTL_OP_CREATE_QUEUE;
+    req.arg0   = (uint64_t)KMTL_DEF_MAX_CBS;
+
+    kern_return_t kr = [self rpc:&req inBuf:NULL inLen:0 resp:&resp outBuf:NULL outCap:0];
+    if (kr != KERN_SUCCESS || resp.status != KMTL_OK || resp.handle == 0) {
+        if (error)
+            *error = KidoMakeError(MTL4CommandQueueErrorDomain, MTL4CommandQueueErrorInternal,
+                                   NULL, 0, @"failed to create Metal 4 command queue");
+        return nil;
+    }
+
+    uint32_t compSlot = (uint32_t)resp.arg0;
+    uint32_t compGen  = (uint32_t)resp.arg1;
+    id<MTL4CommandQueue> q = [[KidoMTL4CommandQueue alloc] initWithDevice:self
+                                                                   handle:resp.handle
+                                                           completionSlot:compSlot
+                                                               generation:compGen
+                                                               descriptor:descriptor];
+    if (!q) {
+        struct kmtl_req_hdr dreq;
+        struct kmtl_resp_hdr dresp;
+        memset(&dreq, 0, sizeof(dreq));
+        memset(&dresp, 0, sizeof(dresp));
+        dreq.opcode = KMTL_OP_DESTROY_QUEUE;
+        dreq.handle = resp.handle;
+        [self rpc:&dreq inBuf:NULL inLen:0 resp:&dresp outBuf:NULL outCap:0];
+        if (error)
+            *error = KidoMakeError(MTL4CommandQueueErrorDomain, MTL4CommandQueueErrorOutOfMemory,
+                                   NULL, 0, @"failed to allocate Metal 4 command queue");
+        return nil;
+    }
+    if (error)
+        *error = nil;
+    return q;
+}
+
+- (id<MTL4CommandQueue>)newMTL4CommandQueue
+{
+    return [self newMTL4CommandQueueWithDescriptor:nil error:NULL];
+}
+
+- (id<MTL4CommandBuffer>)newCommandBuffer
+{
+    if ([self kidoIsRemoved] || ![self kidoSupportsMetal4])
+        return nil;
+    return [[KidoMTL4CommandBuffer alloc] initWithDevice:self];
+}
+
+- (id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(MTL4ArgumentTableDescriptor *)descriptor
+                                                  error:(NSError **)error
+{
+    if ([self kidoIsRemoved] || ![self kidoSupportsMetal4]) {
+        if (error)
+            *error = KidoMakeError(MTLDeviceErrorDomain, KMTL_ERR_UNSUPP, NULL, 0,
+                                   @"Metal 4 argument tables are not supported on this device");
+        return nil;
+    }
+    return [[KidoMTL4ArgumentTable alloc] initWithDevice:self descriptor:descriptor error:error];
+}
+
+- (id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor
+                                        error:(NSError **)error
+{
+    if ([self kidoIsRemoved] || ![self kidoSupportsMetal4]) {
+        if (error)
+            *error = KidoMakeError(MTLDeviceErrorDomain, KMTL_ERR_UNSUPP, NULL, 0,
+                                   @"Metal 4 compiler is not supported on this device");
+        return nil;
+    }
+    return [[KidoMTL4Compiler alloc] initWithDevice:self descriptor:descriptor error:error];
 }
 
 /* --- Display Surface SPI (for QuartzCore.framework CAMetalLayer) --- */
