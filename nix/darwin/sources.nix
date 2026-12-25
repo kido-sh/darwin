@@ -95,9 +95,9 @@ let
       (headersIn ../../darwin/src/Libraries/libsandbox)
     ];
   };
-  # sw_vers is built standalone via swVersArm64Build (nix/darwin/apple/sw_vers.nix),
-  # so exclude src/Userspace/sw_vers from userlandSource to avoid rebuilding all
-  # userland utilities when sw_vers.c changes.
+  # sw_vers and metal-info are built standalone via swVersArm64Build and
+  # metalInfoArm64Build, so exclude their directories from userlandSource to
+  # avoid rebuilding all userland utilities when they change.
   userlandSource = pkgs.lib.cleanSourceWith {
     src = stripOsfmkImpl (sourceWith "kido-userland-source" [
       # pkill uses os_assert from libc's private os/assumes.h, which includes _simple.h
@@ -123,7 +123,10 @@ let
     ]);
     filter = path: _type:
       let rel = pkgs.lib.removePrefix "${toString ../../darwin}/" (toString path);
-      in rel != "src/Userspace/sw_vers" && !(pkgs.lib.hasPrefix "src/Userspace/sw_vers/" rel);
+      in rel != "src/Userspace/sw_vers"
+         && !(pkgs.lib.hasPrefix "src/Userspace/sw_vers/" rel)
+         && rel != "src/Userspace/metal_info"
+         && !(pkgs.lib.hasPrefix "src/Userspace/metal_info/" rel);
   };
   coreFoundationSource = sourceWith "kido-corefoundation-source" [
     "src/Frameworks/CoreFoundation"
@@ -292,6 +295,9 @@ let
   swVersSource = sourceWith "kido-sw-vers-source" [
     "src/Userspace/sw_vers"
   ];
+  metalInfoSource = sourceWith "kido-metal-info-source" [
+    "src/Userspace/metal_info"
+  ];
 
 in {
   inherit
@@ -310,6 +316,7 @@ in {
     libSystemSource
     libcompressionSource
     libcxxDylibSource
+    metalInfoSource
     metalSource
     minatoSource
     mioSource

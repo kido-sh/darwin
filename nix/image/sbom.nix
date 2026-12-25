@@ -27,6 +27,7 @@
 , llvmVersion
 , xcselect
 , swVers
+, metalInfo
 , pinned
 , agent
 , kl
@@ -535,6 +536,15 @@ let
       downloadLocation = "https://github.com/kido-sh/darwin";
       supplier = "Organization: The kido authors";
       where = "/usr/bin/sw_vers";
+    }
+    {
+      name = "metal-info";
+      version = metalInfo.version;
+      spdx = "Apache-2.0";
+      purpose = "APPLICATION";
+      downloadLocation = "https://github.com/kido-sh/darwin";
+      supplier = "Organization: The kido authors";
+      where = "/usr/bin/metal-info";
     }
     {
       name = "llvm-libcxx";

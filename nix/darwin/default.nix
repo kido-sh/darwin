@@ -34,6 +34,7 @@ let
     kextsOnlySource
     libSystemSource
     libcxxDylibSource
+    metalInfoSource
     metalSource
     minatoSource
     mioSource
@@ -397,6 +398,14 @@ let
     src = swVersSource;
     arch = "arm64";
   };
+  metalInfoArm64Build = mkArm64Build ./apple/metal_info.nix {
+    src = metalInfoSource;
+    arch = "arm64";
+    libobjc = libobjcArm64Build;
+    corefoundation = coreFoundationArm64Build;
+    foundation = foundationArm64Build;
+    metal = metalArm64Build;
+  };
   securityArm64Build = mkArm64Build ./apple/security.nix {
     pname = "kido-security-arm64";
     inherit mkPureDarwinBuild;
@@ -719,6 +728,7 @@ in
     liblzmaDylibArm64eBuild
     libutilArm64eBuild
     metalArm64Build
+    metalInfoArm64Build
     minatoArm64Build
     mioArm64Build
     ncursesDylibArm64Build

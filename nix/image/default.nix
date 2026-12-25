@@ -32,6 +32,7 @@ let
     liblzmaDylibArm64eBuild
     libutilArm64eBuild
     metalArm64Build
+    metalInfoArm64Build
     minatoArm64Build
     mioArm64Build
     ncursesDylibArm64Build
@@ -79,6 +80,7 @@ let
     libressl = libresslArm64eBuild;
     xcselect = xcselectArm64eBuild;
     swVers = swVersArm64Build;
+    metalInfo = metalInfoArm64Build;
     gnuEfiVersion = loaderPkgs.gnu-efi.version;
     llvmVersion = pkgs.llvmPackages_21.llvm.version;
   };
@@ -163,7 +165,7 @@ EOF
     zshArm64Build iconvArm64eBuild toyboxArm64Build libobjcTrampolinesArm64Build
     securityArm64Build systemConfigurationNoConfigdArm64 coreServicesArm64Build compatStubsArm64eBuild metalArm64Build quartzCoreArm64Build uniformTypeIdentifiersArm64Build
     libzDylibArm64Build libbz2DylibArm64eBuild liblzmaDylibArm64eBuild libutilArm64eBuild
-    xcselectArm64eBuild swVersArm64Build
+    xcselectArm64eBuild swVersArm64Build metalInfoArm64Build
     ncursesDylibArm64Build libeditArm64Build curlArm64Build
     nghttp2Arm64eBuild expatArm64eBuild sqliteDylibArm64eBuild
     certificatesBundleBuild containerLaunchdSettings klConfig

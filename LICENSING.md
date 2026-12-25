@@ -114,6 +114,7 @@ the release a directory came from and the other licenses its files carry.
 | `darwin/src/Userspace/gpt/**` | `BSD-2-Clause` | NetBSD's gpt. Also `BSD-3-Clause`, `BSD-4-Clause` |
 | `darwin/src/Userspace/{doubleagentd,ext4tool,ext4util,mdnsd,netsetup,kido-dmesg-save,sh}/**` | `BSD-2-Clause` | PureDarwin. Also `MPL-2.0 OR BSD-2-Clause` |
 | `darwin/src/Userspace/sw_vers/**` | `Apache-2.0` | kido's clean-room /usr/bin/sw_vers implementation |
+| `darwin/src/Userspace/metal_info/**` | `Apache-2.0` | kido's clean-room /usr/bin/metal-info implementation |
 | `darwin/tools/cctools/**` | `APSL-2.0` | Build only. cctools-port's cctools-949.0.1 and ld64-609 as changed by PureDarwin. Also `APSL-1.1`, `GPL-1.0-or-later` and `GPL-2.0-or-later` (the as assembler, include/coff, include/opcode, otool/arm_disasm.c), `BSD-2-Clause-FreeBSD`, `BSD-3-Clause`, `BSD-4-Clause-UC`, `CMU-Mach`, `CDDL-1.0`, `HPND`, `ISC`, `MIT`, `NCSA`, `Zlib`, `LicenseRef-Public-Domain` |
 | `darwin/tools/dtrace_ctf/**` | `CDDL-1.0` | Build only. dtrace-370.40.1's CTF tools. Also `LGPL-2.1-only` (libdwarf), `APSL-1.1`, `Apache-2.0 WITH LLVM-exception`, `NCSA` |
 | `darwin/tools/mig/**` | `APSL-2.0` | Build only. bootstrap_cmds-138's mig. Also `APSL-1.0`, `CMU-Mach` |
