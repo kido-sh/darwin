@@ -389,9 +389,11 @@ else
   mkdir -p "$TMPDIR/tbd"
   link_args=()
   prev_is_o=0
+  out_path=""
   for a in "\$@"; do
     if [ "\$prev_is_o" = 1 ]; then
       prev_is_o=0
+      out_path="\$a"
       link_args+=("\$a")
       continue
     fi
@@ -445,6 +447,13 @@ os.replace(tmp, tbd_path)
     esac
     link_args+=("\$a")
   done
+  case "\$out_path" in
+    */libswift_Concurrency.dylib)
+      if [ -f "$TMPDIR/kido_swift64_concurrency_shim.o" ]; then
+        link_args+=("$TMPDIR/kido_swift64_concurrency_shim.o")
+      fi
+      ;;
+  esac
   exec "\$BIN" \
     -target ${arch}-apple-macosx14.0 \
     ${clangCpuFlags} \
@@ -469,6 +478,19 @@ EOF
     chmod +x "$TMPDIR/bin/cc-driver"
     ln -sf cc-driver "$TMPDIR/bin/clang"
     ln -sf cc-driver "$TMPDIR/bin/clang++"
+
+    # Compile the clean-room Swift 6.4 (SE-0504) cancellation shield runtime
+    # shim when upstream Swift sources predate swift_task_cancellationShieldPush.
+    if ! grep -rq "swift_task_cancellationShieldPush" "$TMPDIR/src/swift/stdlib/public/Concurrency"; then
+      mkdir -p "$TMPDIR/src/kido-swift64-shim"
+      cp "${./swift-runtime/kido_swift64_concurrency_shim.h}" \
+         "${./swift-runtime/kido_swift64_concurrency_shim.c}" \
+         "$TMPDIR/src/kido-swift64-shim/"
+      "$TMPDIR/bin/clang" -Os -fPIC -Wall -Wextra -Werror \
+        -I"$TMPDIR/src/kido-swift64-shim" \
+        -c "$TMPDIR/src/kido-swift64-shim/kido_swift64_concurrency_shim.c" \
+        -o "$TMPDIR/kido_swift64_concurrency_shim.o"
+    fi
 
     for tool in swift swiftc swift-frontend swift-autolink-extract swift-api-digester swift-symbolgraph-extract; do
       cat > "$TMPDIR/swift-tools/$tool" <<EOF
@@ -591,13 +613,29 @@ EOF
       _\$sSSMn; do
       grep -Fxq "$sym" core.syms || { echo "missing expected libswiftCore symbol $sym" >&2; exit 1; }
     done
+    # Verify Swift 6.2+/6.4 Span family exports when built from Swift 6.2+ sources.
+    if [ -d "$TMPDIR/src/swift/stdlib/public/core/Span" ]; then
+      for sym in \
+        '_\$ss4SpanVMa' \
+        '_\$ss7RawSpanVMa' \
+        '_\$ss11MutableSpanVMa' \
+        '_\$ss14MutableRawSpanVMa' \
+        '_\$ss10OutputSpanVMa' \
+        '_\$ss13OutputRawSpanVMa'; do
+        grep -Fxq "$sym" core.syms || { echo "missing expected Span symbol $sym" >&2; exit 1; }
+      done
+    fi
 
     "${t}-nm" -gUj "$archLib/libswift_Concurrency.dylib" > conc.syms
     for sym in \
       _swift_task_create \
       _swift_task_switch \
       _swift_job_run \
-      _swift_task_asyncMainDrainQueue; do
+      _swift_task_asyncMainDrainQueue \
+      _swift_task_cancellationShieldPush \
+      _swift_task_cancellationShieldPop \
+      _swift_task_hasActiveCancellationShield \
+      _swift_task_isCancelledWithFlags; do
       grep -Fxq "$sym" conc.syms || { echo "missing expected libswift_Concurrency symbol $sym" >&2; exit 1; }
     done
 
@@ -639,6 +677,10 @@ KidoDarwin packaging changes applied to Swift ${swiftVersion} standard library:
   thunks instead of calling weak Swift 6 runtime symbols.
 - Read the saved return address from the frame record in Exclusivity.cpp on
   non-arm64e AArch64 so portable arm64 binaries remain strictly ARMv8.0-A.
+- Linked clean-room Swift 6.4 (SE-0504) task cancellation shield runtime
+  exports (_swift_task_cancellationShieldPush, _swift_task_cancellationShieldPop,
+  _swift_task_hasActiveCancellationShield, _swift_task_isCancelledWithFlags)
+  into libswift_Concurrency.dylib when upstream sources predate Swift 6.4.
 EOF
     chmod 644 "$out/usr/share/doc/kl/swift-runtime/CHANGES"
 
