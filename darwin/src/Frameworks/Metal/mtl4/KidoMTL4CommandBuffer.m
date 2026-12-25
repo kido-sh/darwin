@@ -296,6 +296,9 @@ KidoMTL4SinkMarkEncoderEnded(void *ctx, id encoder)
         [self useResidencySet:residencySets[i]];
 }
 
+- (void)insertSplit {}
+- (void)addProtectedContentBarrier {}
+- (void)flushCompressionMetadata {}
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
 

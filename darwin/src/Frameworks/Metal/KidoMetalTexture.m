@@ -28,7 +28,7 @@ KidoMipCountForDims(NSUInteger w, NSUInteger h, NSUInteger d)
     return levels;
 }
 
-static void
+void
 KidoPixelFormatBlockInfo(MTLPixelFormat fmt, uint32_t *outBW, uint32_t *outBH, uint32_t *outBBytes)
 {
     *outBW = 1;
@@ -74,6 +74,7 @@ KidoPixelFormatBlockInfo(MTLPixelFormat fmt, uint32_t *outBW, uint32_t *outBH, u
     case MTLPixelFormatRGB10A2Unorm:
     case MTLPixelFormatRGB10A2Uint:
     case MTLPixelFormatRG11B10Float:
+    case MTLPixelFormatRGB9E5Float:
     case MTLPixelFormatBGR10A2Unorm:
     case MTLPixelFormatDepth32Float:
     case MTLPixelFormatDepth24Unorm_Stencil8:
@@ -99,10 +100,20 @@ KidoPixelFormatBlockInfo(MTLPixelFormat fmt, uint32_t *outBW, uint32_t *outBH, u
         return;
     case MTLPixelFormatBC1_RGBA:
     case MTLPixelFormatBC1_RGBA_sRGB:
+    case MTLPixelFormatBC4_RUnorm:
+    case MTLPixelFormatBC4_RSnorm:
         *outBW = 4;
         *outBH = 4;
         *outBBytes = 8;
         return;
+    case MTLPixelFormatBC2_RGBA:
+    case MTLPixelFormatBC2_RGBA_sRGB:
+    case MTLPixelFormatBC3_RGBA:
+    case MTLPixelFormatBC3_RGBA_sRGB:
+    case MTLPixelFormatBC5_RGUnorm:
+    case MTLPixelFormatBC5_RGSnorm:
+    case MTLPixelFormatBC6H_RGBFloat:
+    case MTLPixelFormatBC6H_RGBUfloat:
     case MTLPixelFormatBC7_RGBAUnorm:
     case MTLPixelFormatBC7_RGBAUnorm_sRGB:
     case MTLPixelFormatEAC_RGBA8:
@@ -125,6 +136,233 @@ KidoPixelFormatBlockInfo(MTLPixelFormat fmt, uint32_t *outBW, uint32_t *outBH, u
         *outBBytes = 4;
         return;
     }
+}
+
+BOOL
+KidoPixelFormatIsBC(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatBC1_RGBA:
+    case MTLPixelFormatBC1_RGBA_sRGB:
+    case MTLPixelFormatBC2_RGBA:
+    case MTLPixelFormatBC2_RGBA_sRGB:
+    case MTLPixelFormatBC3_RGBA:
+    case MTLPixelFormatBC3_RGBA_sRGB:
+    case MTLPixelFormatBC4_RUnorm:
+    case MTLPixelFormatBC4_RSnorm:
+    case MTLPixelFormatBC5_RGUnorm:
+    case MTLPixelFormatBC5_RGSnorm:
+    case MTLPixelFormatBC6H_RGBFloat:
+    case MTLPixelFormatBC6H_RGBUfloat:
+    case MTLPixelFormatBC7_RGBAUnorm:
+    case MTLPixelFormatBC7_RGBAUnorm_sRGB:
+        return YES;
+    default:
+        return NO;
+    }
+}
+
+MTLPixelFormat
+KidoBlitEffectivePixelFormat(MTLPixelFormat fmt, MTLBlitOption options)
+{
+    if (options & MTLBlitOptionStencilFromDepthStencil)
+        return MTLPixelFormatStencil8;
+    if ((options & MTLBlitOptionDepthFromDepthStencil) && fmt == MTLPixelFormatDepth32Float_Stencil8)
+        return MTLPixelFormatDepth32Float;
+    return fmt;
+}
+
+BOOL
+KidoValidateTextureRegion(KidoMTLTexture *tex, MTLRegion region, NSUInteger level, NSUInteger slice)
+{
+    if (!tex || region.size.width == 0 || region.size.height == 0 || region.size.depth == 0)
+        return NO;
+    NSUInteger mipCount = [tex mipmapLevelCount];
+    if (mipCount == 0 || level >= mipCount || level >= 64)
+        return NO;
+    NSUInteger totalSlices = [tex arrayLength];
+    if (totalSlices == 0)
+        totalSlices = 1;
+    MTLTextureType tt = [tex textureType];
+    if (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray) {
+        if (totalSlices > NSUIntegerMax / KMTL_CUBE_FACES)
+            return NO;
+        totalSlices *= KMTL_CUBE_FACES;
+    }
+    if (slice >= totalSlices)
+        return NO;
+
+    NSUInteger mipW = [tex width] >> level;
+    NSUInteger mipH = [tex height] >> level;
+    NSUInteger mipD = [tex depth] >> level;
+    if (mipW == 0) mipW = 1;
+    if (mipH == 0) mipH = 1;
+    if (mipD == 0) mipD = 1;
+
+    if (region.origin.x > mipW || region.size.width > mipW - region.origin.x ||
+        region.origin.y > mipH || region.size.height > mipH - region.origin.y ||
+        region.origin.z > mipD || region.size.depth > mipD - region.origin.z)
+        return NO;
+
+    if (region.origin.x > UINT32_MAX || region.origin.y > UINT32_MAX || region.origin.z > UINT32_MAX ||
+        region.size.width > UINT32_MAX || region.size.height > UINT32_MAX || region.size.depth > UINT32_MAX ||
+        level > UINT32_MAX || slice > UINT32_MAX)
+        return NO;
+
+    uint32_t bw = 1, bh = 1, bbytes = 4;
+    KidoPixelFormatBlockInfo([tex pixelFormat], &bw, &bh, &bbytes);
+    if (bw > 1 || bh > 1) {
+        if ((region.origin.x % bw) != 0 || (region.origin.y % bh) != 0)
+            return NO;
+        if ((region.size.width % bw) != 0 && (region.origin.x + region.size.width) != mipW)
+            return NO;
+        if ((region.size.height % bh) != 0 && (region.origin.y + region.size.height) != mipH)
+            return NO;
+    }
+    return YES;
+}
+
+BOOL
+KidoRegionTransferBytesChecked(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteger d,
+                               NSUInteger bytesPerRow, NSUInteger bytesPerImage, size_t *outBytes)
+{
+    if (outBytes)
+        *outBytes = 0;
+    if (w == 0 || h == 0 || d == 0)
+        return NO;
+
+    uint32_t bw = 1, bh = 1, bbytes = 4;
+    KidoPixelFormatBlockInfo(fmt, &bw, &bh, &bbytes);
+
+    uint64_t blocksW = (((uint64_t)w - 1ULL) / (uint64_t)bw) + 1ULL;
+    uint64_t blocksH = (((uint64_t)h - 1ULL) / (uint64_t)bh) + 1ULL;
+    if (blocksW > UINT64_MAX / (uint64_t)bbytes)
+        return NO;
+    uint64_t rowMin = blocksW * (uint64_t)bbytes;
+
+    uint64_t effBpr = 0;
+    if (bytesPerRow == 0) {
+        effBpr = rowMin;
+    } else {
+        if ((uint64_t)bytesPerRow < rowMin)
+            return NO;
+        effBpr = (uint64_t)bytesPerRow;
+    }
+
+    uint64_t imgBytes = rowMin;
+    if (blocksH > 1ULL) {
+        if ((blocksH - 1ULL) > UINT64_MAX / effBpr)
+            return NO;
+        uint64_t prevRows = (blocksH - 1ULL) * effBpr;
+        if (prevRows > UINT64_MAX - rowMin)
+            return NO;
+        imgBytes = prevRows + rowMin;
+    }
+
+    uint64_t total = imgBytes;
+    if (d > 1) {
+        uint64_t effBpi = 0;
+        if (bytesPerImage == 0) {
+            if (blocksH > UINT64_MAX / effBpr)
+                return NO;
+            effBpi = blocksH * effBpr;
+        } else {
+            if ((uint64_t)bytesPerImage < imgBytes)
+                return NO;
+            effBpi = (uint64_t)bytesPerImage;
+        }
+        if (((uint64_t)d - 1ULL) > UINT64_MAX / effBpi)
+            return NO;
+        uint64_t prevSlices = ((uint64_t)d - 1ULL) * effBpi;
+        if (prevSlices > UINT64_MAX - imgBytes)
+            return NO;
+        total = prevSlices + imgBytes;
+    }
+
+    if (total > (uint64_t)SIZE_MAX)
+        return NO;
+    if (outBytes)
+        *outBytes = (size_t)total;
+    return YES;
+}
+
+BOOL
+KidoTextureSizeAndAlignForDescriptor(MTLTextureDescriptor *desc, NSUInteger minAlign,
+                                     MTLSizeAndAlign *outSizeAndAlign)
+{
+    if (outSizeAndAlign) {
+        outSizeAndAlign->size = 0;
+        outSizeAndAlign->align = 0;
+    }
+    if (!desc || desc.pixelFormat == MTLPixelFormatInvalid ||
+        desc.width == 0 || desc.height == 0 || desc.depth == 0)
+        return NO;
+
+    NSUInteger mips = desc.mipmapLevelCount > 0 ? desc.mipmapLevelCount : 1;
+    NSUInteger samples = desc.sampleCount > 0 ? desc.sampleCount : 1;
+    NSUInteger arrLen = desc.arrayLength > 0 ? desc.arrayLength : 1;
+    NSUInteger maxMips = KidoMipCountForDims(desc.width, desc.height, desc.depth);
+    if (mips > maxMips)
+        return NO;
+
+    uint64_t slices = (uint64_t)arrLen;
+    if (desc.textureType == MTLTextureTypeCube || desc.textureType == MTLTextureTypeCubeArray) {
+        if (slices > UINT64_MAX / (uint64_t)KMTL_CUBE_FACES)
+            return NO;
+        slices *= (uint64_t)KMTL_CUBE_FACES;
+    }
+
+    uint32_t bw = 1, bh = 1, bbytes = 4;
+    KidoPixelFormatBlockInfo(desc.pixelFormat, &bw, &bh, &bbytes);
+
+    uint64_t mw = (uint64_t)desc.width;
+    uint64_t mh = (uint64_t)desc.height;
+    uint64_t md = (uint64_t)desc.depth;
+    uint64_t sliceBytes = 0;
+
+    for (NSUInteger l = 0; l < mips; l++) {
+        uint64_t blocksW = ((mw - 1ULL) / (uint64_t)bw) + 1ULL;
+        uint64_t blocksH = ((mh - 1ULL) / (uint64_t)bh) + 1ULL;
+        if (blocksW > UINT64_MAX / (uint64_t)bbytes)
+            return NO;
+        uint64_t rowBytes = blocksW * (uint64_t)bbytes;
+        if (blocksH > UINT64_MAX / rowBytes)
+            return NO;
+        uint64_t planeBytes = blocksH * rowBytes;
+        if (md > UINT64_MAX / planeBytes)
+            return NO;
+        uint64_t levelBytes = md * planeBytes;
+        if ((uint64_t)samples > UINT64_MAX / levelBytes)
+            return NO;
+        levelBytes *= (uint64_t)samples;
+        if (levelBytes > UINT64_MAX - sliceBytes)
+            return NO;
+        sliceBytes += levelBytes;
+
+        if (mw > 1ULL) mw >>= 1;
+        if (mh > 1ULL) mh >>= 1;
+        if (md > 1ULL) md >>= 1;
+    }
+
+    if (slices > UINT64_MAX / sliceBytes)
+        return NO;
+    uint64_t total = slices * sliceBytes;
+
+    uint64_t align = (minAlign >= 256u) ? (uint64_t)minAlign : 256ULL;
+    /* Ensure align is a power of two. */
+    if ((align & (align - 1ULL)) != 0)
+        align = 256ULL;
+    if (total > (uint64_t)NSUIntegerMax - (align - 1ULL))
+        return NO;
+    uint64_t alignedSize = (total + (align - 1ULL)) & ~(align - 1ULL);
+    if (alignedSize == 0)
+        alignedSize = align;
+
+    if (outSizeAndAlign) {
+        outSizeAndAlign->size = (NSUInteger)alignedSize;
+        outSizeAndAlign->align = (NSUInteger)align;
+    }
+    return YES;
 }
 
 /* --- MTLTextureDescriptor --- */
@@ -580,6 +818,7 @@ KidoPixelFormatBlockInfo(MTLPixelFormat fmt, uint32_t *outBW, uint32_t *outBH, u
 - (MTLResourceID)gpuResourceID { MTLResourceID r = { _handle }; return r; }
 - (id)heap { return nil; }
 - (NSUInteger)heapOffset { return 0; }
+- (void)flushCompressionMetadata {}
 
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)label
@@ -590,25 +829,6 @@ KidoPixelFormatBlockInfo(MTLPixelFormat fmt, uint32_t *outBW, uint32_t *outBH, u
     }
 }
 
-static size_t
-KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteger d,
-                        NSUInteger bytesPerRow, NSUInteger bytesPerImage)
-{
-    uint32_t bw = 1, bh = 1, bbytes = 4;
-    KidoPixelFormatBlockInfo(fmt, &bw, &bh, &bbytes);
-    uint64_t blocksW = ((uint64_t)w + bw - 1ULL) / bw;
-    uint64_t blocksH = ((uint64_t)h + bh - 1ULL) / bh;
-    uint64_t rowMin = blocksW * (uint64_t)bbytes;
-    uint64_t effBpr = bytesPerRow > 0 ? (uint64_t)bytesPerRow : rowMin;
-    uint64_t imgBytes = (blocksH > 1) ? ((blocksH - 1ULL) * effBpr + rowMin) : rowMin;
-    if (d > 1) {
-        uint64_t effBpi = bytesPerImage > 0 ? (uint64_t)bytesPerImage : (blocksH * effBpr);
-        uint64_t total = ((uint64_t)d - 1ULL) * effBpi + imgBytes;
-        return (size_t)total;
-    }
-    return (size_t)imgBytes;
-}
-
 - (void)replaceRegion:(MTLRegion)region
           mipmapLevel:(NSUInteger)level
                 slice:(NSUInteger)slice
@@ -616,31 +836,68 @@ KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteg
           bytesPerRow:(NSUInteger)bytesPerRow
         bytesPerImage:(NSUInteger)bytesPerImage
 {
-    if (!pixelBytes || region.size.width == 0 || region.size.height == 0 || region.size.depth == 0)
+    if (!pixelBytes || !KidoValidateTextureRegion(self, region, level, slice))
         return;
     MTLStorageMode mode = [self storageMode];
     if (mode == MTLStorageModePrivate || mode == MTLStorageModeMemoryless)
         return;
 
-    size_t dataLen = KidoRegionTransferBytes(_pixelFormat, region.size.width, region.size.height,
-                                             region.size.depth, bytesPerRow, bytesPerImage);
-    size_t maxChunk = KMTL_MAX_IN_PAYLOAD - sizeof(struct kmtl_tex_region_req);
-    if (dataLen == 0)
+    size_t dataLen = 0;
+    if (!KidoRegionTransferBytesChecked(_pixelFormat, region.size.width, region.size.height,
+                                        region.size.depth, bytesPerRow, bytesPerImage, &dataLen) ||
+        dataLen == 0)
         return;
 
-    /* Chunk across depth slices or rows if transfer exceeds max RPC payload. */
-    if (dataLen > maxChunk && region.size.depth > 1 && bytesPerImage > 0) {
-        const uint8_t *p = (const uint8_t *)pixelBytes;
-        for (NSUInteger z = 0; z < region.size.depth; z++) {
-            MTLRegion sub = { { region.origin.x, region.origin.y, region.origin.z + z },
-                              { region.size.width, region.size.height, 1 } };
-            [self replaceRegion:sub mipmapLevel:level slice:slice
-                      withBytes:(p + z * bytesPerImage) bytesPerRow:bytesPerRow bytesPerImage:0];
+    size_t maxChunk = KMTL_MAX_IN_PAYLOAD - sizeof(struct kmtl_tex_region_req);
+
+    /* Chunk across depth slices or block rows if transfer exceeds max RPC payload. */
+    if (dataLen > maxChunk) {
+        if (region.size.depth > 1) {
+            uint32_t bw = 1, bh = 1, bbytes = 4;
+            KidoPixelFormatBlockInfo(_pixelFormat, &bw, &bh, &bbytes);
+            uint64_t blocksW = (((uint64_t)region.size.width - 1ULL) / (uint64_t)bw) + 1ULL;
+            uint64_t blocksH = (((uint64_t)region.size.height - 1ULL) / (uint64_t)bh) + 1ULL;
+            NSUInteger effBpr = bytesPerRow > 0 ? bytesPerRow : (NSUInteger)(blocksW * (uint64_t)bbytes);
+            NSUInteger effBpi = bytesPerImage > 0 ? bytesPerImage : (NSUInteger)(blocksH * (uint64_t)effBpr);
+            if (effBpi == 0)
+                return;
+            const uint8_t *p = (const uint8_t *)pixelBytes;
+            for (NSUInteger z = 0; z < region.size.depth; z++) {
+                MTLRegion sub = { { region.origin.x, region.origin.y, region.origin.z + z },
+                                  { region.size.width, region.size.height, 1 } };
+                [self replaceRegion:sub mipmapLevel:level slice:slice
+                          withBytes:(p + z * effBpi) bytesPerRow:bytesPerRow bytesPerImage:0];
+            }
+            return;
+        }
+        uint32_t bw = 1, bh = 1, bbytes = 4;
+        KidoPixelFormatBlockInfo(_pixelFormat, &bw, &bh, &bbytes);
+        uint64_t blocksW = (((uint64_t)region.size.width - 1ULL) / (uint64_t)bw) + 1ULL;
+        NSUInteger effBpr = bytesPerRow > 0 ? bytesPerRow : (NSUInteger)(blocksW * (uint64_t)bbytes);
+        if (region.size.height > bh && effBpr > 0 && effBpr <= maxChunk) {
+            NSUInteger maxBlockRows = maxChunk / effBpr;
+            if (maxBlockRows == 0)
+                return;
+            NSUInteger stepRows = (maxBlockRows > NSUIntegerMax / (NSUInteger)bh)
+                                      ? region.size.height
+                                      : (maxBlockRows * (NSUInteger)bh);
+            const uint8_t *src = (const uint8_t *)pixelBytes;
+            NSUInteger yDone = 0;
+            while (yDone < region.size.height) {
+                NSUInteger rows = region.size.height - yDone;
+                if (rows > stepRows)
+                    rows = stepRows;
+                MTLRegion sub = { { region.origin.x, region.origin.y + yDone, region.origin.z },
+                                  { region.size.width, rows, region.size.depth } };
+                NSUInteger srcOff = (yDone / (NSUInteger)bh) * effBpr;
+                [self replaceRegion:sub mipmapLevel:level slice:slice
+                          withBytes:(src + srcOff) bytesPerRow:effBpr bytesPerImage:0];
+                yDone += rows;
+            }
+            return;
         }
         return;
     }
-    if (dataLen > maxChunk)
-        return;
 
     size_t totalLen = sizeof(struct kmtl_tex_region_req) + dataLen;
     uint8_t *payload = (uint8_t *)malloc(totalLen);
@@ -690,36 +947,49 @@ KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteg
      mipmapLevel:(NSUInteger)level
            slice:(NSUInteger)slice
 {
-    if (!pixelBytes || region.size.width == 0 || region.size.height == 0 || region.size.depth == 0)
+    if (!pixelBytes || !KidoValidateTextureRegion(self, region, level, slice))
         return;
     MTLStorageMode mode = [self storageMode];
     if (mode == MTLStorageModePrivate || mode == MTLStorageModeMemoryless)
         return;
 
-    size_t dataLen = KidoRegionTransferBytes(_pixelFormat, region.size.width, region.size.height,
-                                             region.size.depth, bytesPerRow, bytesPerImage);
-    if (dataLen == 0)
+    size_t dataLen = 0;
+    if (!KidoRegionTransferBytesChecked(_pixelFormat, region.size.width, region.size.height,
+                                        region.size.depth, bytesPerRow, bytesPerImage, &dataLen) ||
+        dataLen == 0)
         return;
 
     /* Automatically chunk reads > KMTL_MAX_OUT_PAYLOAD (8 MiB) so 4K/8K textures succeed cleanly. */
     if (dataLen > KMTL_MAX_OUT_PAYLOAD) {
-        if (region.size.depth > 1 && bytesPerImage > 0) {
+        if (region.size.depth > 1) {
+            uint32_t bw = 1, bh = 1, bbytes = 4;
+            KidoPixelFormatBlockInfo(_pixelFormat, &bw, &bh, &bbytes);
+            uint64_t blocksW = (((uint64_t)region.size.width - 1ULL) / (uint64_t)bw) + 1ULL;
+            uint64_t blocksH = (((uint64_t)region.size.height - 1ULL) / (uint64_t)bh) + 1ULL;
+            NSUInteger effBpr = bytesPerRow > 0 ? bytesPerRow : (NSUInteger)(blocksW * (uint64_t)bbytes);
+            NSUInteger effBpi = bytesPerImage > 0 ? bytesPerImage : (NSUInteger)(blocksH * (uint64_t)effBpr);
+            if (effBpi == 0)
+                return;
             uint8_t *dst = (uint8_t *)pixelBytes;
             for (NSUInteger z = 0; z < region.size.depth; z++) {
                 MTLRegion sub = { { region.origin.x, region.origin.y, region.origin.z + z },
                                   { region.size.width, region.size.height, 1 } };
-                [self getBytes:(dst + z * bytesPerImage) bytesPerRow:bytesPerRow bytesPerImage:0
+                [self getBytes:(dst + z * effBpi) bytesPerRow:bytesPerRow bytesPerImage:0
                     fromRegion:sub mipmapLevel:level slice:slice];
             }
             return;
         }
         uint32_t bw = 1, bh = 1, bbytes = 4;
         KidoPixelFormatBlockInfo(_pixelFormat, &bw, &bh, &bbytes);
-        if (region.size.height > bh && bytesPerRow > 0 && bytesPerRow <= KMTL_MAX_OUT_PAYLOAD) {
-            NSUInteger maxBlockRows = KMTL_MAX_OUT_PAYLOAD / bytesPerRow;
+        uint64_t blocksW = (((uint64_t)region.size.width - 1ULL) / (uint64_t)bw) + 1ULL;
+        NSUInteger effBpr = bytesPerRow > 0 ? bytesPerRow : (NSUInteger)(blocksW * (uint64_t)bbytes);
+        if (region.size.height > bh && effBpr > 0 && effBpr <= KMTL_MAX_OUT_PAYLOAD) {
+            NSUInteger maxBlockRows = KMTL_MAX_OUT_PAYLOAD / effBpr;
             if (maxBlockRows == 0)
                 return;
-            NSUInteger stepRows = maxBlockRows * (NSUInteger)bh;
+            NSUInteger stepRows = (maxBlockRows > NSUIntegerMax / (NSUInteger)bh)
+                                      ? region.size.height
+                                      : (maxBlockRows * (NSUInteger)bh);
             uint8_t *dst = (uint8_t *)pixelBytes;
             NSUInteger yDone = 0;
             while (yDone < region.size.height) {
@@ -728,8 +998,8 @@ KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteg
                     rows = stepRows;
                 MTLRegion sub = { { region.origin.x, region.origin.y + yDone, region.origin.z },
                                   { region.size.width, rows, region.size.depth } };
-                NSUInteger dstOff = (yDone / (NSUInteger)bh) * bytesPerRow;
-                [self getBytes:(dst + dstOff) bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage
+                NSUInteger dstOff = (yDone / (NSUInteger)bh) * effBpr;
+                [self getBytes:(dst + dstOff) bytesPerRow:effBpr bytesPerImage:0
                     fromRegion:sub mipmapLevel:level slice:slice];
                 yDone += rows;
             }
@@ -777,6 +1047,15 @@ KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteg
                             swizzle:(MTLTextureSwizzleChannels)swizzle
 {
     if (![_device kidoSupportsGraphics] || levelRange.length == 0 || sliceRange.length == 0)
+        return nil;
+    NSUInteger parentSlices = _arrayLength > 0 ? _arrayLength : 1;
+    if (_textureType == MTLTextureTypeCube || _textureType == MTLTextureTypeCubeArray)
+        parentSlices *= KMTL_CUBE_FACES;
+    if (levelRange.location >= _mipmapLevelCount ||
+        levelRange.length > _mipmapLevelCount - levelRange.location ||
+        levelRange.location >= 64 ||
+        sliceRange.location >= parentSlices ||
+        sliceRange.length > parentSlices - sliceRange.location)
         return nil;
 
     struct kmtl_texture_desc td;
@@ -957,6 +1236,37 @@ KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteg
 {
     if (![self kidoSupportsGraphics] || !descriptor || descriptor.pixelFormat == MTLPixelFormatInvalid)
         return nil;
+    if (descriptor.width == 0 || descriptor.height == 0 || descriptor.depth == 0)
+        return nil;
+    if (descriptor.width > UINT32_MAX || descriptor.height > UINT32_MAX ||
+        descriptor.depth > UINT32_MAX || descriptor.mipmapLevelCount > UINT32_MAX ||
+        descriptor.sampleCount > UINT32_MAX || descriptor.arrayLength > UINT32_MAX)
+        return nil;
+
+    NSUInteger effMips = descriptor.mipmapLevelCount > 0 ? descriptor.mipmapLevelCount : 1;
+    NSUInteger effSamples = descriptor.sampleCount > 0 ? descriptor.sampleCount : 1;
+    NSUInteger effArray = descriptor.arrayLength > 0 ? descriptor.arrayLength : 1;
+
+    if (KidoPixelFormatIsBC(descriptor.pixelFormat)) {
+        if (effSamples != 1)
+            return nil;
+        MTLTextureType tt = descriptor.textureType;
+        if (tt == MTLTextureType1D || tt == MTLTextureType1DArray ||
+            tt == MTLTextureType2DMultisample || tt == MTLTextureType2DMultisampleArray ||
+            tt == MTLTextureTypeTextureBuffer)
+            return nil;
+    }
+
+    MTLSizeAndAlign checkedSize;
+    if (!KidoTextureSizeAndAlignForDescriptor(descriptor, 256u, &checkedSize))
+        return nil;
+
+    MTLStorageMode effStorage = descriptor.storageMode;
+    MTLResourceOptions effOptions = descriptor.resourceOptions;
+    if ([self hasUnifiedMemory] && effStorage == MTLStorageModeManaged) {
+        effStorage = MTLStorageModeShared;
+        effOptions = (effOptions & ~MTLResourceStorageModeMask) | MTLResourceStorageModeShared;
+    }
 
     struct kmtl_texture_desc td;
     memset(&td, 0, sizeof(td));
@@ -965,11 +1275,11 @@ KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteg
     td.width = (uint32_t)descriptor.width;
     td.height = (uint32_t)descriptor.height;
     td.depth = (uint32_t)descriptor.depth;
-    td.mipmap_level_count = (uint32_t)(descriptor.mipmapLevelCount > 0 ? descriptor.mipmapLevelCount : 1);
-    td.sample_count = (uint32_t)(descriptor.sampleCount > 0 ? descriptor.sampleCount : 1);
-    td.array_length = (uint32_t)(descriptor.arrayLength > 0 ? descriptor.arrayLength : 1);
-    td.resource_options = (uint32_t)descriptor.resourceOptions;
-    td.storage_mode = (uint32_t)descriptor.storageMode;
+    td.mipmap_level_count = (uint32_t)effMips;
+    td.sample_count = (uint32_t)effSamples;
+    td.array_length = (uint32_t)effArray;
+    td.resource_options = (uint32_t)effOptions;
+    td.storage_mode = (uint32_t)effStorage;
     td.usage = (uint32_t)descriptor.usage;
     td.allow_gpu_optimized = descriptor.allowGPUOptimizedContents ? 1u : 0u;
     if ([descriptor kidoHasCustomSwizzle]) {
@@ -992,6 +1302,10 @@ KidoRegionTransferBytes(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteg
         return nil;
 
     MTLTextureDescriptor *descCopy = [descriptor copy];
+    descCopy.resourceOptions = effOptions;
+    descCopy.mipmapLevelCount = effMips;
+    descCopy.sampleCount = effSamples;
+    descCopy.arrayLength = effArray;
     uint32_t hostMips = KidoLo32(resp.arg1);
     uint32_t hostSamples = KidoHi32(resp.arg1);
     if (hostMips > 0) descCopy.mipmapLevelCount = hostMips;

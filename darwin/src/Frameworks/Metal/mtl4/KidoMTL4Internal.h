@@ -330,6 +330,7 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex;
 - (void)setDepthStoreAction:(MTLStoreAction)storeAction;
 - (void)setStencilStoreAction:(MTLStoreAction)storeAction;
+- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)mapping;
 - (void)setArgumentTable:(id<MTL4ArgumentTable>)argumentTable atStages:(MTLRenderStages)stages;
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount;
 - (void)drawPrimitives:(MTLPrimitiveType)primitiveType vertexStart:(NSUInteger)vertexStart vertexCount:(NSUInteger)vertexCount instanceCount:(NSUInteger)instanceCount;
@@ -849,6 +850,7 @@ typedef struct KidoMTL4ArgBufSlot {
     uint64_t _emittedFragTexHandle[KMTL_MAX_TEXTURE_SLOTS];
     uint16_t _emittedFragSampMask;
     uint64_t _emittedFragSampHandle[KMTL_MAX_SAMPLER_SLOTS];
+    MTLLogicalToPhysicalColorAttachmentMap *_colorAttachmentMap;
 }
 - (instancetype)initWithCommandBuffer:(KidoMTL4CommandBuffer *)cmdBuf
                                device:(KidoMTLDevice *)device

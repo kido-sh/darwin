@@ -6,7 +6,12 @@
 #include <string.h>
 
 enum {
-    kMTL4StencilSepFaces = 1u,
+    kMTL4StencilSepFaces   = 1u,
+    kMTL4RenderStagesMask  = MTLRenderStageVertex | MTLRenderStageFragment |
+                             MTLRenderStageTile | MTLRenderStageObject |
+                             MTLRenderStageMesh,
+    kMTL4RenderBarrierMask = MTLBarrierScopeBuffers | MTLBarrierScopeTextures |
+                             MTLBarrierScopeRenderTargets,
 };
 
 @implementation KidoMTL4RenderCommandEncoder
@@ -131,6 +136,7 @@ enum {
 {
     if (!_ended)
         [self endEncoding];
+    KMTL4_RELEASE(_colorAttachmentMap);
     KMTL4_RELEASE(_vtxArgTable);
     KMTL4_RELEASE(_fragArgTable);
     KMTL4_RELEASE(_label);
@@ -449,6 +455,16 @@ enum {
 }
 - (void)setDepthStoreAction:(MTLStoreAction)storeAction { (void)storeAction; }
 - (void)setStencilStoreAction:(MTLStoreAction)storeAction { (void)storeAction; }
+
+- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)mapping
+{
+    if (_ended)
+        return;
+    if (_colorAttachmentMap != mapping) {
+        KMTL4_RELEASE(_colorAttachmentMap);
+        _colorAttachmentMap = [mapping copy];
+    }
+}
 
 /* --- Argument Table Binding & Dirty-Bitmask Stage Flushing --- */
 
@@ -829,25 +845,74 @@ enum {
 
 /* --- Synchronization & Debug Markers --- */
 
+- (void)kidoEmitRenderBarrierAfter:(MTLStages)afterStages
+                            before:(MTLStages)beforeStages
+                             scope:(MTLBarrierScope)scope
+{
+    if (_ended)
+        return;
+    uint32_t validScope = (uint32_t)(scope & (MTLBarrierScope)kMTL4RenderBarrierMask);
+    if (validScope == 0)
+        return;
+    uint32_t afterR = (uint32_t)(afterStages & (MTLStages)kMTL4RenderStagesMask);
+    uint32_t beforeR = (uint32_t)(beforeStages & (MTLStages)kMTL4RenderStagesMask);
+    if (afterR == 0)
+        afterR = (uint32_t)MTLRenderStageFragment;
+    if (beforeR == 0)
+        beforeR = (uint32_t)MTLRenderStageVertex;
+
+    struct kmtl_cmd_barrier cmd;
+    cmd.hdr.op = KMTL_CMD_MEMORY_BARRIER;
+    cmd.hdr.flags = 0;
+    cmd.hdr.size = (uint32_t)sizeof(cmd);
+    cmd.scope = validScope;
+    cmd.reserved = (afterR & 0xFFFFu) | ((beforeR & 0xFFFFu) << 16);
+    _sink.appendCmd(_sink.ctx, &cmd, sizeof(cmd));
+}
+
 - (void)barrierAfterQueueStages:(MTLStages)afterQueueStages
                    beforeStages:(MTLStages)beforeStages
               visibilityOptions:(MTL4VisibilityOptions)visibilityOptions
 {
-    (void)afterQueueStages; (void)beforeStages; (void)visibilityOptions;
+    MTLBarrierScope scope = (visibilityOptions == MTL4VisibilityOptionNone)
+        ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
+        : (MTLBarrierScope)kMTL4RenderBarrierMask;
+    [self kidoEmitRenderBarrierAfter:afterQueueStages before:beforeStages scope:scope];
 }
 
 - (void)barrierAfterStages:(MTLStages)afterStages
          beforeQueueStages:(MTLStages)beforeQueueStages
          visibilityOptions:(MTL4VisibilityOptions)visibilityOptions
 {
-    (void)afterStages; (void)beforeQueueStages; (void)visibilityOptions;
+    MTLBarrierScope scope = (visibilityOptions == MTL4VisibilityOptionNone)
+        ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
+        : (MTLBarrierScope)kMTL4RenderBarrierMask;
+    [self kidoEmitRenderBarrierAfter:afterStages before:beforeQueueStages scope:scope];
 }
 
 - (void)barrierAfterEncoderStages:(MTLStages)afterEncoderStages
               beforeEncoderStages:(MTLStages)beforeEncoderStages
                 visibilityOptions:(MTL4VisibilityOptions)visibilityOptions
 {
-    (void)afterEncoderStages; (void)beforeEncoderStages; (void)visibilityOptions;
+    MTLBarrierScope scope = (visibilityOptions == MTL4VisibilityOptionNone)
+        ? (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)
+        : (MTLBarrierScope)kMTL4RenderBarrierMask;
+    [self kidoEmitRenderBarrierAfter:afterEncoderStages before:beforeEncoderStages scope:scope];
+}
+
+- (void)barrierAfterQueueStages:(MTLStages)afterQueueStages
+                   beforeStages:(MTLStages)beforeStages
+{
+    [self kidoEmitRenderBarrierAfter:afterQueueStages
+                              before:beforeStages
+                               scope:(MTLBarrierScope)kMTL4RenderBarrierMask];
+}
+
+- (void)textureBarrier
+{
+    [self kidoEmitRenderBarrierAfter:MTLStageFragment
+                              before:MTLStageVertex
+                               scope:(MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets)];
 }
 
 - (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)afterEncoderStages
@@ -860,6 +925,9 @@ enum {
     (void)fence; (void)beforeEncoderStages;
 }
 
+- (void)insertSplit {}
+- (void)addProtectedContentBarrier {}
+- (void)flushCompressionMetadata {}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}

@@ -1923,6 +1923,9 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
                       minDurationNs:ns];
 }
 
+- (void)insertSplit {}
+- (void)addProtectedContentBarrier {}
+- (void)flushCompressionMetadata {}
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
 - (void)useResidencySet:(id)residencySet { (void)residencySet; }
@@ -2217,20 +2220,33 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 {
     if (_ended)
         return;
+    uint32_t validScope = (uint32_t)(scope & (MTLBarrierScopeBuffers | MTLBarrierScopeTextures));
+    if (validScope == 0)
+        return;
     struct kmtl_cmd_barrier cmd;
     cmd.hdr.op    = KMTL_CMD_MEMORY_BARRIER;
     cmd.hdr.flags = 0;
     cmd.hdr.size  = (uint32_t)sizeof(cmd);
-    cmd.scope     = (uint32_t)scope;
+    cmd.scope     = validScope;
     cmd.reserved  = 0;
     [_cmdBuf kidoAppendCommand:&cmd length:sizeof(cmd)];
 }
 
 - (void)memoryBarrierWithResources:(const id *)resources count:(NSUInteger)count
 {
-    (void)resources;
-    (void)count;
-    [self memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    if (_ended || !resources || count == 0)
+        return;
+    MTLBarrierScope scope = 0;
+    for (NSUInteger i = 0; i < count; i++) {
+        id r = resources[i];
+        if ([r isKindOfClass:[KidoMTLBuffer class]])
+            scope |= MTLBarrierScopeBuffers;
+        else if ([r isKindOfClass:[KidoMTLTexture class]])
+            scope |= MTLBarrierScopeTextures;
+    }
+    if (scope == 0)
+        scope = MTLBarrierScopeBuffers | MTLBarrierScopeTextures;
+    [self memoryBarrierWithScope:scope];
 }
 
 - (void)useResource:(id)resource usage:(MTLResourceUsage)usage
@@ -2255,7 +2271,15 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
 - (void)useHeaps:(const id *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
 - (void)updateFence:(id)fence { (void)fence; }
 - (void)waitForFence:(id)fence { (void)fence; }
-- (void)barrierAfterQueueStages:(MTLStages)afterStages beforeStages:(MTLStages)beforeStages { (void)afterStages; (void)beforeStages; }
+- (void)barrierAfterQueueStages:(MTLStages)afterStages beforeStages:(MTLStages)beforeStages
+{
+    (void)afterStages;
+    (void)beforeStages;
+    [self memoryBarrierWithScope:(MTLBarrierScopeBuffers | MTLBarrierScopeTextures)];
+}
+- (void)insertSplit {}
+- (void)addProtectedContentBarrier {}
+- (void)flushCompressionMetadata {}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
@@ -2381,6 +2405,17 @@ KidoMapCommandBufferErrorCode(kern_return_t kr, int32_t status)
         return;
     KidoMTLBuffer *src = (KidoMTLBuffer *)sourceBuffer;
     KidoMTLTexture *dst = (KidoMTLTexture *)destinationTexture;
+    MTLRegion dstRegion = { destinationOrigin, sourceSize };
+    if (!KidoValidateTextureRegion(dst, dstRegion, destinationLevel, destinationSlice))
+        return;
+    MTLPixelFormat effFmt = KidoBlitEffectivePixelFormat([dst pixelFormat], options);
+    size_t transferBytes = 0;
+    if (!KidoRegionTransferBytesChecked(effFmt, sourceSize.width, sourceSize.height, sourceSize.depth,
+                                        sourceBytesPerRow, sourceBytesPerImage, &transferBytes) ||
+        transferBytes == 0)
+        return;
+    if (sourceOffset > [src length] || (uint64_t)sourceOffset > UINT64_MAX - (uint64_t)transferBytes)
+        return;
     [_cmdBuf kidoRetainObject:src];
     [_cmdBuf kidoRetainObject:dst];
     if ([src hasNoCopyPointer])
@@ -2440,15 +2475,24 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         return;
     KidoMTLTexture *src = (KidoMTLTexture *)sourceTexture;
     KidoMTLBuffer *dst = (KidoMTLBuffer *)destinationBuffer;
+    MTLRegion srcRegion = { sourceOrigin, sourceSize };
+    if (!KidoValidateTextureRegion(src, srcRegion, sourceLevel, sourceSlice))
+        return;
+    MTLPixelFormat effFmt = KidoBlitEffectivePixelFormat([src pixelFormat], options);
+    size_t transferBytes = 0;
+    if (!KidoRegionTransferBytesChecked(effFmt, sourceSize.width, sourceSize.height, sourceSize.depth,
+                                        destinationBytesPerRow, destinationBytesPerImage, &transferBytes) ||
+        transferBytes == 0)
+        return;
+    if (destinationOffset > [dst length] || (uint64_t)destinationOffset > UINT64_MAX - (uint64_t)transferBytes)
+        return;
     [_cmdBuf kidoRetainObject:src];
     [_cmdBuf kidoRetainObject:dst];
     if ([dst hasNoCopyPointer]) {
-        NSUInteger wbLen = destinationBytesPerImage > 0
-                               ? destinationBytesPerImage * (sourceSize.depth > 0 ? sourceSize.depth : 1)
-                               : destinationBytesPerRow * (sourceSize.height > 0 ? sourceSize.height : 1);
-        if (wbLen == 0)
-            wbLen = [dst length] > destinationOffset ? ([dst length] - destinationOffset) : 0;
-        [_cmdBuf kidoRecordWriteBack:dst offset:destinationOffset length:wbLen];
+        NSUInteger rem = [dst length] - destinationOffset;
+        NSUInteger wbLen = transferBytes < rem ? (NSUInteger)transferBytes : rem;
+        if (wbLen > 0)
+            [_cmdBuf kidoRecordWriteBack:dst offset:destinationOffset length:wbLen];
     }
 
     struct kmtl_cmd_blit_buf_tex cmd;
@@ -2585,8 +2629,36 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 }
 
 - (void)synchronizeResource:(id)resource { (void)resource; }
+- (void)synchronizeTexture:(id)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+    (void)texture;
+    (void)slice;
+    (void)level;
+}
+- (void)optimizeContentsForGPUAccess:(id)texture { (void)texture; }
+- (void)optimizeContentsForGPUAccess:(id)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+    (void)texture;
+    (void)slice;
+    (void)level;
+}
+- (void)optimizeContentsForCPUAccess:(id)texture { (void)texture; }
+- (void)optimizeContentsForCPUAccess:(id)texture slice:(NSUInteger)slice level:(NSUInteger)level
+{
+    (void)texture;
+    (void)slice;
+    (void)level;
+}
+- (void)barrierAfterQueueStages:(MTLStages)afterStages beforeStages:(MTLStages)beforeStages
+{
+    (void)afterStages;
+    (void)beforeStages;
+}
 - (void)updateFence:(id)fence { (void)fence; }
 - (void)waitForFence:(id)fence { (void)fence; }
+- (void)insertSplit {}
+- (void)addProtectedContentBarrier {}
+- (void)flushCompressionMetadata {}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}

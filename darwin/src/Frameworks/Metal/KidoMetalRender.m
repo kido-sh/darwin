@@ -7,10 +7,59 @@
 #include <string.h>
 
 enum {
-    kRenderErrorBufCap = 8192,
-    kMaxLabelLen       = 1024u,
-    kStencilSepFaces   = 1,
+    kRenderErrorBufCap   = 8192,
+    kMaxLabelLen         = 1024u,
+    kStencilSepFaces     = 1,
+    kRenderStagesMask    = MTLRenderStageVertex | MTLRenderStageFragment |
+                           MTLRenderStageTile | MTLRenderStageObject |
+                           MTLRenderStageMesh,
+    kRenderBarrierMask   = MTLBarrierScopeBuffers | MTLBarrierScopeTextures |
+                           MTLBarrierScopeRenderTargets,
 };
+
+/* --- Logical-to-Physical Color Attachment Map --- */
+
+@implementation MTLLogicalToPhysicalColorAttachmentMap
+
+- (instancetype)init
+{
+    self = [super init];
+    if (self) {
+        [self reset];
+    }
+    return self;
+}
+
+- (void)reset
+{
+    for (NSUInteger i = 0; i < KMTL_MAX_COLOR_ATTACHMENTS; i++)
+        _physicalIndices[i] = i;
+}
+
+- (void)setPhysicalIndex:(NSUInteger)physicalIndex forLogicalIndex:(NSUInteger)logicalIndex
+{
+    if (logicalIndex >= KMTL_MAX_COLOR_ATTACHMENTS || physicalIndex >= KMTL_MAX_COLOR_ATTACHMENTS)
+        return;
+    _physicalIndices[logicalIndex] = physicalIndex;
+}
+
+- (NSUInteger)getPhysicalIndexForLogicalIndex:(NSUInteger)logicalIndex
+{
+    if (logicalIndex >= KMTL_MAX_COLOR_ATTACHMENTS)
+        return NSNotFound;
+    return _physicalIndices[logicalIndex];
+}
+
+- (id)copyWithZone:(NSZone *)zone
+{
+    MTLLogicalToPhysicalColorAttachmentMap *c =
+        [[MTLLogicalToPhysicalColorAttachmentMap allocWithZone:zone] init];
+    if (c)
+        memcpy(c->_physicalIndices, _physicalIndices, sizeof(_physicalIndices));
+    return c;
+}
+
+@end
 
 /* --- Vertex Descriptor Classes --- */
 
@@ -816,6 +865,7 @@ enum {
 {
     if (!_ended)
         [self endEncoding];
+    [_colorAttachmentMap release];
     [_label release];
     [_cmdBuf release];
     [_device release];
@@ -1615,7 +1665,86 @@ enum {
 - (void)useHeaps:(const id *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
 - (void)updateFence:(id)fence afterStages:(MTLRenderStages)stages { (void)fence; (void)stages; }
 - (void)waitForFence:(id)fence beforeStages:(MTLRenderStages)stages { (void)fence; (void)stages; }
-- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before { (void)scope; (void)after; (void)before; }
+
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope
+                   afterStages:(MTLRenderStages)after
+                  beforeStages:(MTLRenderStages)before
+{
+    if (_ended)
+        return;
+    uint32_t validScope = (uint32_t)(scope & (MTLBarrierScope)kRenderBarrierMask);
+    if (validScope == 0)
+        return;
+    uint32_t effAfter = (uint32_t)(after & (MTLRenderStages)kRenderStagesMask);
+    uint32_t effBefore = (uint32_t)(before & (MTLRenderStages)kRenderStagesMask);
+    if (effAfter == 0)
+        effAfter = (uint32_t)MTLRenderStageFragment;
+    if (effBefore == 0)
+        effBefore = (uint32_t)MTLRenderStageVertex;
+
+    struct kmtl_cmd_barrier cmd;
+    cmd.hdr.op    = KMTL_CMD_MEMORY_BARRIER;
+    cmd.hdr.flags = 0;
+    cmd.hdr.size  = (uint32_t)sizeof(cmd);
+    cmd.scope     = validScope;
+    cmd.reserved  = (effAfter & 0xFFFFu) | ((effBefore & 0xFFFFu) << 16);
+    [_cmdBuf kidoAppendCommand:&cmd length:sizeof(cmd)];
+}
+
+- (void)memoryBarrierWithResources:(const id *)resources
+                             count:(NSUInteger)count
+                       afterStages:(MTLRenderStages)after
+                      beforeStages:(MTLRenderStages)before
+{
+    if (_ended || !resources || count == 0)
+        return;
+    MTLBarrierScope scope = 0;
+    for (NSUInteger i = 0; i < count; i++) {
+        id r = resources[i];
+        if ([r isKindOfClass:[KidoMTLBuffer class]])
+            scope |= MTLBarrierScopeBuffers;
+        else if ([r isKindOfClass:[KidoMTLTexture class]])
+            scope |= (MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets);
+    }
+    if (scope == 0)
+        scope = (MTLBarrierScope)kRenderBarrierMask;
+    [self memoryBarrierWithScope:scope afterStages:after beforeStages:before];
+}
+
+- (void)textureBarrier
+{
+    [self memoryBarrierWithScope:(MTLBarrierScopeTextures | MTLBarrierScopeRenderTargets)
+                     afterStages:MTLRenderStageFragment
+                    beforeStages:MTLRenderStageVertex];
+}
+
+- (void)barrierAfterQueueStages:(MTLStages)afterQueueStages
+                   beforeStages:(MTLStages)beforeStages
+{
+    MTLRenderStages afterR = (MTLRenderStages)(afterQueueStages & (MTLStages)kRenderStagesMask);
+    MTLRenderStages beforeR = (MTLRenderStages)(beforeStages & (MTLStages)kRenderStagesMask);
+    if (afterR == 0)
+        afterR = MTLRenderStageFragment;
+    if (beforeR == 0)
+        beforeR = MTLRenderStageVertex;
+    [self memoryBarrierWithScope:(MTLBarrierScope)kRenderBarrierMask
+                     afterStages:afterR
+                    beforeStages:beforeR];
+}
+
+- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)mapping
+{
+    if (_ended)
+        return;
+    if (_colorAttachmentMap != mapping) {
+        [_colorAttachmentMap release];
+        _colorAttachmentMap = [mapping copy];
+    }
+}
+
+- (void)insertSplit {}
+- (void)addProtectedContentBarrier {}
+- (void)flushCompressionMetadata {}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}

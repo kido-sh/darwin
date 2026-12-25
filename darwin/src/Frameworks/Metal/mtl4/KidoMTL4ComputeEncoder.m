@@ -427,6 +427,17 @@ enum {
         return;
     KidoMTLBuffer *src = (KidoMTLBuffer *)sourceBuffer;
     KidoMTLTexture *dst = (KidoMTLTexture *)destinationTexture;
+    MTLRegion dstRegion = { destinationOrigin, sourceSize };
+    if (!KidoValidateTextureRegion(dst, dstRegion, destinationLevel, destinationSlice))
+        return;
+    MTLPixelFormat effFmt = KidoBlitEffectivePixelFormat([dst pixelFormat], options);
+    size_t transferBytes = 0;
+    if (!KidoRegionTransferBytesChecked(effFmt, sourceSize.width, sourceSize.height, sourceSize.depth,
+                                        sourceBytesPerRow, sourceBytesPerImage, &transferBytes) ||
+        transferBytes == 0)
+        return;
+    if (sourceOffset > [src length] || (uint64_t)sourceOffset > UINT64_MAX - (uint64_t)transferBytes)
+        return;
 
     [self kidoEnsureSubMode:kMTL4SubBlit];
     _stages |= MTLStageBlit;
@@ -489,18 +500,27 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
         return;
     KidoMTLTexture *src = (KidoMTLTexture *)sourceTexture;
     KidoMTLBuffer *dst = (KidoMTLBuffer *)destinationBuffer;
+    MTLRegion srcRegion = { sourceOrigin, sourceSize };
+    if (!KidoValidateTextureRegion(src, srcRegion, sourceLevel, sourceSlice))
+        return;
+    MTLPixelFormat effFmt = KidoBlitEffectivePixelFormat([src pixelFormat], options);
+    size_t transferBytes = 0;
+    if (!KidoRegionTransferBytesChecked(effFmt, sourceSize.width, sourceSize.height, sourceSize.depth,
+                                        destinationBytesPerRow, destinationBytesPerImage, &transferBytes) ||
+        transferBytes == 0)
+        return;
+    if (destinationOffset > [dst length] || (uint64_t)destinationOffset > UINT64_MAX - (uint64_t)transferBytes)
+        return;
 
     [self kidoEnsureSubMode:kMTL4SubBlit];
     _stages |= MTLStageBlit;
     _sink.retainObj(_sink.ctx, src);
     _sink.retainObj(_sink.ctx, dst);
     if ([dst hasNoCopyPointer]) {
-        NSUInteger wbLen = destinationBytesPerImage > 0
-            ? destinationBytesPerImage * (sourceSize.depth > 0 ? sourceSize.depth : 1)
-            : destinationBytesPerRow * (sourceSize.height > 0 ? sourceSize.height : 1);
-        if (wbLen == 0)
-            wbLen = [dst length] > destinationOffset ? ([dst length] - destinationOffset) : 0;
-        _sink.recordWriteBack(_sink.ctx, dst, destinationOffset, wbLen);
+        NSUInteger rem = [dst length] - destinationOffset;
+        NSUInteger wbLen = transferBytes < rem ? (NSUInteger)transferBytes : rem;
+        if (wbLen > 0)
+            _sink.recordWriteBack(_sink.ctx, dst, destinationOffset, wbLen);
     }
 
     struct kmtl_cmd_blit_buf_tex cmd;
@@ -700,6 +720,14 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     [self kidoEmitBarrierWithVisibility:visibilityOptions];
 }
 
+- (void)barrierAfterQueueStages:(MTLStages)afterQueueStages
+                   beforeStages:(MTLStages)beforeStages
+{
+    [self barrierAfterQueueStages:afterQueueStages
+                     beforeStages:beforeStages
+                visibilityOptions:MTL4VisibilityOptionDevice];
+}
+
 - (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)afterEncoderStages
 {
     (void)fence; (void)afterEncoderStages;
@@ -710,6 +738,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
     (void)fence; (void)beforeEncoderStages;
 }
 
+- (void)insertSplit {}
+- (void)addProtectedContentBarrier {}
+- (void)flushCompressionMetadata {}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}

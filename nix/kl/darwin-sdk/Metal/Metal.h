@@ -21,6 +21,7 @@ extern "C" {
 #endif
 
 typedef uint64_t MTLGPUAddress;
+typedef uint64_t MTLTimestamp;
 
 typedef struct {
     unsigned long x, y, z;
@@ -291,6 +292,7 @@ typedef NS_ENUM(NSUInteger, MTLPixelFormat) {
     MTLPixelFormatRGB10A2Unorm          = 90,
     MTLPixelFormatRGB10A2Uint           = 91,
     MTLPixelFormatRG11B10Float          = 92,
+    MTLPixelFormatRGB9E5Float           = 93,
     MTLPixelFormatBGR10A2Unorm          = 94,
     MTLPixelFormatRG32Uint              = 103,
     MTLPixelFormatRG32Sint              = 104,
@@ -305,6 +307,16 @@ typedef NS_ENUM(NSUInteger, MTLPixelFormat) {
     MTLPixelFormatRGBA32Float           = 125,
     MTLPixelFormatBC1_RGBA              = 130,
     MTLPixelFormatBC1_RGBA_sRGB         = 131,
+    MTLPixelFormatBC2_RGBA              = 132,
+    MTLPixelFormatBC2_RGBA_sRGB         = 133,
+    MTLPixelFormatBC3_RGBA              = 134,
+    MTLPixelFormatBC3_RGBA_sRGB         = 135,
+    MTLPixelFormatBC4_RUnorm            = 140,
+    MTLPixelFormatBC4_RSnorm            = 141,
+    MTLPixelFormatBC5_RGUnorm           = 142,
+    MTLPixelFormatBC5_RGSnorm           = 143,
+    MTLPixelFormatBC6H_RGBFloat         = 150,
+    MTLPixelFormatBC6H_RGBUfloat        = 151,
     MTLPixelFormatBC7_RGBAUnorm         = 152,
     MTLPixelFormatBC7_RGBAUnorm_sRGB    = 153,
     MTLPixelFormatEAC_RGBA8             = 178,
@@ -793,6 +805,12 @@ extern void MTLRemoveDeviceObserver(id observer);
 - (void)reset;
 @end
 
+@interface MTLLogicalToPhysicalColorAttachmentMap : NSObject <NSCopying>
+- (void)setPhysicalIndex:(NSUInteger)physicalIndex forLogicalIndex:(NSUInteger)logicalIndex;
+- (NSUInteger)getPhysicalIndexForLogicalIndex:(NSUInteger)logicalIndex;
+- (void)reset;
+@end
+
 @interface MTLRenderPipelineReflection : NSObject
 @property (readonly) NSArray *vertexBindings;
 @property (readonly) NSArray *fragmentBindings;
@@ -979,6 +997,7 @@ extern void MTLRemoveDeviceObserver(id observer);
 @protocol MTLCommandEncoder <NSObject>
 @property (readonly) id<MTLDevice> device;
 @property (copy) NSString *label;
+- (void)barrierAfterQueueStages:(MTLStages)afterQueueStages beforeStages:(MTLStages)beforeStages;
 - (void)endEncoding;
 @end
 
@@ -995,6 +1014,8 @@ extern void MTLRemoveDeviceObserver(id observer);
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index;
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
 - (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope;
+- (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count;
 @end
 
 @protocol MTLBlitCommandEncoder <MTLCommandEncoder>
@@ -1010,6 +1031,12 @@ extern void MTLRemoveDeviceObserver(id observer);
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture sourceSlice:(NSUInteger)sourceSlice sourceLevel:(NSUInteger)sourceLevel toTexture:(id<MTLTexture>)destinationTexture destinationSlice:(NSUInteger)destinationSlice destinationLevel:(NSUInteger)destinationLevel sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount;
 - (void)copyFromTexture:(id<MTLTexture>)sourceTexture toTexture:(id<MTLTexture>)destinationTexture;
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture;
+- (void)synchronizeResource:(id<MTLResource>)resource;
+- (void)synchronizeTexture:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level;
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture;
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level;
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture;
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level;
 @end
 
 @protocol MTLRenderCommandEncoder <MTLCommandEncoder>
@@ -1053,6 +1080,10 @@ extern void MTLRemoveDeviceObserver(id observer);
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instanceCount;
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexCount:(NSUInteger)indexCount indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset instanceCount:(NSUInteger)instanceCount baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance;
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)primitiveType indexType:(MTLIndexType)indexType indexBuffer:(id<MTLBuffer>)indexBuffer indexBufferOffset:(NSUInteger)indexBufferOffset indirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset;
+- (void)textureBarrier;
+- (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before;
+- (void)memoryBarrierWithResources:(const id<MTLResource> *)resources count:(NSUInteger)count afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before;
+- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)mapping;
 @end
 
 @protocol MTLEvent <NSObject>
@@ -1125,8 +1156,19 @@ extern void MTLRemoveDeviceObserver(id observer);
 @property (readonly) NSUInteger maxThreadgroupMemoryLength;
 @property (readonly) NSUInteger currentAllocatedSize;
 @property (readonly) MTLArchitecture *architecture;
+@property (readonly, getter=isDepth24Stencil8PixelFormatSupported) BOOL depth24Stencil8PixelFormatSupported;
+@property (readonly) BOOL supports32BitFloatFiltering;
+@property (readonly) BOOL supports32BitMSAA;
+@property (readonly) BOOL supportsBCTextureCompression;
+@property (readonly) BOOL supportsQueryTextureLOD;
+@property (readonly) BOOL supportsRaytracing;
+@property (readonly) BOOL supportsRaytracingFromRender;
 - (BOOL)supportsFamily:(MTLGPUFamily)gpuFamily;
 - (BOOL)supportsTextureSampleCount:(NSUInteger)sampleCount;
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options;
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc;
+- (uint64_t)queryTimestampFrequency;
+- (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp;
 - (id<MTLCommandQueue>)newCommandQueue;
 - (id<MTLCommandQueue>)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount;
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options;

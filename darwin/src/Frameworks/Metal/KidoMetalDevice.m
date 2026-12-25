@@ -9,6 +9,7 @@
 #include <malloc/malloc.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 extern kern_return_t mach_vm_remap(vm_map_t target_task,
@@ -26,7 +27,7 @@ extern kern_return_t mach_vm_remap(vm_map_t target_task,
 #define KMTL_PRIV_GPU_BASE  0x800000000000ULL
 #define KMTL_SHM_GPU_BASE   0x100000000ULL
 #define KMTL_PRIV_GPU_SHIFT 16u
-#define KMTL_TS_FREQ_HZ     1000000000ULL
+#define KMTL_TS_FREQ_HZ     24000000ULL
 
 enum {
     kErrorBufCap     = 65536,
@@ -819,6 +820,10 @@ MTLRemoveDeviceObserver(id observer)
         _cpuCacheMode = descriptor.cpuCacheMode;
         _hazardTrackingMode = descriptor.hazardTrackingMode;
         _resourceOptions = descriptor.resourceOptions;
+        if ([_device hasUnifiedMemory] && _storageMode == MTLStorageModeManaged) {
+            _storageMode = MTLStorageModeShared;
+            _resourceOptions = (_resourceOptions & ~MTLResourceStorageModeMask) | MTLResourceStorageModeShared;
+        }
         _type = descriptor.type;
         _purgeableState = MTLPurgeableStateNonVolatile;
         pthread_mutex_init(&_lock, NULL);
@@ -2188,7 +2193,12 @@ KidoRangeOverlapsLocked(const KidoMTLBufferRangeEntry *entries, size_t count,
 
 - (BOOL)supports32BitFloatFiltering { return (_info.gpu_family_mask & KMTL_FAM_MAC2) != 0; }
 - (BOOL)supports32BitMSAA { return (_info.gpu_family_mask & KMTL_FAM_APPLE7) != 0; }
-- (BOOL)supportsBCTextureCompression { return (_info.gpu_family_mask & KMTL_FAM_MAC2) != 0; }
+- (BOOL)supportsBCTextureCompression
+{
+    if (![self kidoSupportsGraphics])
+        return NO;
+    return (_info.gpu_family_mask & KMTL_FAM_MAC2) != 0;
+}
 - (BOOL)supportsQueryTextureLOD { return (_info.gpu_family_mask & KMTL_FAM_APPLE6) != 0; }
 - (BOOL)supportsFunctionPointers { return (_info.gpu_family_mask & KMTL_FAM_APPLE6) != 0; }
 - (BOOL)supportsFunctionPointersFromRender { return (_info.gpu_family_mask & KMTL_FAM_APPLE7) != 0; }
@@ -2207,6 +2217,12 @@ KidoRangeOverlapsLocked(const KidoMTLBufferRangeEntry *entries, size_t count,
 - (BOOL)areRasterOrderGroupsSupported { return (_info.gpu_family_mask & KMTL_FAM_APPLE4) != 0; }
 - (BOOL)supportsPullModelInterpolation { return (_info.gpu_family_mask & KMTL_FAM_APPLE6) != 0; }
 - (BOOL)supportsPlacementSparse { return NO; }
+- (BOOL)supportsPrimitiveMotionBlur { return NO; }
+- (BOOL)supportsDynamicAttributeStride { return NO; }
+- (BOOL)supportsNonUniformThreadgroupSize
+{
+    return (_info.gpu_family_mask & (KMTL_FAM_APPLE4 | KMTL_FAM_MAC2 | KMTL_FAM_COMMON3)) != 0;
+}
 - (MTLArgumentBuffersTier)argumentBuffersSupport
 {
     return (_info.gpu_family_mask & KMTL_FAM_APPLE6) ? MTLArgumentBuffersTier2 : MTLArgumentBuffersTier1;
@@ -2232,7 +2248,28 @@ KidoRangeOverlapsLocked(const KidoMTLBufferRangeEntry *entries, size_t count,
     MTLSizeAndAlign r = { sz, align };
     return r;
 }
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc
+{
+    MTLSizeAndAlign r = { 0, 0 };
+    if (!desc)
+        return r;
+    (void)KidoTextureSizeAndAlignForDescriptor(desc, 256u, &r);
+    return r;
+}
 - (uint64_t)queryTimestampFrequency { return KMTL_TS_FREQ_HZ; }
+- (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp
+{
+    struct timespec ts;
+    memset(&ts, 0, sizeof(ts));
+    clock_gettime(CLOCK_UPTIME_RAW, &ts);
+    uint64_t ns = (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+    uint64_t gpuTicks = (uint64_t)ts.tv_sec * KMTL_TS_FREQ_HZ +
+                        (((uint64_t)ts.tv_nsec * (KMTL_TS_FREQ_HZ / 1000000ULL)) / 1000ULL);
+    if (cpuTimestamp)
+        *cpuTimestamp = ns;
+    if (gpuTimestamp)
+        *gpuTimestamp = gpuTicks;
+}
 - (NSUInteger)maxArgumentBufferSamplerCount { return KMTL_MAX_SAMPLER_SLOTS; }
 - (BOOL)areProgrammableSamplePositionsSupported { return NO; }
 - (BOOL)supportsCounterSampling:(NSUInteger)point { (void)point; return NO; }
@@ -2248,13 +2285,19 @@ KidoRangeOverlapsLocked(const KidoMTLBufferRangeEntry *entries, size_t count,
     if (length == 0)
         return nil;
 
+    MTLResourceOptions effectiveOptions = options;
+    MTLStorageMode storageMode = (MTLStorageMode)((options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift);
+    if ([self hasUnifiedMemory] && storageMode == MTLStorageModeManaged) {
+        effectiveOptions = (options & ~MTLResourceStorageModeMask) | MTLResourceStorageModeShared;
+    }
+
     struct kmtl_req_hdr req;
     struct kmtl_resp_hdr resp;
     memset(&req, 0, sizeof(req));
     memset(&resp, 0, sizeof(resp));
     req.opcode = KMTL_OP_CREATE_BUFFER;
     req.arg0   = (uint64_t)length;
-    req.arg1   = (uint64_t)options;
+    req.arg1   = (uint64_t)effectiveOptions;
 
     kern_return_t kr = [self rpc:&req inBuf:NULL inLen:0 resp:&resp outBuf:NULL outCap:0];
     if (kr != KERN_SUCCESS || resp.status != KMTL_OK || resp.handle == 0)
@@ -2286,7 +2329,7 @@ KidoRangeOverlapsLocked(const KidoMTLBufferRangeEntry *entries, size_t count,
                                                         length:length
                                                     mappedAddr:addr
                                                     mappedSize:size
-                                                       options:options];
+                                                       options:effectiveOptions];
     if (!buf) {
         if (!isPrivateZeroBar)
             [self unmapBufferHandle:resp.handle];

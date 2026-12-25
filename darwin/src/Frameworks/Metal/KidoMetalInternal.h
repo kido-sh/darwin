@@ -73,6 +73,7 @@ KidoHi32(uint64_t v)
 /* --- Apple Metal ABI structs & enums (verified against macOS 26.5 SDK) --- */
 
 typedef uint64_t MTLGPUAddress;
+typedef uint64_t MTLTimestamp;
 
 typedef struct {
     NSUInteger x, y, z;
@@ -499,6 +500,7 @@ typedef NS_ENUM(NSUInteger, MTLPixelFormat) {
     MTLPixelFormatRGB10A2Unorm        = 90,
     MTLPixelFormatRGB10A2Uint         = 91,
     MTLPixelFormatRG11B10Float        = 92,
+    MTLPixelFormatRGB9E5Float         = 93,
     MTLPixelFormatBGR10A2Unorm        = 94,
     MTLPixelFormatRG32Uint            = 103,
     MTLPixelFormatRG32Sint            = 104,
@@ -513,6 +515,16 @@ typedef NS_ENUM(NSUInteger, MTLPixelFormat) {
     MTLPixelFormatRGBA32Float         = 125,
     MTLPixelFormatBC1_RGBA            = 130,
     MTLPixelFormatBC1_RGBA_sRGB       = 131,
+    MTLPixelFormatBC2_RGBA            = 132,
+    MTLPixelFormatBC2_RGBA_sRGB       = 133,
+    MTLPixelFormatBC3_RGBA            = 134,
+    MTLPixelFormatBC3_RGBA_sRGB       = 135,
+    MTLPixelFormatBC4_RUnorm          = 140,
+    MTLPixelFormatBC4_RSnorm          = 141,
+    MTLPixelFormatBC5_RGUnorm         = 142,
+    MTLPixelFormatBC5_RGSnorm         = 143,
+    MTLPixelFormatBC6H_RGBFloat       = 150,
+    MTLPixelFormatBC6H_RGBUfloat      = 151,
     MTLPixelFormatBC7_RGBAUnorm       = 152,
     MTLPixelFormatBC7_RGBAUnorm_sRGB  = 153,
     MTLPixelFormatEAC_RGBA8           = 178,
@@ -1396,6 +1408,15 @@ KMTL_EXPORT
 @end
 
 KMTL_EXPORT
+@interface MTLLogicalToPhysicalColorAttachmentMap : NSObject <NSCopying> {
+    NSUInteger _physicalIndices[KMTL_MAX_COLOR_ATTACHMENTS];
+}
+- (void)setPhysicalIndex:(NSUInteger)physicalIndex forLogicalIndex:(NSUInteger)logicalIndex;
+- (NSUInteger)getPhysicalIndexForLogicalIndex:(NSUInteger)logicalIndex;
+- (void)reset;
+@end
+
+KMTL_EXPORT
 @interface MTLRenderPipelineReflection : NSObject {
     NSArray *_vertexBindings;
     NSArray *_fragmentBindings;
@@ -1615,6 +1636,13 @@ BOOL KidoMTLDeviceIsTranslatedBackend(const struct kmtl_device_info *info);
 - (void)unmapBufferHandle:(uint64_t)handle;
 - (void)adjustAllocatedSize:(int64_t)delta;
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options;
+- (BOOL)hasUnifiedMemory;
+- (BOOL)supportsBCTextureCompression;
+- (BOOL)isDepth24Stencil8PixelFormatSupported;
+- (MTLSizeAndAlign)heapBufferSizeAndAlignWithLength:(NSUInteger)length options:(MTLResourceOptions)options;
+- (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)desc;
+- (uint64_t)queryTimestampFrequency;
+- (void)sampleTimestamps:(MTLTimestamp *)cpuTimestamp gpuTimestamp:(MTLTimestamp *)gpuTimestamp;
 - (BOOL)supportsBFloat16;
 - (BOOL)kidoSupportsGraphics;
 - (BOOL)kidoSupportsMetal4;
@@ -2112,6 +2140,7 @@ typedef struct {
     float _fragSampLodMax[KMTL_MAX_SAMPLER_SLOTS];
 
     id _lastRetainedIndexBuf;
+    MTLLogicalToPhysicalColorAttachmentMap *_colorAttachmentMap;
 }
 - (instancetype)initWithCommandBuffer:(KidoMTLCommandBuffer *)cmdBuf
                            descriptor:(MTLRenderPassDescriptor *)descriptor;
@@ -2155,3 +2184,17 @@ __attribute__((visibility("hidden")))
 NSError *KidoMakeError(NSString *domain, NSInteger code, const char *utf8, uint32_t len, NSString *fallback);
 __attribute__((visibility("hidden")))
 uint32_t KidoMTLDataTypeSize(MTLDataType type);
+__attribute__((visibility("hidden")))
+void KidoPixelFormatBlockInfo(MTLPixelFormat fmt, uint32_t *outBW, uint32_t *outBH, uint32_t *outBBytes);
+__attribute__((visibility("hidden")))
+BOOL KidoPixelFormatIsBC(MTLPixelFormat fmt);
+__attribute__((visibility("hidden")))
+MTLPixelFormat KidoBlitEffectivePixelFormat(MTLPixelFormat fmt, MTLBlitOption options);
+__attribute__((visibility("hidden")))
+BOOL KidoValidateTextureRegion(KidoMTLTexture *tex, MTLRegion region, NSUInteger level, NSUInteger slice);
+__attribute__((visibility("hidden")))
+BOOL KidoRegionTransferBytesChecked(MTLPixelFormat fmt, NSUInteger w, NSUInteger h, NSUInteger d,
+                                    NSUInteger bytesPerRow, NSUInteger bytesPerImage, size_t *outBytes);
+__attribute__((visibility("hidden")))
+BOOL KidoTextureSizeAndAlignForDescriptor(MTLTextureDescriptor *desc, NSUInteger minAlign,
+                                          MTLSizeAndAlign *outSizeAndAlign);
