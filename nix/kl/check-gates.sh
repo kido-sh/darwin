@@ -13,7 +13,8 @@ set -euo pipefail
 usage() {
   cat >&2 <<'EOF'
 usage: check-gates.sh --root DIR --pkg-name NAME --arch arm64|arm64e --license SPDX \
-                      --base-dylibs FILE --otool PATH --objdump PATH [--allowed-dep PATH]...
+                      --base-dylibs FILE --otool PATH --objdump PATH \
+                      [--allow-copyleft] [--allowed-dep PATH]...
 EOF
   exit 2
 }
@@ -32,6 +33,7 @@ LICENSE_EXPR=""
 BASE_DYLIBS=""
 OTOOL=""
 OBJDUMP=""
+ALLOW_COPYLEFT=0
 ALLOWED_DEPS=()
 
 while [ $# -gt 0 ]; do
@@ -43,6 +45,7 @@ while [ $# -gt 0 ]; do
     --base-dylibs) require_arg $# "$1"; BASE_DYLIBS="$2"; shift 2 ;;
     --otool) require_arg $# "$1"; OTOOL="$2"; shift 2 ;;
     --objdump) require_arg $# "$1"; OBJDUMP="$2"; shift 2 ;;
+    --allow-copyleft) ALLOW_COPYLEFT=1; shift ;;
     --allowed-dep) require_arg $# "$1"; ALLOWED_DEPS+=("$2"); shift 2 ;;
     *) echo "check-gates: unknown argument: $1" >&2; usage ;;
   esac
@@ -81,15 +84,20 @@ fail() {
 # Validate characters (hyphen at end so no unintended ASCII range), balanced
 # parentheses, proper binary operator grammar, and allowlist separation between
 # base licenses and WITH exceptions.
-spdx_err=$(SPDX_EXPR="$LICENSE_EXPR" LC_ALL=C awk '
+spdx_err=$(SPDX_EXPR="$LICENSE_EXPR" ALLOW_COPYLEFT="$ALLOW_COPYLEFT" LC_ALL=C awk '
   BEGIN {
     expr = ENVIRON["SPDX_EXPR"];
+    allow_copyleft = ENVIRON["ALLOW_COPYLEFT"] + 0;
     if (length(expr) == 0 || expr ~ /[^A-Za-z0-9.+_ ()-]/) {
       print "invalid characters in SPDX expression";
       exit 1;
     }
     split("Apache-2.0 MIT BSD-2-Clause BSD-2-Clause-FreeBSD BSD-3-Clause 0BSD PSF-2.0 Zlib ISC blessing LicenseRef-Public-Domain APSL-2.0 MPL-2.0", base_arr, " ");
     for (i in base_arr) allowed_base[base_arr[i]] = 1;
+    if (allow_copyleft == 1) {
+      split("GPL-2.0-only GPL-2.0-or-later GPL-3.0-or-later", gpl_arr, " ");
+      for (i in gpl_arr) allowed_base[gpl_arr[i]] = 1;
+    }
     split("LLVM-exception Swift-exception", exc_arr, " ");
     for (i in exc_arr) allowed_exc[exc_arr[i]] = 1;
 
@@ -148,14 +156,23 @@ license_doc="$ROOT/usr/share/doc/kl/$PKG_NAME/LICENSE"
 [ -f "$license_doc" ] && [ ! -L "$license_doc" ] && [ -s "$license_doc" ] || \
   fail "Gate 4: missing or empty upstream license file at usr/share/doc/kl/$PKG_NAME/LICENSE"
 
-echo "Gate 4 PASS [$PKG_NAME/$ARCH]: SPDX '$LICENSE_EXPR' allowlisted, license text present"
+if [ "$ALLOW_COPYLEFT" -eq 1 ]; then
+  source_offer="$ROOT/usr/share/doc/kl/$PKG_NAME/SOURCE-OFFER.txt"
+  [ -f "$source_offer" ] && [ ! -L "$source_offer" ] && [ -s "$source_offer" ] || \
+    fail "Gate 4: copyleft package missing usr/share/doc/kl/$PKG_NAME/SOURCE-OFFER.txt"
+  grep -q 'https://kl\.kido\.sh/sources/' "$source_offer" || \
+    fail "Gate 4: SOURCE-OFFER.txt must point to corresponding source under https://kl.kido.sh/sources/"
+  echo "Gate 4 PASS [$PKG_NAME/$ARCH]: copyleft CLI SPDX '$LICENSE_EXPR' verified, LICENSE + SOURCE-OFFER.txt present"
+else
+  echo "Gate 4 PASS [$PKG_NAME/$ARCH]: SPDX '$LICENSE_EXPR' allowlisted, license text present"
+fi
 
 # ---------------------------------------------------------------------------
 # Managed-directory confinement, symlink safety, and case-collision checks
 # ---------------------------------------------------------------------------
 is_managed_path() {
   case "$1" in
-    usr/lib/*|usr/libexec/*|usr/bin/*|usr/share/*|System/Library/Frameworks/*|System/Library/PrivateFrameworks/*)
+    bin/*|usr/lib/*|usr/libexec/*|usr/bin/*|usr/share/*|System/Library/Frameworks/*|System/Library/PrivateFrameworks/*)
       return 0 ;;
     *)
       return 1 ;;
@@ -164,7 +181,7 @@ is_managed_path() {
 
 is_managed_ancestor() {
   case "$1" in
-    usr|usr/lib|usr/libexec|usr/bin|usr/share|System|System/Library|System/Library/Frameworks|System/Library/PrivateFrameworks)
+    bin|usr|usr/lib|usr/libexec|usr/bin|usr/share|System|System/Library|System/Library/Frameworks|System/Library/PrivateFrameworks)
       return 0 ;;
     *)
       return 1 ;;
@@ -364,6 +381,17 @@ while IFS= read -r rel; do
 
   [ "$rp_count" -eq 0 ] || fail "Gate 1: '$rel' carries disallowed LC_RPATH ($rp_count found)"
   [ "$env_count" -eq 0 ] || fail "Gate 1: '$rel' carries disallowed LC_DYLD_ENVIRONMENT ($env_count found)"
+
+  if [ "$ALLOW_COPYLEFT" -eq 1 ]; then
+    case "$rel" in
+      usr/lib/*|System/Library/*|*.dylib|*.framework/*)
+        fail "Gate 4: copyleft package '$PKG_NAME' may not install shared libraries or frameworks ('$rel')"
+        ;;
+    esac
+    if [ "$filetype" != "EXECUTE" ]; then
+      fail "Gate 4: copyleft package '$PKG_NAME' may only ship standalone EXECUTE binaries (found '$filetype' in '$rel')"
+    fi
+  fi
 
   if [ "$filetype" = "DYLIB" ]; then
     [ "$id_count" -eq 1 ] || fail "Gate 1: dylib '$rel' must have exactly 1 LC_ID_DYLIB (found $id_count)"

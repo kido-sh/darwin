@@ -205,6 +205,38 @@ let
         klLibffi = libffi;
         klLibxml2 = libxml2;
       };
+      jq = pkgs.callPackage ./jq.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch;
+        libSystem = darwin.libSystemArm64Build;
+        inherit (pkgs) jq oniguruma;
+      };
+      openssh = pkgs.callPackage ./openssh.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch;
+        libSystem = darwin.libSystemArm64Build;
+        libz = darwin.libzDylibArm64Build;
+        zlibDev = pkgs.zlib.dev;
+        libressl = darwin.libresslArm64eBuild;
+        inherit (pkgs) openssh;
+      };
+      bash = pkgs.callPackage ./bash.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch;
+        libSystem = darwin.libSystemArm64Build;
+        libiconv = darwin.iconvArm64eBuild;
+        ncursesDylib = darwin.ncursesDylibArm64Build;
+        inherit (pkgs) bash;
+      };
+      git = pkgs.callPackage ./git.nix {
+        inherit darwinCrossToolchain nativeLd appleSdk arch;
+        libSystem = darwin.libSystemArm64Build;
+        libz = darwin.libzDylibArm64Build;
+        zlibDev = pkgs.zlib.dev;
+        libiconv = darwin.iconvArm64eBuild;
+        expat = darwin.expatArm64eBuild;
+        libressl = darwin.libresslArm64eBuild;
+        curl = darwin.curlArm64Build;
+        curlDev = pkgs.curl.dev;
+        inherit (pkgs) git;
+      };
       standard = pkgs.callPackage ./standard.nix {
         inherit darwinCrossToolchain arch libffi libxml2 python3;
       };
@@ -225,48 +257,72 @@ let
         swiftCryptoNetwork
         accelerate
         darwinSdk
+        jq
+        openssh
         standard
       ];
-      catalogJson = builtins.toJSON {
-        inherit arch;
-        packages = map (p: p.kl // { dir = "packages/${p.kl.name}"; }) packagesList;
-      };
-      all = pkgs.runCommand "kido-kl-all-${arch}" {
-        passthru = {
-          inherit
-            arch
-            libffi
-            libxml2
-            libxslt
-            libarchive
-            libpcre2
-            libpcre
-            libpcap
-            libxar
-            libpam
-            python3
-            swiftRuntime
-            combine
-            swiftOverlays
-            libswiftUIKit
-            swiftCryptoNetwork
-            libswiftAppKit
-            swiftui
-            accelerate
-            darwinSdk
-            standard
-            ;
-        };
-      } ''
-        mkdir -p "$out/packages"
-        ${lib.concatMapStringsSep "\n" (p: ''
-          ln -s "${p}" "$out/packages/${p.kl.name}"
-        '') packagesList}
-        cat > "$out/manifest.json" <<'EOF'
-${catalogJson}
+      copyleftCliPackagesList =
+        [ bash ]
+        # Base /usr/lib/libcurl.4.dylib is arm64-only, so git (which links libcurl
+        # for HTTPS remotes) is built for arm64 only (runs on both arm64 and arm64e).
+        ++ lib.optionals (arch == "arm64") [ git ];
+      mkCatalog = name: list:
+        let
+          json = builtins.toJSON {
+            inherit arch;
+            packages = map (p: p.kl // { dir = "packages/${p.kl.name}"; }) list;
+          };
+          sourcePkgs = lib.filter (p: p ? correspondingSource) list;
+        in
+        pkgs.runCommand "kido-${name}-${arch}" {
+          passthru = {
+            inherit
+              arch
+              libffi
+              libxml2
+              libxslt
+              libarchive
+              libpcre2
+              libpcre
+              libpcap
+              libxar
+              libpam
+              python3
+              swiftRuntime
+              combine
+              swiftOverlays
+              libswiftUIKit
+              swiftCryptoNetwork
+              libswiftAppKit
+              swiftui
+              accelerate
+              darwinSdk
+              jq
+              openssh
+              bash
+              git
+              standard
+              ;
+          };
+        } ''
+          mkdir -p "$out/packages"
+          ${lib.concatMapStringsSep "\n" (p: ''
+            ln -s "${p}" "$out/packages/${p.kl.name}"
+          '') list}
+          ${lib.optionalString (sourcePkgs != [ ]) ''
+            mkdir -p "$out/sources"
+            ${lib.concatMapStringsSep "\n" (p: ''
+              ln -s "${p.correspondingSource}" "$out/sources/${p.kl.sourceDir}"
+            '') sourcePkgs}
+          ''}
+          cat > "$out/manifest.json" <<'EOF'
+${json}
 EOF
-        chmod 644 "$out/manifest.json"
-      '';
+          chmod 644 "$out/manifest.json"
+        '';
+      all = mkCatalog "kl-all" packagesList;
+      cliCopyleft = mkCatalog "kl-cli-copyleft" copyleftCliPackagesList;
+      allWithCli = mkCatalog "kl-all-with-cli" (packagesList ++ copyleftCliPackagesList);
     in
     {
       inherit
@@ -289,8 +345,14 @@ EOF
         swiftui
         accelerate
         darwinSdk
+        jq
+        openssh
+        bash
+        git
         standard
         all
+        cliCopyleft
+        allWithCli
         ;
     };
 in

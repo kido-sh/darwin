@@ -94,8 +94,14 @@
         kl-swift-crypto-network = kl.arm64.swiftCryptoNetwork;
         kl-accelerate = kl.arm64.accelerate;
         kl-darwin-sdk = kl.arm64.darwinSdk;
+        kl-jq = kl.arm64.jq;
+        kl-openssh = kl.arm64.openssh;
+        kl-bash = kl.arm64.bash;
+        kl-git = kl.arm64.git;
         kl-standard = kl.arm64.standard;
         kl-all = kl.arm64.all;
+        kl-cli-copyleft = kl.arm64.cliCopyleft;
+        kl-all-with-cli = kl.arm64.allWithCli;
         kl-arm64e-libffi = kl.arm64e.libffi;
         kl-arm64e-libxml2 = kl.arm64e.libxml2;
         kl-arm64e-libxslt = kl.arm64e.libxslt;
@@ -112,8 +118,13 @@
         kl-arm64e-swift-crypto-network = kl.arm64e.swiftCryptoNetwork;
         kl-arm64e-accelerate = kl.arm64e.accelerate;
         kl-arm64e-darwin-sdk = kl.arm64e.darwinSdk;
+        kl-arm64e-jq = kl.arm64e.jq;
+        kl-arm64e-openssh = kl.arm64e.openssh;
+        kl-arm64e-bash = kl.arm64e.bash;
         kl-arm64e-standard = kl.arm64e.standard;
         kl-arm64e-all = kl.arm64e.all;
+        kl-arm64e-cli-copyleft = kl.arm64e.cliCopyleft;
+        kl-arm64e-all-with-cli = kl.arm64e.allWithCli;
       };
     };
 }
