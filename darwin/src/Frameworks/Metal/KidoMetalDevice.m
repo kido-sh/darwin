@@ -1476,6 +1476,201 @@ MTLRemoveDeviceObserver(id observer)
 
 @end
 
+/* --- Architecture Name Mapping --- */
+
+static inline int
+KidoASCIIToLower(unsigned char c)
+{
+    return (c >= 'A' && c <= 'Z') ? (int)(c - 'A' + 'a') : (int)c;
+}
+
+static inline BOOL
+KidoASCIIIsAlnum(unsigned char c)
+{
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+static BOOL
+KidoASCIIContainsCI(const char *haystack, const char *needle)
+{
+    if (!haystack || !needle || !needle[0])
+        return NO;
+    size_t nLen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nLen && p[i] != '\0' &&
+               KidoASCIIToLower((unsigned char)p[i]) == KidoASCIIToLower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nLen)
+            return YES;
+    }
+    return NO;
+}
+
+static BOOL
+KidoASCIIContainsWordCI(const char *haystack, const char *word)
+{
+    if (!haystack || !word || !word[0])
+        return NO;
+    size_t wLen = strlen(word);
+    for (const char *p = haystack; *p; p++) {
+        if (p > haystack && KidoASCIIIsAlnum((unsigned char)p[-1]))
+            continue;
+        size_t i = 0;
+        while (i < wLen && p[i] != '\0' &&
+               KidoASCIIToLower((unsigned char)p[i]) == KidoASCIIToLower((unsigned char)word[i])) {
+            i++;
+        }
+        if (i == wLen && !KidoASCIIIsAlnum((unsigned char)p[wLen]))
+            return YES;
+    }
+    return NO;
+}
+
+static BOOL
+KidoIsTranslatedBackendName(const char *name)
+{
+    static const char *const kTranslatedMarkers[] = {
+        "vulkan", "webgpu", "air2", "lavapipe", "llvmpipe",
+        "swiftshader", "moltenvk", "honeykrisp", "kosmickrisp",
+        "virtio", "virtual",
+    };
+    if (!name || !name[0])
+        return NO;
+    for (size_t i = 0; i < sizeof(kTranslatedMarkers) / sizeof(kTranslatedMarkers[0]); i++) {
+        if (KidoASCIIContainsCI(name, kTranslatedMarkers[i]))
+            return YES;
+    }
+    return NO;
+}
+
+static BOOL
+KidoParseAppleMSeries(const char *name, unsigned int *outSeries, char *outTier)
+{
+    if (!name || !outSeries || !outTier)
+        return NO;
+    for (const char *p = name; *p; p++) {
+        if (p > name && KidoASCIIIsAlnum((unsigned char)p[-1]))
+            continue;
+        if (KidoASCIIToLower((unsigned char)p[0]) != 'a' ||
+            KidoASCIIToLower((unsigned char)p[1]) != 'p' ||
+            KidoASCIIToLower((unsigned char)p[2]) != 'p' ||
+            KidoASCIIToLower((unsigned char)p[3]) != 'l' ||
+            KidoASCIIToLower((unsigned char)p[4]) != 'e') {
+            continue;
+        }
+        const char *q = p + 5;
+        if (*q != ' ' && *q != '\t')
+            continue;
+        while (*q == ' ' || *q == '\t')
+            q++;
+        if (KidoASCIIToLower((unsigned char)*q) != 'm')
+            continue;
+        q++;
+        if (*q < '1' || *q > '9')
+            continue;
+        unsigned int series = (unsigned int)(*q - '0');
+        q++;
+        if (*q >= '0' && *q <= '9') {
+            series = series * 10u + (unsigned int)(*q - '0');
+            q++;
+        }
+        if (KidoASCIIIsAlnum((unsigned char)*q))
+            continue;
+        char tier = 'g';
+        if (KidoASCIIContainsWordCI(q, "ultra"))
+            tier = 'd';
+        else if (KidoASCIIContainsWordCI(q, "max") || KidoASCIIContainsWordCI(q, "pro"))
+            tier = 's';
+        *outSeries = series;
+        *outTier = tier;
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL
+KidoIsAppleASeriesName(const char *name)
+{
+    if (!name)
+        return NO;
+    for (const char *p = name; *p; p++) {
+        if (p > name && KidoASCIIIsAlnum((unsigned char)p[-1]))
+            continue;
+        if (KidoASCIIToLower((unsigned char)p[0]) != 'a' ||
+            KidoASCIIToLower((unsigned char)p[1]) != 'p' ||
+            KidoASCIIToLower((unsigned char)p[2]) != 'p' ||
+            KidoASCIIToLower((unsigned char)p[3]) != 'l' ||
+            KidoASCIIToLower((unsigned char)p[4]) != 'e') {
+            continue;
+        }
+        const char *q = p + 5;
+        if (*q != ' ' && *q != '\t')
+            continue;
+        while (*q == ' ' || *q == '\t')
+            q++;
+        if (KidoASCIIToLower((unsigned char)*q) == 'a' && q[1] >= '1' && q[1] <= '9')
+            return YES;
+    }
+    return NO;
+}
+
+NSString *
+KidoMTLArchitectureNameForDeviceInfo(const struct kmtl_device_info *info)
+{
+    static const uint64_t kAppleFamilyMask =
+        KMTL_FAM_APPLE1 | KMTL_FAM_APPLE2 | KMTL_FAM_APPLE3 |
+        KMTL_FAM_APPLE4 | KMTL_FAM_APPLE5 | KMTL_FAM_APPLE6 |
+        KMTL_FAM_APPLE7 | KMTL_FAM_APPLE8 | KMTL_FAM_APPLE9 |
+        KMTL_FAM_APPLE10;
+
+    if (!info || (info->gpu_family_mask & kAppleFamilyMask) == 0)
+        return @"kido_vulkan_gpu";
+
+    char nameBuf[sizeof(info->name)];
+    memcpy(nameBuf, info->name, sizeof(nameBuf));
+    nameBuf[sizeof(nameBuf) - 1] = '\0';
+
+    if (KidoIsTranslatedBackendName(nameBuf))
+        return @"kido_vulkan_gpu";
+
+    unsigned int famGen = 13u;
+    unsigned int maxGen = 13u;
+    if (info->gpu_family_mask & KMTL_FAM_APPLE10) {
+        famGen = 17u;
+        maxGen = 18u;
+    } else if (info->gpu_family_mask & KMTL_FAM_APPLE9) {
+        famGen = 16u;
+        maxGen = 16u;
+    } else if (info->gpu_family_mask & KMTL_FAM_APPLE8) {
+        famGen = 14u;
+        maxGen = 14u;
+    }
+
+    /* Non-native backends without native metallib pass-through stay strictly on
+     * mobile 'p' architecture names capped at g17p so tensor-op / NAX paths
+     * are never enabled on translated shader pipelines. */
+    if ((info->flags & KMTL_FEAT_NATIVE_METALLIB) == 0)
+        return [NSString stringWithFormat:@"applegpu_g%up", famGen];
+
+    unsigned int mSeries = 0u;
+    char tier = 'g';
+    if (KidoParseAppleMSeries(nameBuf, &mSeries, &tier)) {
+        unsigned int gen = 12u + mSeries;
+        if (gen < 13u)
+            gen = 13u;
+        if (gen > maxGen)
+            gen = maxGen;
+        return [NSString stringWithFormat:@"applegpu_g%u%c", gen, tier];
+    }
+
+    if (!KidoIsAppleASeriesName(nameBuf) && (info->gpu_family_mask & KMTL_FAM_MAC2) != 0)
+        return [NSString stringWithFormat:@"applegpu_g%ug", famGen];
+
+    return [NSString stringWithFormat:@"applegpu_g%up", famGen];
+}
+
 /* --- KidoMTLDevice --- */
 
 @implementation KidoMTLDevice
@@ -1495,15 +1690,7 @@ MTLRemoveDeviceObserver(id observer)
         _leaseMinNs = slotInfo->lease_min_ns;
         _info.name[sizeof(_info.name) - 1] = '\0';
         _name = [[NSString alloc] initWithUTF8String:_info.name[0] ? _info.name : "VirtioMetal GPU"];
-        NSString *archName = @"kido_vulkan_gpu";
-        if (_info.gpu_family_mask & KMTL_FAM_APPLE10)
-            archName = @"applegpu_g17p";
-        else if (_info.gpu_family_mask & KMTL_FAM_APPLE9)
-            archName = @"applegpu_g16p";
-        else if (_info.gpu_family_mask & KMTL_FAM_APPLE8)
-            archName = @"applegpu_g14p";
-        else if (_info.gpu_family_mask & KMTL_FAM_APPLE1)
-            archName = @"applegpu_g13p";
+        NSString *archName = KidoMTLArchitectureNameForDeviceInfo(&_info);
         _architecture = [[MTLArchitecture alloc] initWithName:archName];
         [self kidoInitCompletionPage];
     }

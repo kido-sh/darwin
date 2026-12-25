@@ -232,6 +232,7 @@ typedef NS_ENUM(NSUInteger, MTLLanguageVersion) {
     MTLLanguageVersion3_1 = (3 << 16) + 1,
     MTLLanguageVersion3_2 = (3 << 16) + 2,
     MTLLanguageVersion4_0 = (4 << 16) + 0,
+    MTLLanguageVersion4_1 = (4 << 16) + 1,
 };
 
 typedef NS_ENUM(NSUInteger, MTLPixelFormat) {

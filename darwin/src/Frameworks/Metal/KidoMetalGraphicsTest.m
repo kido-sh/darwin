@@ -16,6 +16,7 @@
 #include <sys/time.h>
 
 @interface KidoMTLDevice (GfxTestMethods)
+- (MTLArchitecture *)architecture;
 - (id)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options;
 - (id)newCommandQueue;
 - (id)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error;
@@ -115,6 +116,7 @@ typedef struct {
     uint32_t waitQueueCount;
     uint32_t mapCompletionCalls;
     uint32_t nextCompSlot;
+    uint32_t lastLanguageVersion;
     BOOL failWaitWithGpuError;
     uint8_t *lastStream;
     size_t lastStreamLen;
@@ -202,10 +204,16 @@ mockRPC(void *ctx, io_connect_t conn, const struct kmtl_uc_call *call, struct km
         resp->arg1 = (call->req.arg0 + 16383ULL) & ~16383ULL;
         break;
     }
-    case KMTL_OP_CREATE_LIBRARY_SOURCE:
+    case KMTL_OP_CREATE_LIBRARY_SOURCE: {
+        if (call->in_len >= sizeof(struct kmtl_compile_opts)) {
+            struct kmtl_compile_opts co;
+            memcpy(&co, (const void *)(uintptr_t)call->in_ptr, sizeof(co));
+            m->lastLanguageVersion = co.language_version;
+        }
         resp->status = KMTL_OK;
         resp->handle = ++m->nextHandle;
         break;
+    }
     case KMTL_OP_CREATE_FUNCTION: {
         const uint8_t *in = (const uint8_t *)(uintptr_t)call->in_ptr;
         struct kmtl_function_req fr;
@@ -975,6 +983,111 @@ main(void)
         assert(inResp.count == 2u && inResp.pending == 0u);
         assert(inEvs[0].type == KMTL_IN_EV_KEY_DOWN && inEvs[0].code == 12u);
         assert(inEvs[1].type == KMTL_IN_EV_PTR_MOVE && inEvs[1].dx_q16 == 65536);
+
+        /* 8. Architecture name mapping (native Apple Silicon vs Vulkan/WebGPU)
+         *    and MTLLanguageVersion4_1 enum + wire forwarding. */
+        {
+            struct kmtl_device_info di;
+            memset(&di, 0, sizeof(di));
+            const uint64_t famA7 = KMTL_FAM_APPLE1 | KMTL_FAM_APPLE7 | KMTL_FAM_COMMON3 | KMTL_FAM_MAC2;
+            const uint64_t famA8 = famA7 | KMTL_FAM_APPLE8;
+            const uint64_t famA9 = famA8 | KMTL_FAM_APPLE9 | KMTL_FAM_METAL3;
+            const uint64_t famA10 = famA9 | KMTL_FAM_APPLE10 | KMTL_FAM_METAL4;
+            const uint32_t nativeFlags = KMTL_FEAT_UNIFIED_MEMORY | KMTL_FEAT_NATIVE_METALLIB;
+
+            /* Native desktop Apple Silicon pass-through maps to g13..g18 + g/s/d. */
+            di.flags = nativeFlags;
+            di.gpu_family_mask = famA7;
+            strlcpy(di.name, "Apple M1", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g13g"]);
+
+            di.gpu_family_mask = famA8;
+            strlcpy(di.name, "Apple M2 Pro", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g14s"]);
+
+            di.gpu_family_mask = famA9;
+            strlcpy(di.name, "Apple M3", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g15g"]);
+            strlcpy(di.name, "Apple M4 Max", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g16s"]);
+
+            di.gpu_family_mask = famA10;
+            strlcpy(di.name, "Apple M5", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g17g"]);
+            strlcpy(di.name, "Apple M5 Pro", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g17s"]);
+            strlcpy(di.name, "Apple M5 Ultra", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g17d"]);
+            strlcpy(di.name, "Apple M6", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g18g"]);
+            strlcpy(di.name, "Apple M6 Pro", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g18s"]);
+            strlcpy(di.name, "Apple M6 Ultra", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g18d"]);
+
+            /* Generic desktop fallback with KMTL_FAM_MAC2 reports desktop 'g', not mobile 'p'. */
+            strlcpy(di.name, "Apple Silicon GPU", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g17g"]);
+
+            /* Capability masking caps chip generation to gpu_family_mask ceiling (NAX off). */
+            di.gpu_family_mask = famA9;
+            strlcpy(di.name, "Apple M5 Pro", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g16s"]);
+
+            /* Mobile Apple A-series and non-Mac2 Apple10 stay on mobile 'p' (NAX off on G17). */
+            di.gpu_family_mask = KMTL_FAM_APPLE10 | KMTL_FAM_COMMON3 | KMTL_FAM_METAL4;
+            strlcpy(di.name, "Apple A18 Pro", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g17p"]);
+
+            /* Non-pass-through backends (Vulkan, WebGPU, air2, or missing native metallib)
+             * MUST NEVER report a NAX-enabled desktop G17/G18 architecture. */
+            di.flags = nativeFlags;
+            di.gpu_family_mask = KMTL_FAM_COMMON1 | KMTL_FAM_COMMON2 | KMTL_FAM_COMMON3 | KMTL_FAM_METAL3;
+            strlcpy(di.name, "Generic GPU (Vulkan)", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"kido_vulkan_gpu"]);
+
+            strlcpy(di.name, "kido WebGPU Virtual Metal GPU", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"kido_vulkan_gpu"]);
+
+            /* Translated backend name stays kido_vulkan_gpu even if Apple family bits are set. */
+            di.gpu_family_mask = famA10;
+            strlcpy(di.name, "Apple M5 (Vulkan)", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"kido_vulkan_gpu"]);
+            strlcpy(di.name, "Apple M6 (Honeykrisp) (Vulkan)", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"kido_vulkan_gpu"]);
+
+            /* Missing KMTL_FEAT_NATIVE_METALLIB stays strictly NAX-off ('g17p'). */
+            di.flags = KMTL_FEAT_UNIFIED_MEMORY;
+            di.gpu_family_mask = famA10;
+            strlcpy(di.name, "Apple M5 Pro", sizeof(di.name));
+            assert([KidoMTLArchitectureNameForDeviceInfo(&di) isEqualToString:@"applegpu_g17p"]);
+
+            /* NULL info safety and KidoMTLDevice.architecture property plumbing. */
+            assert([KidoMTLArchitectureNameForDeviceInfo(NULL) isEqualToString:@"kido_vulkan_gpu"]);
+            di.flags = nativeFlags;
+            di.gpu_family_mask = famA10;
+            strlcpy(di.name, "Apple M5 Pro", sizeof(di.name));
+            KidoMTLDevice *nativeDev = [[KidoMTLDevice alloc] initWithConnect:MACH_PORT_NULL info:&di];
+            assert(nativeDev != nil);
+            assert([[nativeDev architecture].name isEqualToString:@"applegpu_g17s"]);
+            [nativeDev release];
+
+            /* MTLLanguageVersion4_1 enum value, MTLCompileOptions copy, and RPC wire forwarding. */
+            assert((NSUInteger)MTLLanguageVersion4_1 == (((NSUInteger)4u << 16) | 1u));
+            MTLCompileOptions *opts41 = [[MTLCompileOptions alloc] init];
+            opts41.languageVersion = MTLLanguageVersion4_1;
+            assert(opts41.languageVersion == MTLLanguageVersion4_1);
+            MTLCompileOptions *opts41Copy = [opts41 copy];
+            assert(opts41Copy.languageVersion == MTLLanguageVersion4_1);
+            NSError *lib41Err = nil;
+            gMock.lastLanguageVersion = 0;
+            id lib41 = [gfxDev newLibraryWithSource:@"kernel void k() {}" options:opts41Copy error:&lib41Err];
+            assert(lib41 != nil && lib41Err == nil);
+            assert(gMock.lastLanguageVersion == (uint32_t)MTLLanguageVersion4_1);
+            [lib41 release];
+            [opts41Copy release];
+            [opts41 release];
+        }
 
         [gq release];
         [indBuf release];
