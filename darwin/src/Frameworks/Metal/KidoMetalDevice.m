@@ -2019,10 +2019,133 @@ KidoRangeOverlapsLocked(const KidoMTLBufferRangeEntry *entries, size_t count,
         _bufRanges[insertIdx].endAddr = base + span;
     _bufRanges[insertIdx].handle = [buf kidoHandle];
     _bufRanges[insertIdx].buffer = buf;
+    _bufRanges[insertIdx].isAccelStruct = 0u;
     _bufRangeCount++;
     __atomic_add_fetch(&_bufAddrGen, 1ULL, __ATOMIC_RELEASE);
     pthread_mutex_unlock(&_bufAddrLock);
     return (MTLGPUAddress)base;
+}
+
+- (MTLGPUAddress)kidoRegisterAccelStructHandle:(uint64_t)handle
+                                          size:(uint64_t)size
+                                 preferredAddr:(MTLGPUAddress)preferredAddr
+{
+    static const uint64_t kGpuVAAlign = 4096ULL;
+    if (handle == 0)
+        return 0;
+
+    uint64_t span = (size > 0) ? size : kGpuVAAlign;
+    if (span > UINT64_MAX - (kGpuVAAlign - 1ULL))
+        return 0;
+    span = (span + (kGpuVAAlign - 1ULL)) & ~(kGpuVAAlign - 1ULL);
+
+    pthread_mutex_lock(&_bufAddrLock);
+    uint64_t base = 0;
+    size_t insertIdx = 0;
+    BOOL chosen = NO;
+
+    if (preferredAddr != 0 && (uint64_t)preferredAddr <= UINT64_MAX - span &&
+        !KidoRangeOverlapsLocked(_bufRanges, _bufRangeCount,
+                                 (uint64_t)preferredAddr, (uint64_t)preferredAddr + span, &insertIdx)) {
+        base = (uint64_t)preferredAddr;
+        chosen = YES;
+    }
+
+    if (!chosen) {
+        uint64_t cand = _nextGpuVA ? _nextGpuVA : KMTL_PRIV_GPU_BASE;
+        if (cand > UINT64_MAX - span) {
+            pthread_mutex_unlock(&_bufAddrLock);
+            return 0;
+        }
+        while (KidoRangeOverlapsLocked(_bufRanges, _bufRangeCount, cand, cand + span, &insertIdx)) {
+            if (insertIdx < _bufRangeCount && _bufRanges[insertIdx].endAddr > cand)
+                cand = _bufRanges[insertIdx].endAddr;
+            else if (insertIdx > 0 && _bufRanges[insertIdx - 1].endAddr > cand)
+                cand = _bufRanges[insertIdx - 1].endAddr;
+            else
+                cand += span;
+            cand = (cand + (kGpuVAAlign - 1ULL)) & ~(kGpuVAAlign - 1ULL);
+            if (cand > UINT64_MAX - span) {
+                pthread_mutex_unlock(&_bufAddrLock);
+                return 0;
+            }
+        }
+        base = cand;
+        _nextGpuVA = cand + span;
+    }
+
+    if (_bufRangeCount == _bufRangeCap) {
+        size_t nc = _bufRangeCap ? (_bufRangeCap * 2u) : 64u;
+        if (nc < _bufRangeCap || nc > (SIZE_MAX / sizeof(KidoMTLBufferRangeEntry))) {
+            pthread_mutex_unlock(&_bufAddrLock);
+            return 0;
+        }
+        KidoMTLBufferRangeEntry *nr = (KidoMTLBufferRangeEntry *)realloc(
+            _bufRanges, nc * sizeof(KidoMTLBufferRangeEntry));
+        if (!nr) {
+            pthread_mutex_unlock(&_bufAddrLock);
+            return 0;
+        }
+        _bufRanges = nr;
+        _bufRangeCap = nc;
+    }
+
+    if (insertIdx < _bufRangeCount) {
+        memmove(&_bufRanges[insertIdx + 1], &_bufRanges[insertIdx],
+                (_bufRangeCount - insertIdx) * sizeof(KidoMTLBufferRangeEntry));
+    }
+    _bufRanges[insertIdx].baseAddr = base;
+    _bufRanges[insertIdx].endAddr = base + span;
+    _bufRanges[insertIdx].handle = handle;
+    _bufRanges[insertIdx].buffer = nil;
+    _bufRanges[insertIdx].isAccelStruct = 1u;
+    _bufRangeCount++;
+    __atomic_add_fetch(&_bufAddrGen, 1ULL, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&_bufAddrLock);
+    return (MTLGPUAddress)base;
+}
+
+- (void)kidoUnregisterAccelStructHandle:(uint64_t)handle addr:(MTLGPUAddress)addr
+{
+    if (handle == 0)
+        return;
+    pthread_mutex_lock(&_bufAddrLock);
+    size_t idx = KidoLowerBoundRange(_bufRanges, _bufRangeCount, (uint64_t)addr);
+    BOOL found = (idx < _bufRangeCount && _bufRanges[idx].isAccelStruct && _bufRanges[idx].handle == handle);
+    if (!found) {
+        for (size_t i = 0; i < _bufRangeCount; i++) {
+            if (_bufRanges[i].isAccelStruct && _bufRanges[i].handle == handle) {
+                idx = i;
+                found = YES;
+                break;
+            }
+        }
+    }
+    if (found) {
+        _bufRangeCount--;
+        if (idx < _bufRangeCount) {
+            memmove(&_bufRanges[idx], &_bufRanges[idx + 1],
+                    (_bufRangeCount - idx) * sizeof(KidoMTLBufferRangeEntry));
+        }
+        __atomic_add_fetch(&_bufAddrGen, 1ULL, __ATOMIC_RELEASE);
+    }
+    pthread_mutex_unlock(&_bufAddrLock);
+}
+
+- (BOOL)kidoIsAccelStructHandle:(uint64_t)handle
+{
+    if (handle == 0)
+        return NO;
+    BOOL found = NO;
+    pthread_mutex_lock(&_bufAddrLock);
+    for (size_t i = 0; i < _bufRangeCount; i++) {
+        if (_bufRanges[i].isAccelStruct && _bufRanges[i].handle == handle) {
+            found = YES;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&_bufAddrLock);
+    return found;
 }
 
 - (void)kidoUnregisterBuffer:(KidoMTLBuffer *)buf
@@ -2065,6 +2188,7 @@ KidoRangeOverlapsLocked(const KidoMTLBufferRangeEntry *entries, size_t count,
                    outEndAddr:(uint64_t *)outEndAddr
                   outAddrGen:(uint64_t *)outAddrGen
                  outNoCopyBuf:(KidoMTLBuffer * __autoreleasing *)outNoCopyBuf
+             outIsAccelStruct:(BOOL *)outIsAccelStruct
 {
     if (addr == 0)
         return NO;
@@ -2091,8 +2215,9 @@ KidoRangeOverlapsLocked(const KidoMTLBufferRangeEntry *entries, size_t count,
     uint64_t h = _bufRanges[cand].handle;
     uint64_t off = (uint64_t)addr - base;
     uint64_t gen = __atomic_load_n(&_bufAddrGen, __ATOMIC_RELAXED);
+    BOOL isAS = _bufRanges[cand].isAccelStruct != 0;
     KidoMTLBuffer *ncBuf = nil;
-    if (outNoCopyBuf && _bufRanges[cand].buffer && [_bufRanges[cand].buffer hasNoCopyPointer])
+    if (outNoCopyBuf && !isAS && _bufRanges[cand].buffer && [_bufRanges[cand].buffer hasNoCopyPointer])
         ncBuf = [_bufRanges[cand].buffer retain];
     pthread_mutex_unlock(&_bufAddrLock);
 
@@ -2108,7 +2233,27 @@ KidoRangeOverlapsLocked(const KidoMTLBufferRangeEntry *entries, size_t count,
         *outAddrGen = gen;
     if (outNoCopyBuf)
         *outNoCopyBuf = [ncBuf autorelease];
+    if (outIsAccelStruct)
+        *outIsAccelStruct = isAS;
     return YES;
+}
+
+- (BOOL)kidoResolveGPUAddress:(MTLGPUAddress)addr
+                    outHandle:(uint64_t *)outHandle
+                    outOffset:(uint64_t *)outOffset
+                  outBaseAddr:(uint64_t *)outBaseAddr
+                   outEndAddr:(uint64_t *)outEndAddr
+                  outAddrGen:(uint64_t *)outAddrGen
+                 outNoCopyBuf:(KidoMTLBuffer * __autoreleasing *)outNoCopyBuf
+{
+    return [self kidoResolveGPUAddress:addr
+                             outHandle:outHandle
+                             outOffset:outOffset
+                           outBaseAddr:outBaseAddr
+                            outEndAddr:outEndAddr
+                            outAddrGen:outAddrGen
+                          outNoCopyBuf:outNoCopyBuf
+                      outIsAccelStruct:NULL];
 }
 
 - (BOOL)kidoResolveGPUAddress:(MTLGPUAddress)addr
@@ -2206,6 +2351,8 @@ KidoRangeOverlapsLocked(const KidoMTLBufferRangeEntry *entries, size_t count,
 - (BOOL)supportsRenderDynamicLibraries { return (_info.gpu_family_mask & KMTL_FAM_APPLE7) != 0; }
 - (BOOL)supportsRaytracing
 {
+    if ((_info.flags & KMTL_FEAT_RAYTRACING) != 0)
+        return YES;
     if ((_info.flags & KMTL_FEAT_NATIVE_METALLIB) == 0 || KidoMTLDeviceIsTranslatedBackend(&_info))
         return NO;
     return (_info.gpu_family_mask & KMTL_FAM_APPLE7) != 0;

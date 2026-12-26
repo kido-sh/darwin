@@ -15,6 +15,7 @@
 #include <dispatch/dispatch.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <Metal/MTLAccelerationStructureTypes.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -632,6 +633,8 @@ typedef NS_OPTIONS(NSUInteger, MTLBlitOption) {
 @protocol MTLComputeCommandEncoder;
 @protocol MTLBlitCommandEncoder;
 @protocol MTLRenderCommandEncoder;
+@protocol MTLAccelerationStructure;
+@protocol MTLAccelerationStructureCommandEncoder;
 @protocol MTLLibrary;
 @protocol MTLFunction;
 @protocol MTLComputePipelineState;
@@ -1006,6 +1009,7 @@ extern void MTLRemoveDeviceObserver(id observer);
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index;
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index;
+- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure atBufferIndex:(NSUInteger)bufferIndex;
 - (void)setTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index;
 - (void)setTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range;
 - (void)setSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index;
@@ -1120,6 +1124,7 @@ extern void MTLRemoveDeviceObserver(id observer);
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder;
 - (id<MTLBlitCommandEncoder>)blitCommandEncoder;
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)renderPassDescriptor;
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder;
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value;
 - (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value;
 @end
@@ -1133,6 +1138,7 @@ extern void MTLRemoveDeviceObserver(id observer);
 
 @protocol MTLResidencySet;
 @class MTLResidencySetDescriptor;
+@class MTLAccelerationStructureDescriptor;
 @protocol MTL4CommandAllocator;
 @class MTL4CommandAllocatorDescriptor;
 @protocol MTL4CommandQueue;
@@ -1197,8 +1203,13 @@ extern void MTLRemoveDeviceObserver(id observer);
 - (id<MTL4CommandBuffer>)newCommandBuffer;
 - (id<MTL4ArgumentTable>)newArgumentTableWithDescriptor:(MTL4ArgumentTableDescriptor *)descriptor error:(NSError **)error;
 - (id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor error:(NSError **)error;
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor;
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size;
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor;
 @end
 
+#import <Metal/MTLAccelerationStructure.h>
+#import <Metal/MTLAccelerationStructureCommandEncoder.h>
 #import <Metal/MTLResidencySet.h>
 #import <Metal/MTL4.h>
 

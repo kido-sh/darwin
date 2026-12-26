@@ -582,6 +582,7 @@ enum {
     KMTL4_SLOT_NONE     = 0u,
     KMTL4_SLOT_ADDR     = 1u,
     KMTL4_SLOT_RESOURCE = 2u,
+    KMTL4_SLOT_ACCEL    = 3u,
 };
 
 KMTL_EXPORT
@@ -776,6 +777,7 @@ typedef struct KidoMTL4ArgBufSlot {
     uint64_t _emittedSampGen;
 
     uint32_t _emittedBufMask;
+    uint8_t _emittedBufKind[KMTL_MAX_BUFFER_SLOTS];
     uint64_t _emittedBufHandle[KMTL_MAX_BUFFER_SLOTS];
     uint64_t _emittedBufOffset[KMTL_MAX_BUFFER_SLOTS];
     uint64_t _emittedTexMask[2];
@@ -786,6 +788,9 @@ typedef struct KidoMTL4ArgBufSlot {
 - (instancetype)initWithCommandBuffer:(KidoMTL4CommandBuffer *)cmdBuf
                                device:(KidoMTLDevice *)device
                                  sink:(KidoMTL4LowerSink)sink;
+- (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                     scratchBuffer:(MTL4BufferRange)scratchBuffer;
 @end
 
 @interface KidoMTL4RenderCommandEncoder : NSObject <MTL4RenderCommandEncoder> {

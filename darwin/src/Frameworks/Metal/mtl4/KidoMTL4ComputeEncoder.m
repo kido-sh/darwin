@@ -3,12 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #import "KidoMTL4Internal.h"
+#include <stdlib.h>
 #include <string.h>
 
 enum {
-    kMTL4SubNone    = 0u,
-    kMTL4SubCompute = 1u,
-    kMTL4SubBlit    = 2u,
+    kMTL4SubNone        = 0u,
+    kMTL4SubCompute     = 1u,
+    kMTL4SubBlit        = 2u,
+    kMTL4SubAccelStruct = 3u,
 };
 
 @implementation KidoMTL4ComputeCommandEncoder
@@ -62,6 +64,7 @@ enum {
     _emittedTexGen = 0;
     _emittedSampGen = 0;
     _emittedBufMask = 0;
+    memset(_emittedBufKind, 0, sizeof(_emittedBufKind));
     _emittedTexMask[0] = 0;
     _emittedTexMask[1] = 0;
     _emittedSampMask = 0;
@@ -81,7 +84,12 @@ enum {
             [self kidoResetEmittedComputeState];
     }
     struct kmtl_cmd_hdr begHdr;
-    begHdr.op = (target == kMTL4SubCompute) ? KMTL_CMD_BEGIN_COMPUTE : KMTL_CMD_BEGIN_BLIT;
+    if (target == kMTL4SubCompute)
+        begHdr.op = KMTL_CMD_BEGIN_COMPUTE;
+    else if (target == kMTL4SubAccelStruct)
+        begHdr.op = KMTL_CMD_BEGIN_ACCEL_STRUCT;
+    else
+        begHdr.op = KMTL_CMD_BEGIN_BLIT;
     begHdr.flags = 0;
     begHdr.size = (uint32_t)sizeof(begHdr);
     _sink.appendCmd(_sink.ctx, &begHdr, sizeof(begHdr));
@@ -117,12 +125,31 @@ enum {
             uint32_t idx = (uint32_t)__builtin_ctz(mask);
             mask &= mask - 1u;
             uint32_t bit = (1u << idx);
-            uint64_t wantH = (slots[idx].kind != KMTL4_SLOT_NONE) ? slots[idx].handle : 0ULL;
-            uint64_t wantOff = (wantH != 0) ? slots[idx].offset : 0ULL;
+            uint8_t wantKind = slots[idx].kind;
+            uint64_t wantH = (wantKind != KMTL4_SLOT_NONE) ? slots[idx].handle : 0ULL;
+            uint64_t wantOff = (wantH != 0 && wantKind != KMTL4_SLOT_ACCEL) ? slots[idx].offset : 0ULL;
             BOOL wasBound = (_emittedBufMask & bit) != 0;
-            if (wasBound && _emittedBufHandle[idx] == wantH && _emittedBufOffset[idx] == wantOff)
+            uint8_t prevKind = wasBound ? _emittedBufKind[idx] : KMTL4_SLOT_NONE;
+            if (wasBound && prevKind == wantKind &&
+                _emittedBufHandle[idx] == wantH && _emittedBufOffset[idx] == wantOff)
                 continue;
-            if (wasBound && wantH != 0 && _emittedBufHandle[idx] == wantH) {
+            if (wantKind == KMTL4_SLOT_ACCEL) {
+                struct kmtl_cmd_set_accel_struct acmd;
+                acmd.hdr.op = KMTL_CMD_SET_COMPUTE_ACCEL_STRUCT;
+                acmd.hdr.flags = 0;
+                acmd.hdr.size = (uint32_t)sizeof(acmd);
+                acmd.index = idx;
+                acmd.reserved = 0;
+                acmd.as_handle = wantH;
+                _sink.appendCmd(_sink.ctx, &acmd, sizeof(acmd));
+                _emittedBufKind[idx] = wantKind;
+                _emittedBufHandle[idx] = wantH;
+                _emittedBufOffset[idx] = 0;
+                if (wantH != 0)
+                    _emittedBufMask |= bit;
+                else
+                    _emittedBufMask &= ~bit;
+            } else if (wasBound && prevKind == wantKind && wantH != 0 && _emittedBufHandle[idx] == wantH) {
                 struct kmtl_cmd_set_buffer_offset ocmd;
                 ocmd.hdr.op = KMTL_CMD_SET_BUFFER_OFFSET;
                 ocmd.hdr.flags = 0;
@@ -142,6 +169,7 @@ enum {
                 bcmd.buf_handle = wantH;
                 bcmd.offset = wantOff;
                 _sink.appendCmd(_sink.ctx, &bcmd, sizeof(bcmd));
+                _emittedBufKind[idx] = wantKind;
                 _emittedBufHandle[idx] = wantH;
                 _emittedBufOffset[idx] = wantOff;
                 if (wantH != 0)
@@ -741,6 +769,59 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 - (void)insertSplit {}
 - (void)addProtectedContentBarrier {}
 - (void)flushCompressionMetadata {}
+
+- (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                     scratchBuffer:(MTL4BufferRange)scratchBuffer
+{
+    if (_ended || !accelerationStructure || !descriptor || scratchBuffer.bufferAddress == 0)
+        return;
+    if (![_device supportsRaytracing])
+        return;
+    if (![accelerationStructure isKindOfClass:[KidoMTLAccelerationStructure class]])
+        return;
+
+    uint64_t scratchH = 0, scratchOff = 0;
+    BOOL scratchIsAS = NO;
+    if (![_device kidoResolveGPUAddress:scratchBuffer.bufferAddress
+                              outHandle:&scratchH
+                              outOffset:&scratchOff
+                            outBaseAddr:NULL
+                             outEndAddr:NULL
+                            outAddrGen:NULL
+                           outNoCopyBuf:NULL
+                       outIsAccelStruct:&scratchIsAS] || scratchIsAS || scratchH == 0) {
+        return;
+    }
+
+    struct kmtl_cmd_build_accel_struct cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    void *extra = NULL;
+    size_t extraLen = 0;
+    if (!KidoSerializeAccelBuildDescriptor(descriptor, YES, nil, &cmd.desc, &extra, &extraLen))
+        return;
+
+    size_t totalSize = KidoAlign8(sizeof(cmd) + extraLen);
+    if (totalSize > UINT32_MAX || totalSize > KMTL_MAX_CMD_PAYLOAD) {
+        free(extra);
+        return;
+    }
+
+    [self kidoEnsureSubMode:kMTL4SubAccelStruct];
+    _stages |= MTLStageAccelerationStructure;
+
+    if (_sink.retainObj)
+        _sink.retainObj(_sink.ctx, accelerationStructure);
+
+    cmd.hdr.op = KMTL_CMD_BUILD_ACCEL_STRUCT;
+    cmd.hdr.flags = 0;
+    cmd.hdr.size = (uint32_t)totalSize;
+    cmd.dst_as_handle = [(KidoMTLAccelerationStructure *)accelerationStructure kidoHandle];
+    cmd.scratch_buf_handle = scratchH;
+    cmd.scratch_buf_offset = scratchOff;
+    _sink.appendCmdExtra(_sink.ctx, &cmd, sizeof(cmd), extra, extraLen);
+    free(extra);
+}
 - (void)insertDebugSignpost:(NSString *)string { (void)string; }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}

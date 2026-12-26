@@ -111,13 +111,13 @@
 
     KidoMTL4ArgBufSlot *s = &_bufSlots[bindingIndex];
     uint64_t curGen = [_device kidoBufAddrGen];
-    if (__builtin_expect(s->kind == KMTL4_SLOT_ADDR &&
+    if (__builtin_expect((s->kind == KMTL4_SLOT_ADDR || s->kind == KMTL4_SLOT_ACCEL) &&
                          s->cachedGen == curGen &&
                          gpuAddress >= s->cachedBase &&
                          gpuAddress < s->cachedEnd, 1)) {
-        uint64_t off = gpuAddress - s->cachedBase;
+        uint64_t off = (s->kind == KMTL4_SLOT_ACCEL) ? 0ULL : (gpuAddress - s->cachedBase);
         [self kidoApplyBufferSlot:bindingIndex
-                             kind:KMTL4_SLOT_ADDR
+                             kind:s->kind
                            handle:s->handle
                            offset:off
                            stride:(uint64_t)stride
@@ -129,21 +129,24 @@
     }
 
     uint64_t h = 0, off = 0, base = 0, end = 0, gen = 0;
+    BOOL isAccel = NO;
     if (![_device kidoResolveGPUAddress:gpuAddress
                               outHandle:&h
                               outOffset:&off
                             outBaseAddr:&base
                              outEndAddr:&end
                             outAddrGen:&gen
-                           outNoCopyBuf:NULL]) {
+                           outNoCopyBuf:NULL
+                       outIsAccelStruct:&isAccel]) {
         [self kidoApplyBufferSlot:bindingIndex kind:KMTL4_SLOT_NONE handle:0 offset:0 stride:0
                           rawAddr:0 cachedBase:0 cachedEnd:0 cachedGen:0];
         return;
     }
+    uint8_t slotKind = isAccel ? KMTL4_SLOT_ACCEL : KMTL4_SLOT_ADDR;
     [self kidoApplyBufferSlot:bindingIndex
-                         kind:KMTL4_SLOT_ADDR
+                         kind:slotKind
                        handle:h
-                       offset:off
+                       offset:(isAccel ? 0ULL : off)
                        stride:(uint64_t)stride
                       rawAddr:gpuAddress
                    cachedBase:base
@@ -172,7 +175,9 @@
     if (bindingIndex >= _maxBufferCount)
         return;
     uint64_t h = resourceID._impl;
-    uint8_t kind = (h != 0) ? KMTL4_SLOT_RESOURCE : KMTL4_SLOT_NONE;
+    uint8_t kind = KMTL4_SLOT_NONE;
+    if (h != 0)
+        kind = [_device kidoIsAccelStructHandle:h] ? KMTL4_SLOT_ACCEL : KMTL4_SLOT_RESOURCE;
     [self kidoApplyBufferSlot:bindingIndex kind:kind handle:h offset:0 stride:0
                       rawAddr:0 cachedBase:0 cachedEnd:0 cachedGen:0];
 }

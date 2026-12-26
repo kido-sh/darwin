@@ -1559,6 +1559,7 @@ typedef struct KidoMTLBufferRangeEntry {
     uint64_t endAddr;
     uint64_t handle;
     KMTL_UNSAFE KidoMTLBuffer *buffer;
+    uint8_t isAccelStruct;
 } KidoMTLBufferRangeEntry;
 
 typedef struct KidoMetalTransportOps {
@@ -1666,9 +1667,24 @@ BOOL KidoMTLDeviceIsTranslatedBackend(const struct kmtl_device_info *info);
                     outHandle:(uint64_t *)outHandle
                     outOffset:(uint64_t *)outOffset
                  outNoCopyBuf:(KidoMTLBuffer * __autoreleasing *)outNoCopyBuf;
+- (MTLGPUAddress)kidoRegisterAccelStructHandle:(uint64_t)handle
+                                          size:(uint64_t)size
+                                 preferredAddr:(MTLGPUAddress)preferredAddr;
+- (void)kidoUnregisterAccelStructHandle:(uint64_t)handle addr:(MTLGPUAddress)addr;
+- (BOOL)kidoIsAccelStructHandle:(uint64_t)handle;
+- (BOOL)kidoResolveGPUAddress:(MTLGPUAddress)addr
+                    outHandle:(uint64_t *)outHandle
+                    outOffset:(uint64_t *)outOffset
+                  outBaseAddr:(uint64_t *)outBaseAddr
+                   outEndAddr:(uint64_t *)outEndAddr
+                  outAddrGen:(uint64_t *)outAddrGen
+                 outNoCopyBuf:(KidoMTLBuffer * __autoreleasing *)outNoCopyBuf
+             outIsAccelStruct:(BOOL *)outIsAccelStruct;
 - (id)newLibraryWithSource:(NSString *)source options:(MTLCompileOptions *)options error:(NSError **)error;
 - (id)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)descriptor error:(NSError **)error;
 - (id)newCommandQueueWithMaxCommandBufferCount:(NSUInteger)maxCommandBufferCount;
+- (BOOL)supportsRaytracing;
+- (BOOL)supportsRaytracingFromRender;
 - (uint64_t)kidoCreateSurfaceWithWidth:(uint32_t)width
                                 height:(uint32_t)height
                            pixelFormat:(MTLPixelFormat)pixelFormat
@@ -2198,3 +2214,251 @@ BOOL KidoRegionTransferBytesChecked(MTLPixelFormat fmt, NSUInteger w, NSUInteger
 __attribute__((visibility("hidden")))
 BOOL KidoTextureSizeAndAlignForDescriptor(MTLTextureDescriptor *desc, NSUInteger minAlign,
                                           MTLSizeAndAlign *outSizeAndAlign);
+
+/* ========================================================================= */
+/* Hardware Raytracing Acceleration Structures (Metal 3/4)                   */
+/* ========================================================================= */
+
+typedef struct _MTLPackedFloat3 {
+    union {
+        struct {
+            float x;
+            float y;
+            float z;
+        };
+        float elements[3];
+    };
+} MTLPackedFloat3;
+
+static inline MTLPackedFloat3 MTLPackedFloat3Make(float x, float y, float z) {
+    MTLPackedFloat3 v;
+    v.x = x;
+    v.y = y;
+    v.z = z;
+    return v;
+}
+
+typedef struct _MTLPackedFloat4x3 {
+    MTLPackedFloat3 columns[4];
+} MTLPackedFloat4x3;
+
+typedef struct {
+    unsigned long accelerationStructureSize;
+    unsigned long buildScratchBufferSize;
+    unsigned long refitScratchBufferSize;
+} MTLAccelerationStructureSizes;
+
+typedef NS_OPTIONS(NSUInteger, MTLAccelerationStructureUsage) {
+    MTLAccelerationStructureUsageNone                  = 0,
+    MTLAccelerationStructureUsageRefit                 = (1UL << 0),
+    MTLAccelerationStructureUsagePreferFastBuild       = (1UL << 1),
+    MTLAccelerationStructureUsageExtendedLimits        = (1UL << 2),
+    MTLAccelerationStructureUsagePreferFastIntersection = (1UL << 4),
+    MTLAccelerationStructureUsageMinimizeMemory        = (1UL << 5),
+};
+
+typedef NS_OPTIONS(uint32_t, MTLAccelerationStructureInstanceOptions) {
+    MTLAccelerationStructureInstanceOptionNone                                    = 0,
+    MTLAccelerationStructureInstanceOptionDisableTriangleCulling                  = (1u << 0),
+    MTLAccelerationStructureInstanceOptionTriangleFrontFacingWindingCounterClockwise = (1u << 1),
+    MTLAccelerationStructureInstanceOptionOpaque                                  = (1u << 2),
+    MTLAccelerationStructureInstanceOptionNonOpaque                               = (1u << 3),
+};
+
+typedef NS_ENUM(NSUInteger, MTLAccelerationStructureInstanceDescriptorType) {
+    MTLAccelerationStructureInstanceDescriptorTypeDefault        = 0,
+    MTLAccelerationStructureInstanceDescriptorTypeUserID         = 1,
+    MTLAccelerationStructureInstanceDescriptorTypeMotion         = 2,
+    MTLAccelerationStructureInstanceDescriptorTypeIndirect       = 3,
+    MTLAccelerationStructureInstanceDescriptorTypeIndirectMotion = 4,
+};
+
+typedef NS_ENUM(NSUInteger, MTLAttributeFormat) {
+    MTLAttributeFormatInvalid = 0,
+    MTLAttributeFormatFloat   = 28,
+    MTLAttributeFormatFloat2  = 29,
+    MTLAttributeFormatFloat3  = 30,
+    MTLAttributeFormatFloat4  = 31,
+};
+
+typedef NS_OPTIONS(NSUInteger, MTLAccelerationStructureRefitOptions) {
+    MTLAccelerationStructureRefitOptionVertexData       = (1UL << 0),
+    MTLAccelerationStructureRefitOptionPerPrimitiveData = (1UL << 1),
+};
+
+typedef struct {
+    MTLPackedFloat4x3 transformationMatrix;
+    MTLAccelerationStructureInstanceOptions options;
+    uint32_t mask;
+    uint32_t intersectionFunctionTableOffset;
+    uint32_t accelerationStructureIndex;
+} MTLAccelerationStructureInstanceDescriptor;
+
+typedef struct {
+    MTLPackedFloat4x3 transformationMatrix;
+    MTLAccelerationStructureInstanceOptions options;
+    uint32_t mask;
+    uint32_t intersectionFunctionTableOffset;
+    uint32_t accelerationStructureIndex;
+    uint32_t userID;
+} MTLAccelerationStructureUserIDInstanceDescriptor;
+
+KMTL_EXPORT
+@interface MTLAccelerationStructureDescriptor : NSObject <NSCopying> {
+    MTLAccelerationStructureUsage _usage;
+}
+@property (nonatomic) MTLAccelerationStructureUsage usage;
+@end
+
+KMTL_EXPORT
+@interface MTLAccelerationStructureGeometryDescriptor : NSObject <NSCopying> {
+    NSUInteger _intersectionFunctionTableOffset;
+    BOOL _opaque;
+    BOOL _allowDuplicateIntersectionFunctionInvocation;
+    NSString *_label;
+    id _primitiveDataBuffer;
+    NSUInteger _primitiveDataBufferOffset;
+    NSUInteger _primitiveDataStride;
+    NSUInteger _primitiveDataElementSize;
+}
+@property (nonatomic) NSUInteger intersectionFunctionTableOffset;
+@property (nonatomic) BOOL opaque;
+@property (nonatomic) BOOL allowDuplicateIntersectionFunctionInvocation;
+@property (nonatomic, copy) NSString *label;
+@property (nonatomic, retain) id primitiveDataBuffer;
+@property (nonatomic) NSUInteger primitiveDataBufferOffset;
+@property (nonatomic) NSUInteger primitiveDataStride;
+@property (nonatomic) NSUInteger primitiveDataElementSize;
+@end
+
+KMTL_EXPORT
+@interface MTLAccelerationStructureTriangleGeometryDescriptor : MTLAccelerationStructureGeometryDescriptor {
+    id _vertexBuffer;
+    NSUInteger _vertexBufferOffset;
+    MTLAttributeFormat _vertexFormat;
+    NSUInteger _vertexStride;
+    id _indexBuffer;
+    NSUInteger _indexBufferOffset;
+    MTLIndexType _indexType;
+    NSUInteger _triangleCount;
+    id _transformationMatrixBuffer;
+    NSUInteger _transformationMatrixBufferOffset;
+}
++ (instancetype)descriptor;
+@property (nonatomic, retain) id vertexBuffer;
+@property (nonatomic) NSUInteger vertexBufferOffset;
+@property (nonatomic) MTLAttributeFormat vertexFormat;
+@property (nonatomic) NSUInteger vertexStride;
+@property (nonatomic, retain) id indexBuffer;
+@property (nonatomic) NSUInteger indexBufferOffset;
+@property (nonatomic) MTLIndexType indexType;
+@property (nonatomic) NSUInteger triangleCount;
+@property (nonatomic, retain) id transformationMatrixBuffer;
+@property (nonatomic) NSUInteger transformationMatrixBufferOffset;
+@end
+
+KMTL_EXPORT
+@interface MTLPrimitiveAccelerationStructureDescriptor : MTLAccelerationStructureDescriptor {
+    NSArray *_geometryDescriptors;
+}
++ (instancetype)descriptor;
+@property (nonatomic, retain) NSArray *geometryDescriptors;
+@end
+
+KMTL_EXPORT
+@interface MTLInstanceAccelerationStructureDescriptor : MTLAccelerationStructureDescriptor {
+    id _instanceDescriptorBuffer;
+    NSUInteger _instanceDescriptorBufferOffset;
+    NSUInteger _instanceDescriptorStride;
+    NSUInteger _instanceCount;
+    NSArray *_instancedAccelerationStructures;
+    MTLAccelerationStructureInstanceDescriptorType _instanceDescriptorType;
+}
++ (instancetype)descriptor;
+@property (nonatomic, retain) id instanceDescriptorBuffer;
+@property (nonatomic) NSUInteger instanceDescriptorBufferOffset;
+@property (nonatomic) NSUInteger instanceDescriptorStride;
+@property (nonatomic) NSUInteger instanceCount;
+@property (nonatomic, retain) NSArray *instancedAccelerationStructures;
+@property (nonatomic) MTLAccelerationStructureInstanceDescriptorType instanceDescriptorType;
+@end
+
+@protocol MTLAccelerationStructure <MTLResource>
+@property (readonly) NSUInteger size;
+@property (readonly) MTLResourceID gpuResourceID;
+@property (readonly) MTLGPUAddress gpuAddress;
+@end
+
+@protocol MTLAccelerationStructureCommandEncoder <MTLCommandEncoder>
+- (void)endEncoding;
+- (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                     scratchBuffer:(id<MTLBuffer>)scratchBuffer
+               scratchBufferOffset:(NSUInteger)scratchBufferOffset;
+- (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                       destination:(id<MTLAccelerationStructure>)destinationAccelerationStructure
+                     scratchBuffer:(id<MTLBuffer>)scratchBuffer
+               scratchBufferOffset:(NSUInteger)scratchBufferOffset;
+- (void)refitAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                       destination:(id<MTLAccelerationStructure>)destinationAccelerationStructure
+                     scratchBuffer:(id<MTLBuffer>)scratchBuffer
+               scratchBufferOffset:(NSUInteger)scratchBufferOffset
+                           options:(MTLAccelerationStructureRefitOptions)options;
+- (void)copyAccelerationStructure:(id<MTLAccelerationStructure>)sourceAccelerationStructure
+          toAccelerationStructure:(id<MTLAccelerationStructure>)destinationAccelerationStructure;
+- (void)useResource:(id)resource usage:(MTLResourceUsage)usage;
+- (void)useResources:(const id *)resources count:(NSUInteger)count usage:(MTLResourceUsage)usage;
+- (void)updateFence:(id)fence;
+- (void)waitForFence:(id)fence;
+@end
+
+@interface KidoMTLAccelerationStructure : NSObject <MTLAccelerationStructure> {
+    KidoMTLDevice *_device;
+    NSString *_label;
+    uint64_t _handle;
+    NSUInteger _size;
+    MTLGPUAddress _gpuAddress;
+}
+- (instancetype)initWithDevice:(KidoMTLDevice *)device
+                        handle:(uint64_t)handle
+                          size:(NSUInteger)size
+                    gpuAddress:(MTLGPUAddress)gpuAddress;
+- (uint64_t)kidoHandle;
+@end
+
+@interface KidoMTLAccelerationStructureCommandEncoder : NSObject <MTLAccelerationStructureCommandEncoder> {
+    KidoMTLCommandBuffer *_cmdBuf;
+    KidoMTLDevice *_device;
+    NSString *_label;
+    BOOL _ended;
+}
+- (instancetype)initWithCommandBuffer:(KidoMTLCommandBuffer *)cmdBuf;
+@end
+
+@interface KidoMTLDevice (Raytracing)
+- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:
+    (MTLAccelerationStructureDescriptor *)descriptor;
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size;
+- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:
+    (MTLAccelerationStructureDescriptor *)descriptor;
+@end
+
+@interface KidoMTLCommandBuffer (Raytracing)
+- (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder;
+@end
+
+@interface KidoMTLComputeCommandEncoder (Raytracing)
+- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
+                   atBufferIndex:(NSUInteger)bufferIndex;
+@end
+
+__attribute__((visibility("hidden")))
+BOOL KidoSerializeAccelBuildDescriptor(
+    MTLAccelerationStructureDescriptor *descriptor,
+    BOOL requireBuffers,
+    KidoMTLCommandBuffer *retainOnCmdBuf,
+    struct kmtl_accel_build_desc *outDesc,
+    void **outExtra,
+    size_t *outExtraLen);

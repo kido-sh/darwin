@@ -22,6 +22,7 @@ let
     "KidoMetalTexture"
     "KidoMetalRender"
     "KidoMetalCommand"
+    "KidoMetalRaytracing"
     "mtl4/KidoMTL4Descriptors"
     "mtl4/KidoMTL4ResidencySet"
     "mtl4/KidoMTL4CommandAllocator"

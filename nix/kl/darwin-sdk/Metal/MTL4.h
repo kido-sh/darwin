@@ -408,6 +408,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level;
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture;
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level;
+- (void)buildAccelerationStructure:(id<MTLAccelerationStructure>)accelerationStructure
+                        descriptor:(MTLAccelerationStructureDescriptor *)descriptor
+                     scratchBuffer:(MTL4BufferRange)scratchBuffer;
 @end
 
 @protocol MTL4RenderCommandEncoder <MTL4CommandEncoder>
