@@ -28,6 +28,7 @@
 , xcselect
 , swVers
 , metalInfo
+, knpuInfo
 , pinned
 , agent
 , kl
@@ -183,6 +184,15 @@ let
       downloadLocation = "https://github.com/kido-sh/darwin";
       supplier = "Organization: The kido authors";
       where = "VirtioMetal.kext";
+    }
+    {
+      name = "VirtioNPU";
+      version = inTreeVersion;
+      spdx = "Apache-2.0 AND (Apache-2.0 OR MIT)";
+      purpose = "LIBRARY";
+      downloadLocation = "https://github.com/kido-sh/darwin";
+      supplier = "Organization: The kido authors";
+      where = "VirtioNPU.kext";
     }
     {
       name = "VirtioRNG";
@@ -545,6 +555,15 @@ let
       downloadLocation = "https://github.com/kido-sh/darwin";
       supplier = "Organization: The kido authors";
       where = "/usr/bin/metal-info";
+    }
+    {
+      name = "knpu-info";
+      version = knpuInfo.version;
+      spdx = "Apache-2.0 AND (Apache-2.0 OR MIT)";
+      purpose = "APPLICATION";
+      downloadLocation = "https://github.com/kido-sh/darwin";
+      supplier = "Organization: The kido authors";
+      where = "/usr/bin/knpu-info";
     }
     {
       name = "llvm-libcxx";

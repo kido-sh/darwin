@@ -32,6 +32,7 @@ let
     iokitCFSource
     kernelSource
     kextsOnlySource
+    knpuInfoSource
     libSystemSource
     libcxxDylibSource
     metalInfoSource
@@ -85,6 +86,8 @@ let
   frameworkHeadersOnly = rel: type:
     !(lib.hasPrefix "src/Libraries/Security/" rel
       || rel == "src/Libraries/Security"
+      || lib.hasPrefix "src/Libraries/KidoNPU/" rel
+      || rel == "src/Libraries/KidoNPU"
       || (type == "regular"
           && (lib.hasPrefix "src/Frameworks/CoreFoundation/" rel
               || lib.hasPrefix "src/Frameworks/Foundation/" rel)
@@ -406,6 +409,12 @@ let
     foundation = foundationArm64Build;
     metal = metalArm64Build;
   };
+  knpuInfoArm64Build = mkArm64Build ./apple/knpu_info.nix {
+    src = knpuInfoSource;
+    arch = "arm64";
+    corefoundation = coreFoundationArm64Build;
+    iokit = iokitArm64Build;
+  };
   securityArm64Build = mkArm64Build ./apple/security.nix {
     pname = "kido-security-arm64";
     inherit mkPureDarwinBuild;
@@ -624,7 +633,7 @@ let
     src = kextsOnlySource;
     buildTargets = [
       "PDArmPlatformExpert" "PDArmPCI" "PDEcamPCI" "IOPCIFamily" "IOStorageFamily"
-      "IOVirtIOFamily.kext" "IOVirtIONet.kext" "IOVirtIOBlock.kext" "VirtioFS.kext" "VirtioMetal.kext" "VirtioRNG.kext" "IONetworkingFamily.kext"
+      "IOVirtIOFamily.kext" "IOVirtIONet.kext" "IOVirtIOBlock.kext" "VirtioFS.kext" "VirtioMetal.kext" "VirtioNPU.kext" "VirtioRNG.kext" "IONetworkingFamily.kext"
       "corecrypto.kext" "ext4.kext" "AppleFileSystemDriver.kext" "Ext4FileSystemDriver.kext"
       "pthread.kext" "amfi.kext" "Sandbox.kext" "PDWatchdog.kext" "PDDiskImages2.kext"
       "PDLifs.kext" "PDKeyStore.kext"
@@ -635,7 +644,7 @@ let
     installKexts = true;
     installKextNames = [
       "PDArmPlatformExpert.kext" "PDArmPCI.kext" "PDEcamPCI.kext" "IOPCIFamily.kext"
-      "IOStorageFamily.kext" "IOVirtIOFamily.kext" "IOVirtIONet.kext" "IOVirtIOBlock.kext" "VirtioFS.kext" "VirtioMetal.kext" "VirtioRNG.kext"
+      "IOStorageFamily.kext" "IOVirtIOFamily.kext" "IOVirtIONet.kext" "IOVirtIOBlock.kext" "VirtioFS.kext" "VirtioMetal.kext" "VirtioNPU.kext" "VirtioRNG.kext"
       "IONetworkingFamily.kext" "corecrypto.kext" "ext4.kext" "AppleFileSystemDriver.kext"
       "Ext4FileSystemDriver.kext" "pthread.kext" "amfi.kext" "Sandbox.kext" "PDWatchdog.kext"
       "PDDiskImages2.kext" "PDLifs.kext" "PDKeyStore.kext"
@@ -729,6 +738,7 @@ in
     libutilArm64eBuild
     metalArm64Build
     metalInfoArm64Build
+    knpuInfoArm64Build
     minatoArm64Build
     mioArm64Build
     ncursesDylibArm64Build

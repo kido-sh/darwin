@@ -73,6 +73,7 @@
         libressl = darwin.libresslArm64eBuild;
         sw_vers = darwin.swVersArm64Build;
         metal-info = darwin.metalInfoArm64Build;
+        knpu-info = darwin.knpuInfoArm64Build;
         expat = darwin.expatArm64eBuild;
         libiconv = darwin.iconvArm64eBuild;
         libutil = darwin.libutilArm64eBuild;

@@ -19,6 +19,7 @@ add_subdirectory(IOVirtIONet)
 add_subdirectory(IOVirtIOBlock)
 add_subdirectory(VirtioFS)
 add_subdirectory(VirtioMetal)
+add_subdirectory(VirtioNPU)
 add_subdirectory(VirtioRNG)
 add_subdirectory(IONetworkingFamily)
 add_subdirectory(corecrypto)
@@ -29,7 +30,7 @@ add_subdirectory(Ext4FileSystemDriver)
 add_custom_target(kexts)
 add_dependencies(kexts
     PDArmPlatformExpert PDArmPCI PDEcamPCI IOPCIFamily ApplePIODMA IOStorageFamily
-    IOVirtIOFamily.kext IOVirtIONet.kext IOVirtIOBlock.kext VirtioFS.kext VirtioMetal.kext VirtioRNG.kext IONetworkingFamily.kext
+    IOVirtIOFamily.kext IOVirtIONet.kext IOVirtIOBlock.kext VirtioFS.kext VirtioMetal.kext VirtioNPU.kext VirtioRNG.kext IONetworkingFamily.kext
     corecrypto.kext ext4.kext AppleFileSystemDriver.kext Ext4FileSystemDriver.kext
 )
 

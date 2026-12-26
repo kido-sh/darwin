@@ -60,6 +60,7 @@ the release a directory came from and the other licenses its files carry.
 | `darwin/src/Kernel/Extensions/VirtioFS/**` | `Apache-2.0` | kido's virtio-fs client |
 | `darwin/src/Kernel/Extensions/VirtioFS/fuse.h` | `BSD-2-Clause` | Linux 7.3's include/uapi/linux/fuse.h, FUSE 7.46, used under its BSD-2-Clause option. The header also offers `GPL-2.0 WITH Linux-syscall-note` |
 | `darwin/src/Kernel/Extensions/VirtioMetal/**` | `Apache-2.0` | kido's virtio-metal GPU passthrough driver |
+| `darwin/src/Kernel/Extensions/VirtioNPU/**` | `Apache-2.0` | kido's virtio-npu accelerator passthrough driver (knpu_proto.h is `Apache-2.0 OR MIT`) |
 | `darwin/src/Kernel/Extensions/VirtioRNG/**` | `Apache-2.0` | kido's virtio-rng entropy driver |
 | `darwin/external/corecrypto/**` | `MPL-2.0` | NeoDarwin's corecrypto as forked by PureDarwin. Also `Brian-Gladman-3-Clause` (ccaes/src/gladman), `SSLeay-standalone` (Eric Young's code in cccast, ccrc4, ccsha1), `LicenseRef-Public-Domain` (LibTomCrypt-derived code), `APSL-2.0` (two xnu headers) |
 | `darwin/src/Libraries/libSystem/libc/**` | `APSL-2.0` | Libc-1439.141.1 with FreeBSD and NetBSD code. Also `APSL-1.0`, `APSL-1.1`, `BSD-2-Clause`, `BSD-2-Clause-FreeBSD`, `BSD-3-Clause`, `BSD-4-Clause`, `BSD-4-Clause-UC`, `ISC`, `CMU-Mach`, `HPND`, `dtoa`, `CDDL-1.0`, `Apache-2.0`, `MPL-2.0 OR BSD-2-Clause`, `LicenseRef-Public-Domain` |
@@ -91,6 +92,7 @@ the release a directory came from and the other licenses its files carry.
 | `darwin/src/Libraries/{architecture,AvailabilityVersions,eap8021x,ppp}/**` | `APSL-2.0` | architecture-279, AvailabilityVersions-157.2, eap8021x-304.100.1 and ppp-884 headers. Also `Apache-2.0`, `BSD-4-Clause-UC`, `CMU-Mach` |
 | `darwin/src/Libraries/{CoreServices,CrashReporterClient,SymptomReporter,libDER,libdarwin,libsandbox,libsystem_trace}/**` | `BSD-2-Clause` | PureDarwin. Also `MPL-2.0`, `MPL-2.0 OR BSD-2-Clause`, `MIT` (Zoe Knox's libsystem_trace, whose headers also say `BSD-2-Clause`) and `APSL-2.0` (two Apple headers in libdarwin) |
 | `darwin/src/Libraries/xcselect/**` | `Apache-2.0` | kido's clean-room libxcselect library |
+| `darwin/src/Libraries/KidoNPU/**` | `Apache-2.0` | kido's clean-room VirtioNPU userspace client library (knpu_proto.h is `Apache-2.0 OR MIT`) |
 | `darwin/src/Libraries/{clang_bootstrap,libcxx,libcxxabi,libunwind,llvm-libc}/**` | `Apache-2.0 WITH LLVM-exception` | LLVM 21.1.8. Also `Unicode-3.0` (libcxx's Unicode data), `MIT`, `LicenseRef-Public-Domain` |
 | `darwin/src/Frameworks/CoreFoundation/**` | `Apache-2.0 WITH Swift-exception` | swift-corelibs-foundation 5.0.3. PureDarwin's files are `BSD-2-Clause`, `MPL-2.0` or `MPL-2.0 OR BSD-2-Clause` |
 | `darwin/src/Frameworks/Foundation/**` | `MPL-2.0` | PureDarwin, under the directory's own LICENSE. Also `MPL-2.0 OR BSD-2-Clause`, `MIT` |
@@ -115,6 +117,7 @@ the release a directory came from and the other licenses its files carry.
 | `darwin/src/Userspace/{doubleagentd,ext4tool,ext4util,mdnsd,netsetup,kido-dmesg-save,sh}/**` | `BSD-2-Clause` | PureDarwin. Also `MPL-2.0 OR BSD-2-Clause` |
 | `darwin/src/Userspace/sw_vers/**` | `Apache-2.0` | kido's clean-room /usr/bin/sw_vers implementation |
 | `darwin/src/Userspace/metal_info/**` | `Apache-2.0` | kido's clean-room /usr/bin/metal-info implementation |
+| `darwin/src/Userspace/knpu_info/**` | `Apache-2.0` | kido's clean-room /usr/bin/knpu-info implementation |
 | `darwin/tools/cctools/**` | `APSL-2.0` | Build only. cctools-port's cctools-949.0.1 and ld64-609 as changed by PureDarwin. Also `APSL-1.1`, `GPL-1.0-or-later` and `GPL-2.0-or-later` (the as assembler, include/coff, include/opcode, otool/arm_disasm.c), `BSD-2-Clause-FreeBSD`, `BSD-3-Clause`, `BSD-4-Clause-UC`, `CMU-Mach`, `CDDL-1.0`, `HPND`, `ISC`, `MIT`, `NCSA`, `Zlib`, `LicenseRef-Public-Domain` |
 | `darwin/tools/dtrace_ctf/**` | `CDDL-1.0` | Build only. dtrace-370.40.1's CTF tools. Also `LGPL-2.1-only` (libdwarf), `APSL-1.1`, `Apache-2.0 WITH LLVM-exception`, `NCSA` |
 | `darwin/tools/mig/**` | `APSL-2.0` | Build only. bootstrap_cmds-138's mig. Also `APSL-1.0`, `CMU-Mach` |
