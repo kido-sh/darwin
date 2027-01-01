@@ -30,6 +30,13 @@ PlistNode *plist_new_integer(uint64_t v) {
   return n;
 }
 
+PlistNode *plist_new_bool(int v) {
+  PlistNode *n = calloc(1, sizeof(*n));
+  n->type = PLIST_BOOL;
+  n->integer = v ? 1 : 0;
+  return n;
+}
+
 PlistNode *plist_new_data(const uint8_t *bytes, size_t len) {
   PlistNode *n = calloc(1, sizeof(*n));
   n->type = PLIST_DATA;

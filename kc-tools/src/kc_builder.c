@@ -127,6 +127,7 @@ static void usage(const char *prog) {
     "Usage: %s -kernel <file> -kext <dir.kext> [...] -o <output>\n"
     "       [-prefix /System/Library/Extensions] [-kext-vmbase <hex>] [-classic]\n"
     "       [-aux-kext <dir.kext> [...] -aux-o <output> [-boot-kc <file>]]\n"
+    "   or: %s -boot-kc <existing_boot_kc> -aux-kext <dir.kext> [...] -aux-o <output>\n"
     "\n"
     "  Builds a prelinked kernel Mach-O from a base kernel and kext bundles.\n"
     "  Links each kext against the kernel symbol table, applies x86_64\n"
@@ -144,7 +145,7 @@ static void usage(const char *prog) {
     "  -aux-kext also links those kexts into an auxiliary collection at -aux-o,\n"
     "  against the boot KC the other arguments describe. -boot-kc checks that\n"
     "  KC is byte for byte the one this run builds before writing the aux KC.\n",
-    prog);
+    prog, prog);
 }
 
 #define MAX_KEXTS 256
@@ -199,6 +200,7 @@ static int link_aux(const uint8_t *boot_kc, size_t boot_size, const char *boot_k
   uint64_t cursor = AUXKC_HEADER_SIZE;
   uint8_t aux_uuid[16];
 
+  uint64_t kext_align = macho_is_arm64(boot_kc, boot_size) ? 0x4000ULL : 0x1000ULL;
   memcpy(aux_uuid, boot_uuid, 16);
   for (int i = 0; i < npaths; i++) {
     KextBundle *kb = &bundles[i];
@@ -213,7 +215,7 @@ static int link_aux(const uint8_t *boot_kc, size_t boot_size, const char *boot_k
     strncpy(lk->version, kb->version, sizeof(lk->version) - 1);
     lk->info_plist_xml = kb->info_plist_xml;
     lk->info_plist_len = kb->info_plist_len;
-    cursor = ALIGN_UP_64(cursor, 0x1000);
+    cursor = ALIGN_UP_64(cursor, kext_align);
     // an aux kext that does not link would only fail later in the kernel, stop here
     if (link_kext(kb->binary, kb->binary_size, syms, cursor, lk) != 0) {
       fprintf(stderr, "aux: link_kext failed for %s\n", kb->id);
@@ -221,7 +223,7 @@ static int link_aux(const uint8_t *boot_kc, size_t boot_size, const char *boot_k
     }
     patch_kmod_info(lk);
     symtab_merge_from_linked(syms, lk);
-    cursor += ALIGN_UP_64(lk->vm_extent ? lk->vm_extent : lk->linked_size, 0x1000);
+    cursor += ALIGN_UP_64(lk->vm_extent ? lk->vm_extent : lk->linked_size, kext_align);
     kc_uuid_hash(kb->binary, kb->binary_size, aux_uuid);
     kc_uuid_hash(kb->info_plist_xml, kb->info_plist_len, aux_uuid);
     fprintf(stderr, "aux kext: %s v%s at 0x%llx\n", lk->bundle_id, lk->version,
@@ -288,6 +290,33 @@ int main(int argc, char *argv[]) {
       usage(argv[0]);
       return 1;
     }
+  }
+  if (boot_kc_path && !kernel_path && !output_path) {
+    if (num_aux_paths == 0 || !aux_output) {
+      usage(argv[0]);
+      return 1;
+    }
+    size_t boot_size = 0;
+    uint8_t *boot_kc = read_file(boot_kc_path, &boot_size);
+    if (!boot_kc)
+      return 1;
+    uint8_t boot_uuid[16] = {0};
+    if (macho_extract_uuid(boot_kc, boot_size, boot_uuid) != 0) {
+      fprintf(stderr, "aux: %s has no LC_UUID\n", boot_kc_path);
+      free(boot_kc);
+      return 1;
+    }
+    SymTable ksyms = {0};
+    if (symtab_build_from_macho(&ksyms, boot_kc, boot_size) != 0) {
+      fprintf(stderr, "aux: failed to build symbol table from %s\n", boot_kc_path);
+      free(boot_kc);
+      return 1;
+    }
+    int rc = link_aux(boot_kc, boot_size, NULL, &ksyms, boot_uuid,
+                      aux_paths, num_aux_paths, aux_output);
+    free(boot_kc);
+    symtab_free(&ksyms);
+    return rc == 0 ? 0 : 1;
   }
   if (!kernel_path || !output_path) { usage(argv[0]); return 1; }
   if ((num_aux_paths > 0) != (aux_output != NULL)) { usage(argv[0]); return 1; }

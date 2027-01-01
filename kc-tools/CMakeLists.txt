@@ -30,3 +30,13 @@ target_include_directories(prelink-builder PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/i
 target_compile_options(prelink-builder PRIVATE ${common_opts})
 
 install(TARGETS kc-builder prelink-builder DESTINATION bin)
+
+enable_testing()
+add_executable(auxkc-arm64e-test
+  tests/auxkc_arm64e_test.c
+  src/auxkc.c
+  ${shared_lib}
+)
+target_include_directories(auxkc-arm64e-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_options(auxkc-arm64e-test PRIVATE ${common_opts})
+add_test(NAME auxkc_arm64e_test COMMAND auxkc-arm64e-test)

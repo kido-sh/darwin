@@ -14,6 +14,14 @@ typedef struct {
 } SymTable;
 
 typedef struct {
+  uint64_t vmaddr;
+  uint16_t diversity;
+  uint8_t key;
+  uint8_t addr_div;
+  uint8_t is_auth;
+} PtrFixup;
+
+typedef struct {
   char bundle_id[256];
   char bundle_path[512];
   char version[64];
@@ -29,6 +37,12 @@ typedef struct {
   // final vmaddrs of every pointer link_kext wrote, the collection chains them for the slide
   uint64_t *ptr_slots;
   size_t nptr_slots;
+  PtrFixup *ptr_fixups;
+  size_t nptr_fixups;
+  int32_t cputype;
+  int32_t cpusubtype;
+  uint8_t uuid[16];
+  int has_uuid;
   char *info_plist_xml;
   size_t info_plist_len;
   int codeless;   // 1 = codeless kext (Info.plist only, no executable/segments,
@@ -42,6 +56,7 @@ int symtab_merge_from_linked(SymTable *st, const LinkedKext *lk);
 void symtab_free(SymTable *st);
 int patch_kmod_info(LinkedKext *lk);
 uint64_t symtab_lookup(const SymTable *st, const char *name);
+int macho_extract_uuid(const uint8_t *data, size_t size, uint8_t out_uuid[16]);
 
 // Compute the highest VM address across all non-zero segments in a kernel Mach-O.
 uint64_t macho_kernel_vm_end(const uint8_t *data, size_t size);

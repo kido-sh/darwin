@@ -127,7 +127,8 @@ static int shift_kext_offsets(uint8_t *mh_base, uint32_t delta)
     case LC_FUNCTION_STARTS:
     case LC_DATA_IN_CODE:
     case LC_DYLD_CHAINED_FIXUPS:
-    case LC_DYLD_EXPORTS_TRIE: {
+    case LC_DYLD_EXPORTS_TRIE:
+    case LC_SEGMENT_SPLIT_INFO: {
       struct linkedit_data_command *ld = (struct linkedit_data_command *)lcp;
       SHIFT(ld->dataoff);
       break;
@@ -215,7 +216,8 @@ static void move_kext_linkedit(uint8_t *mh_base, uint64_t old_off, uint64_t size
     case LC_FUNCTION_STARTS:
     case LC_DATA_IN_CODE:
     case LC_DYLD_CHAINED_FIXUPS:
-    case LC_DYLD_EXPORTS_TRIE: {
+    case LC_DYLD_EXPORTS_TRIE:
+    case LC_SEGMENT_SPLIT_INFO: {
       struct linkedit_data_command *ld = (struct linkedit_data_command *)lcp;
       MOVE(ld->dataoff);
       break;
@@ -367,10 +369,378 @@ static void put_seg(uint8_t **lcp, uint32_t *ncmds, const char *name, uint64_t v
   (*ncmds)++;
 }
 
+static int fixup_cmp(const void *a, const void *b)
+{
+  uint64_t x = ((const PtrFixup *)a)->vmaddr, y = ((const PtrFixup *)b)->vmaddr;
+  return x < y ? -1 : x > y;
+}
+
+static int find_kext_seg(const uint8_t *mh_base, const char *name,
+                         uint64_t *out_vm, uint64_t *out_vmsize)
+{
+  const struct mach_header_64 *mh = (const struct mach_header_64 *)mh_base;
+  const uint8_t *lcp = mh_base + sizeof(*mh);
+  for (uint32_t i = 0; i < mh->ncmds; i++) {
+    const struct load_command *lc = (const struct load_command *)lcp;
+    if (lc->cmd == LC_SEGMENT_64) {
+      const struct segment_command_64 *sc = (const struct segment_command_64 *)lcp;
+      if (!strncmp(sc->segname, name, 16)) {
+        *out_vm = sc->vmaddr;
+        *out_vmsize = sc->vmsize;
+        return 0;
+      }
+    }
+    lcp += lc->cmdsize;
+  }
+  return -1;
+}
+
+static int build_fixups_arm64e(uint8_t *buf, size_t size, const LinkedKext *kexts, size_t n,
+                               uint64_t data_vm, uint64_t data_size, uint32_t nsegs,
+                               uint32_t data_seg, uint64_t aux_end, uint64_t boot_base,
+                               uint8_t **out_blob, uint32_t *out_size)
+{
+  const uint64_t page_sz = 0x4000ULL;
+  size_t nsites = 0;
+  for (size_t k = 0; k < n; k++)
+    nsites += kexts[k].nptr_fixups;
+
+  PtrFixup *sites = calloc(nsites ? nsites : 1, sizeof(*sites));
+  if (!sites)
+    return -1;
+  size_t m = 0;
+  for (size_t k = 0; k < n; k++)
+    for (size_t s = 0; s < kexts[k].nptr_fixups; s++)
+      sites[m++] = kexts[k].ptr_fixups[s];
+  qsort(sites, m, sizeof(*sites), fixup_cmp);
+
+  uint32_t pages = (uint32_t)(ALIGN_UP(data_size, page_sz) / page_sz);
+  uint32_t seginfo_size = 22 + pages * 2;
+  uint32_t starts_size = 4 + nsegs * 4 + seginfo_size;
+  uint32_t blob_size = (uint32_t)sizeof(struct dyld_chained_fixups_header) + starts_size;
+  uint8_t *blob = calloc(1, blob_size);
+  if (!blob) {
+    free(sites);
+    return -1;
+  }
+
+  struct dyld_chained_fixups_header *fh = (struct dyld_chained_fixups_header *)blob;
+  fh->starts_offset = sizeof(*fh);
+  fh->imports_offset = blob_size;
+  fh->symbols_offset = blob_size;
+  fh->imports_format = 1;
+
+  uint8_t *sp = blob + sizeof(*fh);
+  uint32_t *seg_offs = (uint32_t *)(sp + 4);
+  uint8_t *info = sp + 4 + nsegs * 4;
+  *(uint32_t *)sp = nsegs;
+  seg_offs[data_seg] = (uint32_t)(info - sp);
+  *(uint32_t *)(info + 0) = seginfo_size;
+  *(uint16_t *)(info + 4) = (uint16_t)page_sz;
+  *(uint16_t *)(info + 6) = KC_PTR_64_KERNEL_CACHE;
+  *(uint64_t *)(info + 8) = data_vm;
+  *(uint32_t *)(info + 16) = 0;
+  *(uint16_t *)(info + 20) = (uint16_t)pages;
+  uint16_t *page_start = (uint16_t *)(info + 22);
+  for (uint32_t p = 0; p < pages; p++)
+    page_start[p] = 0xffff;
+
+  uint64_t prev = 0;
+  uint32_t open_page = UINT32_MAX, used = 0, to_aux = 0, to_boot = 0, authed = 0, bad = 0;
+  for (size_t i = 0; i < m; i++) {
+    const PtrFixup *fx = &sites[i];
+    uint64_t vm = fx->vmaddr;
+
+    if (i && vm == sites[i - 1].vmaddr)
+      continue;
+    if (vm < data_vm || vm + 8 > data_vm + data_size || vm + 8 > size || (vm & 3)) {
+      fprintf(stderr, "auxkc(arm64e): pointer fixup at 0x%llx outside __DATA [0x%llx, 0x%llx)\n",
+              (unsigned long long)vm, (unsigned long long)data_vm,
+              (unsigned long long)(data_vm + data_size));
+      bad++;
+      continue;
+    }
+
+    uint64_t v = 0;
+    memcpy(&v, buf + vm, sizeof(v));
+    if (v == 0)
+      continue;
+    uint64_t target = 0;
+    uint32_t level = 0;
+    if (v < aux_end) {
+      target = v;
+      level = KC_LEVEL_AUX;
+      to_aux++;
+    } else if (v >= boot_base && v - boot_base < (1ULL << 30)) {
+      target = v - boot_base;
+      level = KC_LEVEL_PRIMARY;
+      to_boot++;
+    } else {
+      fprintf(stderr, "auxkc(arm64e): pointer at 0x%llx to 0x%llx is in neither collection\n",
+              (unsigned long long)vm, (unsigned long long)v);
+      bad++;
+      continue;
+    }
+    if (target >= (1ULL << 30)) {
+      fprintf(stderr, "auxkc(arm64e): target offset 0x%llx overflows 30-bit field\n",
+              (unsigned long long)target);
+      bad++;
+      continue;
+    }
+
+    uint64_t raw = (target & 0x3fffffffULL)
+                 | ((uint64_t)level << 30)
+                 | ((uint64_t)fx->diversity << 32)
+                 | ((uint64_t)(fx->addr_div & 1) << 48)
+                 | ((uint64_t)(fx->key & 3) << 49)
+                 | ((uint64_t)(fx->is_auth & 1) << 63);
+    if (fx->is_auth)
+      authed++;
+    memcpy(buf + vm, &raw, sizeof(raw));
+
+    uint64_t off = vm - data_vm;
+    uint32_t page = (uint32_t)(off / page_sz);
+    if (page != open_page) {
+      page_start[page] = (uint16_t)(off & (page_sz - 1));
+      open_page = page;
+    } else {
+      uint64_t prevv = 0;
+      memcpy(&prevv, buf + prev, sizeof(prevv));
+      prevv &= ~(0xfffULL << 51);
+      prevv |= (((vm - prev) / 4) & 0xfffULL) << 51;
+      memcpy(buf + prev, &prevv, sizeof(prevv));
+    }
+    prev = vm;
+    used++;
+  }
+  fprintf(stderr, "auxkc(arm64e): %u pointers chained (%u PAC-signed, %u aux, %u boot, %u bad)\n",
+          used, authed, to_aux, to_boot, bad);
+  free(sites);
+  if (bad) {
+    free(blob);
+    return -1;
+  }
+  *out_blob = blob;
+  *out_size = blob_size;
+  return 0;
+}
+
+static int auxkc_assemble_arm64e(LinkedKext *kexts, size_t n, uint64_t boot_base,
+                                 const uint8_t boot_uuid[16], const uint8_t aux_uuid[16],
+                                 uint8_t **out_data, size_t *out_size)
+{
+  const uint64_t page_sz = 0x4000ULL;
+  size_t code_kexts = 0;
+  LinkedKext *k = NULL;
+  for (size_t i = 0; i < n; i++) {
+    if (!kexts[i].codeless) {
+      code_kexts++;
+      k = &kexts[i];
+    }
+  }
+  if (code_kexts != 1 || !k) {
+    fprintf(stderr, "auxkc(arm64e): expected exactly 1 executable kext (got %zu)\n", code_kexts);
+    return -1;
+  }
+
+  uint64_t ktext_vm = 0, ktext_sz = 0;
+  uint64_t kexec_vm = 0, kexec_sz = 0;
+  if (find_kext_seg(k->linked_data, "__TEXT", &ktext_vm, &ktext_sz) != 0 ||
+      find_kext_seg(k->linked_data, "__TEXT_EXEC", &kexec_vm, &kexec_sz) != 0) {
+    fprintf(stderr, "auxkc(arm64e): %s missing __TEXT or __TEXT_EXEC segment\n", k->bundle_id);
+    return -1;
+  }
+
+  uint64_t text_vm = AUXKC_HEADER_SIZE;
+  uint64_t text_end = ALIGN_UP(ktext_vm + ktext_sz, page_sz);
+  uint64_t exec_vm = kexec_vm;
+  uint64_t exec_end = ALIGN_UP(kexec_vm + kexec_sz, page_sz);
+  if (ktext_vm != text_vm || exec_vm != text_end) {
+    fprintf(stderr,
+            "auxkc(arm64e): unexpected kext layout (__TEXT=0x%llx..0x%llx __TEXT_EXEC=0x%llx..0x%llx)\n",
+            (unsigned long long)ktext_vm, (unsigned long long)text_end,
+            (unsigned long long)exec_vm, (unsigned long long)exec_end);
+    return -1;
+  }
+
+  // Span all non-__LINKEDIT segments above __TEXT_EXEC (typically __DATA + __DATA_CONST).
+  uint64_t data_vm = exec_end;
+  uint64_t data_end = data_vm;
+  const struct mach_header_64 *kmh_in = (const struct mach_header_64 *)k->linked_data;
+  const uint8_t *klcp = k->linked_data + sizeof(*kmh_in);
+  for (uint32_t i = 0; i < kmh_in->ncmds; i++) {
+    const struct load_command *lc = (const struct load_command *)klcp;
+    if (lc->cmd == LC_SEGMENT_64) {
+      const struct segment_command_64 *sc = (const struct segment_command_64 *)klcp;
+      if (strncmp(sc->segname, "__LINKEDIT", 16) != 0 &&
+          strncmp(sc->segname, "__TEXT", 16) != 0 &&
+          strncmp(sc->segname, "__TEXT_EXEC", 16) != 0 && sc->vmsize) {
+        if (sc->vmaddr < exec_end) {
+          fprintf(stderr, "auxkc(arm64e): segment %s at 0x%llx precedes __TEXT_EXEC end 0x%llx\n",
+                  sc->segname, (unsigned long long)sc->vmaddr, (unsigned long long)exec_end);
+          return -1;
+        }
+        uint64_t end = ALIGN_UP(sc->vmaddr + sc->vmsize, page_sz);
+        if (end > data_end)
+          data_end = end;
+      }
+    }
+    klcp += lc->cmdsize;
+  }
+  if (data_end <= data_vm)
+    data_end = data_vm + page_sz;
+
+  uint64_t kext_exec_size = data_end - k->load_vmaddr;
+
+  PlistNode *arr = plist_new_array();
+  for (size_t i = 0; i < n; i++) {
+    LinkedKext *ki = &kexts[i];
+    PlistNode *d = ki->info_plist_xml ? plist_parse(ki->info_plist_xml, ki->info_plist_len) : NULL;
+    if (!d || d->type != PLIST_DICT) {
+      if (d)
+        plist_free(d);
+      d = plist_new_dict();
+    }
+    plist_dict_set(d, "_PrelinkBundlePath", plist_new_string(ki->bundle_path));
+    if (!ki->codeless) {
+      if (ki->has_uuid)
+        plist_dict_set(d, "OSBundleUUID", plist_new_data(ki->uuid, 16));
+      plist_dict_set(d, "_PrelinkExecutableLoadAddr", plist_new_integer(ki->load_vmaddr));
+      plist_dict_set(d, "_PrelinkExecutableFileOffset", plist_new_integer(ki->load_vmaddr));
+      plist_dict_set(d, "_PrelinkExecutableSize", plist_new_integer(kext_exec_size));
+      plist_dict_set(d, "_PrelinkExecutableSourceAddr", plist_new_integer(ki->load_vmaddr));
+      plist_dict_set(d, "_PrelinkKmodInfo", plist_new_integer(ki->kmod_info_addr));
+    }
+    plist_array_append(arr, d);
+  }
+  PlistNode *root = plist_new_dict();
+  plist_dict_set(root, "ManagerVersion", plist_new_integer(1));
+  plist_dict_set(root, "OSPrelinkInfoContainsUUIDs", plist_new_bool(1));
+  plist_dict_set(root, "_PrelinkInfoDictionary", arr);
+  plist_dict_set(root, "_PrelinkKCID", plist_new_data(aux_uuid, 16));
+  plist_dict_set(root, "_BootKCID", plist_new_data(boot_uuid, 16));
+  size_t xml_len = 0;
+  char *xml = plist_write_xml(root, &xml_len);
+  plist_free(root);
+  if (!xml)
+    return -1;
+
+  uint64_t info_vm = data_end;
+  uint64_t info_size = ALIGN_UP(xml_len + 1, page_sz);
+  uint64_t link_vm = info_vm + info_size;
+
+  uint32_t nsegs = 6;
+  uint32_t data_seg = 3;
+  uint64_t est_blob = sizeof(struct dyld_chained_fixups_header) + 4 + nsegs * 4 + 22 +
+                      2 * ((data_end - data_vm) / page_sz);
+  uint64_t orig_lo = 0, orig_ls = 0;
+  int has_klink = (kext_linkedit(k->linked_data, &orig_lo, &orig_ls) == 0 && orig_ls > 0);
+  uint64_t link_size = ALIGN_UP(ALIGN_UP(est_blob, 16) + (has_klink ? ALIGN_UP(orig_ls, 16) : 0), page_sz);
+  size_t total = (size_t)(link_vm + link_size);
+
+  uint8_t *buf = calloc(1, total);
+  if (!buf) {
+    free(xml);
+    return -1;
+  }
+
+  size_t copy_len = (size_t)kext_exec_size;
+  if (copy_len > k->linked_size)
+    copy_len = k->linked_size;
+  memcpy(buf + k->load_vmaddr, k->linked_data, copy_len);
+  struct mach_header_64 *kmh = (struct mach_header_64 *)(buf + k->load_vmaddr);
+  kmh->flags |= MH_DYLIB_IN_CACHE;
+  shift_kext_offsets(buf + k->load_vmaddr, (uint32_t)k->load_vmaddr);
+
+  uint64_t link_cursor = link_vm + ALIGN_UP(est_blob, 16);
+  if (has_klink) {
+    if (orig_lo + orig_ls > k->linked_size) {
+      free(buf);
+      free(xml);
+      return -1;
+    }
+    memcpy(buf + link_cursor, k->linked_data + orig_lo, (size_t)orig_ls);
+    move_kext_linkedit(buf + k->load_vmaddr, orig_lo + k->load_vmaddr, orig_ls,
+                       link_cursor, link_vm, link_size);
+  }
+  memcpy(buf + info_vm, xml, xml_len);
+  free(xml);
+
+  uint8_t *blob = NULL;
+  uint32_t blob_size = 0;
+  if (build_fixups_arm64e(buf, total, kexts, n, data_vm, data_end - data_vm,
+                          nsegs, data_seg, data_end, boot_base, &blob, &blob_size) != 0) {
+    free(buf);
+    return -1;
+  }
+  memcpy(buf + link_vm, blob, blob_size);
+  free(blob);
+
+  struct mach_header_64 *mh = (struct mach_header_64 *)buf;
+  uint8_t *lcp = buf + sizeof(*mh);
+  uint32_t ncmds = 0;
+
+  mh->magic = MH_MAGIC_64;
+  mh->cputype = k->cputype;
+  mh->cpusubtype = k->cpusubtype;
+  mh->filetype = MH_FILESET;
+  mh->flags = 0;
+
+  put_seg(&lcp, &ncmds, "__TEXT", 0, AUXKC_HEADER_SIZE, 0, AUXKC_HEADER_SIZE, VM_PROT_READ, NULL, 0, 0);
+  put_seg(&lcp, &ncmds, "__PRELINK_TEXT", text_vm, text_end - text_vm, text_vm, text_end - text_vm,
+          VM_PROT_READ, NULL, 0, 0);
+  put_seg(&lcp, &ncmds, "__TEXT_EXEC", exec_vm, exec_end - exec_vm, exec_vm, exec_end - exec_vm,
+          VM_PROT_READ | VM_PROT_EXECUTE, NULL, 0, 0);
+  put_seg(&lcp, &ncmds, "__DATA", data_vm, data_end - data_vm, data_vm, data_end - data_vm,
+          VM_PROT_READ | VM_PROT_WRITE, NULL, 0, 0);
+  put_seg(&lcp, &ncmds, "__PRELINK_INFO", info_vm, info_size, info_vm, info_size,
+          VM_PROT_READ | VM_PROT_WRITE, "__info", info_vm, xml_len + 1);
+  put_seg(&lcp, &ncmds, "__LINKEDIT", link_vm, link_size, link_vm, link_size,
+          VM_PROT_READ, NULL, 0, 0);
+
+  struct uuid_lc *u = (struct uuid_lc *)lcp;
+  u->cmd = LC_UUID;
+  u->cmdsize = sizeof(*u);
+  memcpy(u->uuid, aux_uuid, 16);
+  lcp += sizeof(*u);
+  ncmds++;
+
+  struct linkedit_data_command *cf = (struct linkedit_data_command *)lcp;
+  cf->cmd = LC_DYLD_CHAINED_FIXUPS;
+  cf->cmdsize = sizeof(*cf);
+  cf->dataoff = (uint32_t)link_vm;
+  cf->datasize = blob_size;
+  lcp += sizeof(*cf);
+  ncmds++;
+
+  uint32_t idlen = (uint32_t)strlen(k->bundle_id) + 1;
+  uint32_t cs = (uint32_t)ALIGN_UP(sizeof(struct fileset_entry_command) + idlen, 8);
+  struct fileset_entry_command *fe = (struct fileset_entry_command *)lcp;
+  fe->cmd = LC_FILESET_ENTRY;
+  fe->cmdsize = cs;
+  fe->vmaddr = k->load_vmaddr;
+  fe->fileoff = k->load_vmaddr;
+  fe->entry_id = sizeof(*fe);
+  memcpy(lcp + sizeof(*fe), k->bundle_id, idlen);
+  lcp += cs;
+  ncmds++;
+
+  mh->ncmds = ncmds;
+  mh->sizeofcmds = (uint32_t)(lcp - (buf + sizeof(*mh)));
+
+  *out_data = buf;
+  *out_size = total;
+  return 0;
+}
+
 int auxkc_assemble(LinkedKext *kexts, size_t n, uint64_t boot_base,
                    const uint8_t boot_uuid[16], const uint8_t aux_uuid[16],
                    uint8_t **out_data, size_t *out_size)
 {
+  for (size_t i = 0; i < n; i++) {
+    if (!kexts[i].codeless && kexts[i].cputype == CPU_TYPE_ARM64)
+      return auxkc_assemble_arm64e(kexts, n, boot_base, boot_uuid, aux_uuid, out_data, out_size);
+  }
   uint64_t text_vm = AUXKC_HEADER_SIZE, text_end = text_vm;
 
   for (size_t i = 0; i < n; i++) {

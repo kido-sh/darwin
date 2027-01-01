@@ -152,6 +152,71 @@ static const uint8_t *find_slice(const uint8_t *data, size_t size, size_t *out_s
   return mv.base;
 }
 
+static int symtab_lookup_range(const SymTable *st, size_t count, const char *name) {
+  size_t lo = 0, hi = count;
+  while (lo < hi) {
+    size_t mid = (lo + hi) / 2;
+    int c = strcmp(st->syms[mid].name, name);
+    if (!c)
+      return 1;
+    if (c < 0)
+      lo = mid + 1;
+    else
+      hi = mid;
+  }
+  return 0;
+}
+
+static void symtab_load_entry(SymTable *st, const uint8_t *base, size_t total_size,
+                              const MachoView *emv, size_t skip_prefix) {
+  const struct symtab_command *sc = NULL;
+  for (MACHO_EACH_LC(emv, lc)) {
+    if (((const struct load_command *)lc)->cmd == LC_SYMTAB) {
+      sc = (const struct symtab_command *)lc;
+      break;
+    }
+  }
+  if (!sc)
+    return;
+  uint64_t sym_end = (uint64_t)sc->symoff + (uint64_t)sc->nsyms * macho_nlist_size(emv);
+  uint64_t str_end = (uint64_t)sc->stroff + (uint64_t)sc->strsize;
+  if (sym_end > total_size || str_end > total_size)
+    return;
+  const uint8_t *nl = base + sc->symoff;
+  const char *strtab = (const char *)(base + sc->stroff);
+  for (uint32_t i = 0; i < sc->nsyms; i++) {
+    MachoSym n;
+    macho_sym_get(emv, nl, i, &n);
+    if (n.n_type & N_STAB)
+      continue;
+    if ((n.n_type & N_EXT) && (n.n_type & 0xe) == N_SECT && n.n_value && n.n_strx < sc->strsize) {
+      const char *name = strtab + n.n_strx;
+      if (skip_prefix && symtab_lookup_range(st, skip_prefix, name))
+        continue;
+      symtab_add(st, name,
+                 n.n_value | (emv->cputype == CPU_TYPE_ARM && (n.n_desc & N_ARM_THUMB_DEF) ? 1 : 0));
+    }
+  }
+}
+
+int macho_extract_uuid(const uint8_t *data, size_t size, uint8_t out_uuid[16]) {
+  size_t sl;
+  const uint8_t *s = find_slice(data, size, &sl);
+  if (!s)
+    return -1;
+  MachoView mv;
+  if (macho_view(s, sl, &mv) != 0)
+    return -1;
+  for (MACHO_EACH_LC(&mv, lc)) {
+    const struct load_command *c = (const struct load_command *)lc;
+    if (c->cmd == LC_UUID && c->cmdsize >= 24) {
+      memcpy(out_uuid, lc + 8, 16);
+      return 0;
+    }
+  }
+  return -1;
+}
+
 int symtab_build_from_macho(SymTable *st, const uint8_t *data, size_t size) {
   size_t sl;
   const uint8_t *s = find_slice(data, size, &sl);
@@ -164,6 +229,44 @@ int symtab_build_from_macho(SymTable *st, const uint8_t *data, size_t size) {
   if (macho_view(s, sl, &mv) != 0) {
     fprintf(stderr, "symtab: not a Mach-O\n");
     return -1;
+  }
+
+  if (mv.filetype == MH_FILESET) {
+    for (int pass = 0; pass < 2; pass++) {
+      size_t kernel_prefix = pass ? st->count : 0;
+      for (MACHO_EACH_LC(&mv, lc)) {
+        const struct load_command *c = (const struct load_command *)lc;
+        if (c->cmd != LC_FILESET_ENTRY || c->cmdsize < sizeof(struct fileset_entry_command))
+          continue;
+        const struct fileset_entry_command *fe = (const struct fileset_entry_command *)lc;
+        if (fe->entry_id >= c->cmdsize || fe->fileoff >= sl)
+          continue;
+        const char *eid = (const char *)(lc + fe->entry_id);
+        int is_kernel = (strcmp(eid, "com.apple.kernel") == 0);
+        if ((pass == 0) != is_kernel)
+          continue;
+        MachoView emv;
+        if (macho_view(s + fe->fileoff, sl - (size_t)fe->fileoff, &emv) != 0)
+          continue;
+        symtab_load_entry(st, s, sl, &emv, kernel_prefix);
+      }
+      if (pass == 0 && st->count > 0)
+        qsort(st->syms, st->count, sizeof(Sym), sym_cmp);
+    }
+    if (st->count > 0) {
+      qsort(st->syms, st->count, sizeof(Sym), sym_cmp);
+      size_t w = 0;
+      for (size_t i = 0; i < st->count; i++) {
+        if (w > 0 && strcmp(st->syms[i].name, st->syms[w - 1].name) == 0) {
+          free(st->syms[i].name);
+          continue;
+        }
+        st->syms[w++] = st->syms[i];
+      }
+      st->count = w;
+    }
+    fprintf(stderr, "symtab: %zu fileset symbols\n", st->count);
+    return st->count ? 0 : -1;
   }
 
   const struct symtab_command *sc = NULL;
@@ -431,7 +534,7 @@ int symtab_merge_from_linked(SymTable *st, const LinkedKext *lk) {
   fprintf(stderr,
       " merged %zu symbols from %s\n",
       added,
-      lk->bundle_id
+      lk->bundle_id[0]
         ? lk->bundle_id
         : "<unknown>");
 
@@ -606,7 +709,8 @@ static int relayout_va_consistent(uint8_t **bufp, size_t *sizep) {
       SHIFT_FIELD(dc->extreloff);
       SHIFT_FIELD(dc->locreloff);
     } else if (cmd == LC_FUNCTION_STARTS || cmd == LC_DATA_IN_CODE ||
-               cmd == LC_DYLD_CHAINED_FIXUPS || cmd == LC_DYLD_EXPORTS_TRIE) {
+               cmd == LC_DYLD_CHAINED_FIXUPS || cmd == LC_DYLD_EXPORTS_TRIE ||
+               cmd == LC_SEGMENT_SPLIT_INFO) {
       struct linkedit_data_command *ld = (struct linkedit_data_command *)lcp;
       SHIFT_FIELD(ld->dataoff);
     } else if (cmd == LC_DYLD_INFO || cmd == LC_DYLD_INFO_ONLY) {
@@ -762,7 +866,7 @@ int patch_kmod_info(LinkedKext *lk) {
   if (macho_view(lk->linked_data, lk->linked_size, &mv) != 0) {
     fprintf(stderr,
         " patch_kmod_info: %s is not a Mach-O\n",
-        lk->bundle_id ? lk->bundle_id : "<unknown>");
+        lk->bundle_id[0] ? lk->bundle_id : "<unknown>");
     return -1;
   }
   const uint32_t kmod_off_addr = mv.is64 ? KMOD_OFF_ADDR_64 : KMOD_OFF_ADDR_32;
@@ -772,7 +876,7 @@ int patch_kmod_info(LinkedKext *lk) {
   if (!lk->kmod_info_addr) {
     fprintf(stderr,
         " patch_kmod_info: no defined _kmod_info symbol for %s\n",
-        lk->bundle_id ? lk->bundle_id : "<unknown>");
+        lk->bundle_id[0] ? lk->bundle_id : "<unknown>");
     return -1;
   }
 
@@ -841,7 +945,7 @@ int patch_kmod_info(LinkedKext *lk) {
     fprintf(stderr,
         " patch_kmod_info: %s has foreign kmod_info VA "
         "0x%llx; image range is 0x%llx-0x%llx\n",
-        lk->bundle_id ? lk->bundle_id : "<unknown>",
+        lk->bundle_id[0] ? lk->bundle_id : "<unknown>",
         (unsigned long long)lk->kmod_info_addr,
         (unsigned long long)image_start,
         (unsigned long long)image_end);
@@ -875,7 +979,7 @@ int patch_kmod_info(LinkedKext *lk) {
         " patch_kmod_info: kmod_info VA 0x%llx not "
         "mappable to file offsets for %s\n",
         (unsigned long long)lk->kmod_info_addr,
-        lk->bundle_id ? lk->bundle_id : "<unknown>");
+        lk->bundle_id[0] ? lk->bundle_id : "<unknown>");
     return -1;
   }
 
@@ -902,7 +1006,7 @@ int patch_kmod_info(LinkedKext *lk) {
   fprintf(stderr,
       " patched kmod_info: %s "
       "kmod=0x%llx address=0x%llx size=0x%llx\n",
-      lk->bundle_id ? lk->bundle_id : "<unknown>",
+      lk->bundle_id[0] ? lk->bundle_id : "<unknown>",
       (unsigned long long)lk->kmod_info_addr,
       (unsigned long long)image_start,
       (unsigned long long)image_size);
@@ -983,10 +1087,15 @@ static uint64_t find_defined_kmod_info(
     return 0;
 }
 
-// final vmaddrs of pointers link_kext wrote, the collection chains them so they slide
-typedef struct { uint64_t *v; size_t n, cap; } SlotList;
+// final vmaddrs (and optional arm64e PAC metadata) of pointers link_kext wrote
+typedef struct {
+  uint64_t *v;
+  PtrFixup *fx;
+  size_t n, cap;
+} SlotList;
 
-static void slot_add(SlotList *sl, uint64_t vm) {
+static void slot_add_fixup(SlotList *sl, uint64_t vm, uint16_t diversity,
+                           uint8_t key, uint8_t addr_div, uint8_t is_auth) {
   if (!sl)
     return;
   if (sl->n == sl->cap) {
@@ -995,9 +1104,23 @@ static void slot_add(SlotList *sl, uint64_t vm) {
     if (!v)
       return;
     sl->v = v;
+    PtrFixup *fx = realloc(sl->fx, cap * sizeof(*fx));
+    if (!fx)
+      return;
+    sl->fx = fx;
     sl->cap = cap;
   }
-  sl->v[sl->n++] = vm;
+  sl->v[sl->n] = vm;
+  sl->fx[sl->n].vmaddr = vm;
+  sl->fx[sl->n].diversity = diversity;
+  sl->fx[sl->n].key = key;
+  sl->fx[sl->n].addr_div = addr_div;
+  sl->fx[sl->n].is_auth = is_auth;
+  sl->n++;
+}
+
+static void slot_add(SlotList *sl, uint64_t vm) {
+  slot_add_fixup(sl, vm, 0, 0, 0, 0);
 }
 
 // the file location of an original (unslid) vmaddr, or NULL outside the file
@@ -1025,19 +1148,24 @@ static uint64_t resolve_import(const SymTable *kernel_syms, const char *name,
   return v;
 }
 
-#define DYLD_CHAINED_PTR_64        2
-#define DYLD_CHAINED_PTR_64_OFFSET 6
-#define DYLD_CHAINED_PTR_START_NONE_ 0xffff
-#define DYLD_CHAINED_IMPORT          1
-#define DYLD_CHAINED_IMPORT_ADDEND   2
-#define DYLD_CHAINED_IMPORT_ADDEND64 3
+#define DYLD_CHAINED_PTR_ARM64E          1
+#define DYLD_CHAINED_PTR_64              2
+#define DYLD_CHAINED_PTR_64_OFFSET       6
+#define DYLD_CHAINED_PTR_ARM64E_KERNEL   7
+#define DYLD_CHAINED_PTR_ARM64E_USERLAND 9
+#define DYLD_CHAINED_PTR_START_NONE_     0xffff
+#define DYLD_CHAINED_IMPORT              1
+#define DYLD_CHAINED_IMPORT_ADDEND       2
+#define DYLD_CHAINED_IMPORT_ADDEND64     3
 
-// chained fixups as ld64 writes them for riscv64 bundles, each slot becomes a
-// plain pointer and the chains are emptied so nothing walks them twice
+// chained fixups as ld64 writes them for riscv64 and arm64e kext bundles; each
+// slot becomes a plain target VA (with PAC metadata saved in slots->fx) and the
+// chains are emptied so nothing walks them twice.
 static int apply_chained_fixups(uint8_t *buf, size_t sl, uint8_t *cmd,
                                 const SegInfo *seginfo, uint32_t nseginfo,
                                 uint64_t load_vmaddr, const SymTable *kernel_syms,
-                                uint64_t trampoline, SlotList *slots) {
+                                uint64_t trampoline, SlotList *slots,
+                                uint32_t *unresolved_out) {
   const struct linkedit_data_command *lc = (const struct linkedit_data_command *)cmd;
   if ((uint64_t)lc->dataoff + lc->datasize > sl ||
       lc->datasize < sizeof(struct dyld_chained_fixups_header))
@@ -1077,7 +1205,17 @@ static int apply_chained_fixups(uint8_t *buf, size_t sl, uint8_t *cmd,
       free(import_vals);
       return -1;
     }
-    import_vals[i] = resolve_import(kernel_syms, syms + name_off, trampoline) + addend;
+    const char *sym_name = syms + name_off;
+    uint64_t resolved = symtab_lookup(kernel_syms, sym_name);
+    if (!resolved && sym_name[0] == '_')
+      resolved = symtab_lookup(kernel_syms, sym_name + 1);
+    if (!resolved) {
+      fprintf(stderr, "  BIND UNRESOLVED: %s\n", sym_name);
+      if (unresolved_out)
+        (*unresolved_out)++;
+      resolved = trampoline;
+    }
+    import_vals[i] = resolved + addend;
   }
 
   uint8_t *starts = blob + h->starts_offset;
@@ -1094,11 +1232,16 @@ static int apply_chained_fixups(uint8_t *buf, size_t sl, uint8_t *cmd,
     uint16_t format = *(const uint16_t *)(s + 6);
     uint64_t segment_offset = r64(s + 8);
     uint16_t page_count = *(const uint16_t *)(s + 20);
-    if (format != DYLD_CHAINED_PTR_64 && format != DYLD_CHAINED_PTR_64_OFFSET) {
+    int is_arm64e = (format == DYLD_CHAINED_PTR_ARM64E ||
+                     format == DYLD_CHAINED_PTR_ARM64E_KERNEL ||
+                     format == DYLD_CHAINED_PTR_ARM64E_USERLAND);
+    if (!is_arm64e && format != DYLD_CHAINED_PTR_64 && format != DYLD_CHAINED_PTR_64_OFFSET) {
       fprintf(stderr, "  chained fixups: pointer format %u not supported\n", format);
       rc = -1;
       break;
     }
+    uint64_t stride = (format == DYLD_CHAINED_PTR_ARM64E ||
+                       format == DYLD_CHAINED_PTR_ARM64E_USERLAND) ? 8 : 4;
     for (uint32_t pi = 0; pi < page_count; pi++) {
       uint16_t start = *(const uint16_t *)(s + 22 + 2 * pi);
       if (start == DYLD_CHAINED_PTR_START_NONE_)
@@ -1108,25 +1251,62 @@ static int apply_chained_fixups(uint8_t *buf, size_t sl, uint8_t *cmd,
         uint8_t *loc = seg_loc(buf, sl, seginfo, nseginfo, vm, 8);
         if (!loc) { rc = -1; break; }
         uint64_t raw = r64(loc);
-        uint64_t next = (raw >> 51) & 0xfff;
-        uint64_t val;
-        if (raw >> 63) {
-          uint32_t ordinal = raw & 0xffffff;
-          uint64_t addend = (raw >> 24) & 0xff;
-          if (ordinal >= h->imports_count) { rc = -1; break; }
-          val = import_vals[ordinal] + addend;
+        uint64_t next, val;
+        if (is_arm64e) {
+          uint8_t is_auth = (uint8_t)((raw >> 63) & 1);
+          uint8_t is_bind = (uint8_t)((raw >> 62) & 1);
+          next = (raw >> 51) & 0x7ff;
+          uint16_t diversity = 0;
+          uint8_t addr_div = 0;
+          uint8_t key = 0;
+          if (is_auth) {
+            diversity = (uint16_t)((raw >> 32) & 0xffff);
+            addr_div = (uint8_t)((raw >> 48) & 1);
+            key = (uint8_t)((raw >> 49) & 3);
+            if (is_bind) {
+              uint32_t ordinal = (uint32_t)(raw & 0xffff);
+              if (ordinal >= h->imports_count) { rc = -1; break; }
+              val = import_vals[ordinal];
+            } else {
+              uint64_t target = raw & 0xffffffffULL;
+              val = image_base + target + load_vmaddr;
+            }
+          } else if (is_bind) {
+            uint32_t ordinal = (uint32_t)(raw & 0xffff);
+            int64_t addend = (int64_t)((raw >> 32) & 0x7ffffULL);
+            if (addend & 0x40000LL)
+              addend -= 0x80000LL;
+            if (ordinal >= h->imports_count) { rc = -1; break; }
+            val = import_vals[ordinal] + (uint64_t)addend;
+          } else {
+            uint64_t target = raw & 0x7ffffffffffULL;
+            uint64_t high8 = (raw >> 43) & 0xff;
+            if (format != DYLD_CHAINED_PTR_ARM64E)
+              target += image_base;
+            val = (high8 << 56) | (target + load_vmaddr);
+          }
+          w64(loc, val);
+          slot_add_fixup(slots, vm + load_vmaddr, diversity, key, addr_div, is_auth);
         } else {
-          uint64_t target = raw & 0xfffffffffULL;
-          uint64_t high8 = (raw >> 36) & 0xff;
-          if (format == DYLD_CHAINED_PTR_64_OFFSET)
-            target += image_base;
-          val = (high8 << 56) | (target + load_vmaddr);
+          next = (raw >> 51) & 0xfff;
+          if (raw >> 63) {
+            uint32_t ordinal = raw & 0xffffff;
+            uint64_t addend = (raw >> 24) & 0xff;
+            if (ordinal >= h->imports_count) { rc = -1; break; }
+            val = import_vals[ordinal] + addend;
+          } else {
+            uint64_t target = raw & 0xfffffffffULL;
+            uint64_t high8 = (raw >> 36) & 0xff;
+            if (format == DYLD_CHAINED_PTR_64_OFFSET)
+              target += image_base;
+            val = (high8 << 56) | (target + load_vmaddr);
+          }
+          w64(loc, val);
+          slot_add(slots, vm + load_vmaddr);
         }
-        w64(loc, val);
-        slot_add(slots, vm + load_vmaddr);
         if (!next)
           break;
-        vm += next * 4;
+        vm += next * stride;
       }
       if (rc)
         break;
@@ -1537,9 +1717,20 @@ int link_kext(const uint8_t *kext_data, size_t kext_size,
     uint64_t trampoline = symtab_lookup(kernel_syms, "_panic");
     if (!trampoline)
       trampoline = symtab_lookup(kernel_syms, "panic");
+    uint32_t chained_unresolved = 0;
     if (apply_chained_fixups(buf, sl, chained, seginfo, nseginfo, load_vmaddr,
-                             kernel_syms, trampoline, &slots) != 0) {
+                             kernel_syms, trampoline, &slots, &chained_unresolved) != 0) {
       free(slots.v);
+      free(slots.fx);
+      free(sym_addrs);
+      free(sec_refs);
+      free(buf);
+      return -1;
+    }
+    if (chained_unresolved && mv.cputype == CPU_TYPE_ARM64) {
+      fprintf(stderr, "  link_kext: %u unresolved arm64e chained imports\n", chained_unresolved);
+      free(slots.v);
+      free(slots.fx);
       free(sym_addrs);
       free(sec_refs);
       free(buf);
@@ -1739,6 +1930,7 @@ int link_kext(const uint8_t *kext_data, size_t kext_size,
 
   if (relayout_va_consistent(&buf, &sl) != 0) {
     free(slots.v);
+    free(slots.fx);
     free(buf);
     return -1;
   }
@@ -1749,5 +1941,10 @@ int link_kext(const uint8_t *kext_data, size_t kext_size,
   out->kmod_info_addr = kmod_info_addr;
   out->ptr_slots = slots.v;
   out->nptr_slots = slots.n;
+  out->ptr_fixups = slots.fx;
+  out->nptr_fixups = slots.n;
+  out->cputype = mv.cputype;
+  out->cpusubtype = mv.cpusubtype;
+  out->has_uuid = (macho_extract_uuid(buf, sl, out->uuid) == 0);
   return 0;
 }

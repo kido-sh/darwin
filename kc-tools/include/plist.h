@@ -29,6 +29,7 @@ PlistNode *plist_new_dict(void);
 PlistNode *plist_new_array(void);
 PlistNode *plist_new_string(const char *s);
 PlistNode *plist_new_integer(uint64_t v);
+PlistNode *plist_new_bool(int v);
 void plist_dict_set(PlistNode *dict, const char *key, PlistNode *value);
 void plist_array_append(PlistNode *array, PlistNode *value);
 

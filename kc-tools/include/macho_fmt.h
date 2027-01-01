@@ -44,6 +44,7 @@
 #define LC_BUILD_VERSION      0x32
 #define LC_FUNCTION_STARTS    0x26
 #define LC_DATA_IN_CODE       0x29
+#define LC_SEGMENT_SPLIT_INFO 0x1e
 // LC_DYLD_INFO / struct dyld_info_command moved into ../kc-tools/shared/linker.c
 // (its only consumer), so the shared linker stays self-contained.
 #define LC_DYLD_CHAINED_FIXUPS (0x34 | LC_REQ_DYLD)
