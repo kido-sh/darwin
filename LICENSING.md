@@ -97,6 +97,7 @@ the release a directory came from and the other licenses its files carry.
 | `darwin/src/Frameworks/CoreFoundation/**` | `Apache-2.0 WITH Swift-exception` | swift-corelibs-foundation 5.0.3. PureDarwin's files are `BSD-2-Clause`, `MPL-2.0` or `MPL-2.0 OR BSD-2-Clause` |
 | `darwin/src/Frameworks/Foundation/**` | `MPL-2.0` | PureDarwin, under the directory's own LICENSE. Also `MPL-2.0 OR BSD-2-Clause`, `MIT` |
 | `darwin/src/Frameworks/Metal/**` | `Apache-2.0` | kido's open-source Metal.framework backed by virtio-metal |
+| `darwin/src/Plugins/KidoVirtioMetal/**` | `MIT` | kido's clean-room stock-macOS Metal plugin bundle and universal arm64/arm64e TrustCache v2 packager |
 | `darwin/src/Frameworks/QuartzCore/**` | `Apache-2.0` | kido's clean-room QuartzCore.framework (CALayer, CAShapeLayer, CAMetalLayer, CAIOSurfaceLayer, CADisplayLink, CAAnimation, CATransaction) |
 | `darwin/src/Frameworks/UniformTypeIdentifiers/**` | `Apache-2.0` | kido's clean-room UniformTypeIdentifiers.framework (UTType ObjC ABI) |
 | `darwin/src/Libraries/libcompression/**` | `Apache-2.0` | kido's clean-room libcompression.dylib backed by zlib and liblzma |
