@@ -3,9 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "VirtioMetalDevice.h"
+#include "VirtioMetalDisplay.h"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <libkern/OSByteOrder.h>
+#include <pexpert/pexpert.h>
 #include <sys/systm.h>
 
 #define super IOAccelerator
@@ -275,6 +277,7 @@ VirtioMetalDevice::start(IOService *provider)
 
     publishAcceleratorProperties();
     registerService();
+    publishDisplayFramebuffer();
     return true;
 }
 
@@ -340,7 +343,25 @@ VirtioMetalDevice::publishAcceleratorProperties()
     setProperty("CFBundleIdentifier", "sh.kido.driver.virtiometal");
     setProperty("model", modelBuf);
     setProperty("IOName", modelBuf);
-    setProperty("MetalPluginName", "KidoMetal");
+
+    char pluginNameBuf[64];
+    strlcpy(pluginNameBuf, "KidoVirtioMetal", sizeof(pluginNameBuf));
+    (void)PE_parse_boot_argn("kido_metal_plugin", pluginNameBuf, sizeof(pluginNameBuf));
+    setProperty("MetalPluginName", pluginNameBuf);
+    setProperty("MetalPluginClassName", "KidoVirtioMTLDevice");
+    setProperty("IOAccelRevision", (uint64_t)2, 32);
+    setProperty("IOAcceleratorTypes", (uint64_t)1, 32);
+
+    uint32_t gpuCores = 8u;
+    setProperty("GPUCoreCount", (uint64_t)gpuCores, 32);
+    setProperty("gpu-core-count", (uint64_t)gpuCores, 32);
+
+    /* AppleMetalOpenGLRenderer emits proprietary GLIR shaders rather than Metal AIR;
+     * default legacy OpenGL to GLRendererFloat unless explicitly opted in. */
+    uint32_t glMetal = 0u;
+    if (PE_parse_boot_argn("kido_opengl_metal", &glMetal, sizeof(glMetal)) && glMetal != 0u)
+        setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+
     setProperty("VirtioMetalMultiDevice", isMultiDevice());
     setProperty("VirtioMetalActiveDevices", (uint64_t)activeDevices(), 32);
     setProperty("VirtioMetalTopologyEpoch", topologyEpoch(), 64);
@@ -369,8 +390,42 @@ VirtioMetalDevice::publishAcceleratorProperties()
 }
 
 void
+VirtioMetalDevice::publishDisplayFramebuffer()
+{
+    if ((fConfig.flags & KMTL_FEAT_DISPLAY) == 0)
+        return;
+
+    uint32_t noMfb = 0u;
+    if (PE_parse_boot_argn("kido_no_mfb", &noMfb, sizeof(noMfb)) && noMfb != 0u)
+        return;
+
+    KidoVirtIOMobileFramebuffer *fb = new KidoVirtIOMobileFramebuffer;
+    if (!fb)
+        return;
+    if (!fb->initWithDevice(this)) {
+        fb->release();
+        return;
+    }
+    if (!fb->attach(this)) {
+        fb->release();
+        return;
+    }
+    if (!fb->start(this)) {
+        fb->detach(this);
+        fb->release();
+        return;
+    }
+    fDisplayFB = fb;
+}
+
+void
 VirtioMetalDevice::stop(IOService *provider)
 {
+    if (fDisplayFB) {
+        fDisplayFB->stop(this);
+        fDisplayFB->detach(this);
+        OSSafeReleaseNULL(fDisplayFB);
+    }
     if (fLock) {
         IOLockLock(fLock);
         failLocked(false);
@@ -391,6 +446,7 @@ VirtioMetalDevice::stop(IOService *provider)
 void
 VirtioMetalDevice::free()
 {
+    OSSafeReleaseNULL(fDisplayFB);
     OSSafeReleaseNULL(fInterruptSource);
     OSSafeReleaseNULL(fWorkLoop);
     if (fSlots) {
@@ -406,12 +462,60 @@ VirtioMetalDevice::free()
         fInFlight = NULL;
     }
     fTransport.freeQueue(&fCmdQueue);
+    if (fQuarantine) {
+        if (fQuiesced) {
+            for (uint32_t i = 0; i < fQuarantineCount; i++) {
+                if (fQuarantine[i].desc) {
+                    (void)fQuarantine[i].desc->complete(fQuarantine[i].dir);
+                    fQuarantine[i].desc->release();
+                }
+            }
+        }
+        IOFree(fQuarantine, sizeof(VirtioMetalQuarantinedEntry) * fQuarantineCap);
+        fQuarantine = NULL;
+        fQuarantineCount = 0;
+        fQuarantineCap = 0;
+        fQuarantinedBytes = 0;
+    }
     if (fLock) {
         IOLockFree(fLock);
         fLock = NULL;
     }
     OSSafeReleaseNULL(fPCIDevice);
     super::free();
+}
+
+void
+VirtioMetalDevice::adoptQuarantinedDescriptor(IOMemoryDescriptor *desc, uint64_t bytes, IODirection dir)
+{
+    if (!desc)
+        return;
+    if (!fLock)
+        return;
+    IOLockLock(fLock);
+    if (fQuarantineCount == fQuarantineCap) {
+        uint32_t newCap = fQuarantineCap ? (fQuarantineCap * 2u) : 16u;
+        if (newCap <= 65536u) {
+            VirtioMetalQuarantinedEntry *nb = (VirtioMetalQuarantinedEntry *)IOMallocZero(
+                sizeof(VirtioMetalQuarantinedEntry) * newCap);
+            if (nb) {
+                if (fQuarantine && fQuarantineCount > 0) {
+                    memcpy(nb, fQuarantine, sizeof(VirtioMetalQuarantinedEntry) * fQuarantineCount);
+                    IOFree(fQuarantine, sizeof(VirtioMetalQuarantinedEntry) * fQuarantineCap);
+                }
+                fQuarantine = nb;
+                fQuarantineCap = newCap;
+            }
+        }
+    }
+    if (fQuarantineCount < fQuarantineCap) {
+        fQuarantine[fQuarantineCount].desc  = desc;
+        fQuarantine[fQuarantineCount].bytes = bytes;
+        fQuarantine[fQuarantineCount].dir   = dir;
+        fQuarantineCount++;
+    }
+    fQuarantinedBytes += bytes;
+    IOLockUnlock(fLock);
 }
 
 bool

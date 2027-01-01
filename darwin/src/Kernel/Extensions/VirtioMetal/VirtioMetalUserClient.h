@@ -15,6 +15,7 @@ struct VirtioMetalBufferEntry {
     uint64_t alignedLen;
     IOMemoryDescriptor *memDesc;
     IOMemoryMap *memMap;
+    bool isGuestPinned;
 };
 
 class VirtioMetalUserClient : public IOUserClient {
@@ -41,8 +42,14 @@ private:
     IOReturn handleOpenSlot(IOExternalMethodArguments *args);
     IOReturn handleWaitTopology(IOExternalMethodArguments *args);
     IOReturn handleMapCompletion(IOExternalMethodArguments *args);
-    bool recordBufferLocked(uint64_t handle, uint64_t shmOffset, uint64_t alignedLen);
-    bool removeBufferLocked(uint64_t handle, IOMemoryDescriptor **outDesc, IOMemoryMap **outMap);
+    IOReturn handleCreateGuestBuffer(IOExternalMethodArguments *args);
+    bool recordBufferLocked(uint64_t handle, uint64_t shmOffset, uint64_t alignedLen,
+                            IOMemoryDescriptor *pinnedDesc = NULL, bool isGuestPinned = false);
+    bool removeBufferLocked(uint64_t handle, IOMemoryDescriptor **outDesc, IOMemoryMap **outMap,
+                            bool *outGuestPinned = NULL, uint64_t *outAlignedLen = NULL,
+                            bool refundQuota = true);
+    void quarantineDescriptorLocked(IOMemoryDescriptor *desc, uint64_t bytes,
+                                    IODirection dir, bool addQuota);
     VirtioMetalBufferEntry *findBufferLocked(uint64_t handle);
     void closeClient();
 
@@ -61,6 +68,11 @@ private:
     VirtioMetalBufferEntry *fBuffers;
     uint32_t fBufferCount;
     uint32_t fBufferCap;
+    uint64_t fPinnedBytes;
+
+    VirtioMetalQuarantinedEntry *fQuarantine;
+    uint32_t fQuarantineCount;
+    uint32_t fQuarantineCap;
 
     IOMemoryDescriptor *fCompDesc;
     IOMemoryMap *fCompMap;

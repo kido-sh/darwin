@@ -7,6 +7,7 @@ set_property(TARGET VirtioMetal.kext PROPERTY OUTPUT_NAME VirtioMetal)
 
 target_sources(VirtioMetal.kext PRIVATE
     VirtioMetalDevice.cpp
+    VirtioMetalDisplay.cpp
     VirtioMetalUserClient.cpp
 )
 

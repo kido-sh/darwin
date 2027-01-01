@@ -16,6 +16,12 @@
 #include "kmtl_proto.h"
 
 struct VirtioMetalSlot;
+struct VirtioMetalQuarantinedEntry {
+    IOMemoryDescriptor *desc;
+    uint64_t bytes;
+    IODirection dir;
+};
+class KidoVirtIOMobileFramebuffer;
 
 class IOAccelerator : public IOService {
     OSDeclareDefaultStructors(IOAccelerator)
@@ -41,6 +47,7 @@ public:
 
     bool tryReserveWiredBytes(uint64_t bytes);
     void releaseWiredBytes(uint64_t bytes);
+    void adoptQuarantinedDescriptor(IOMemoryDescriptor *desc, uint64_t bytes, IODirection dir);
     bool claimOwnerUid(uid_t uid);
 
     enum {
@@ -71,6 +78,7 @@ private:
     bool setupSlots();
     bool setupInterrupt();
     void publishAcceleratorProperties();
+    void publishDisplayFramebuffer();
     void interruptOccurred(IOInterruptEventSource *source, int count);
     void drainLocked();
     void updateIrqMaskLocked();
@@ -93,6 +101,7 @@ private:
     IOLock *fLock;
     IOWorkLoop *fWorkLoop;
     IOInterruptEventSource *fInterruptSource;
+    KidoVirtIOMobileFramebuffer *fDisplayFB;
 
     struct kmtl_device_config fConfig;
     uint64_t fTopologyEpoch;
@@ -100,6 +109,10 @@ private:
     uint64_t fShmPhys;
     uint64_t fShmLength;
     uint64_t fWiredBytes;
+    VirtioMetalQuarantinedEntry *fQuarantine;
+    uint32_t fQuarantineCount;
+    uint32_t fQuarantineCap;
+    uint64_t fQuarantinedBytes;
     uint32_t fNextClientId;
     uid_t fBoundUid;
     bool fUidBound;
